@@ -34,6 +34,17 @@
 //!
 //! This ensures spec compliance across all JMAP servers.
 //!
+//! # Custom Headers
+//!
+//! Per [RFC 8621 Section 4.6](https://www.rfc-editor.org/rfc/rfc8621#section-4.6),
+//! `Email/set.create` forbids the `headers` array property. Custom headers are
+//! emitted as [RFC 8621 Section 4.1.3](https://www.rfc-editor.org/rfc/rfc8621#section-4.1.3)
+//! per-header properties grouped ASCII case-insensitively (preserving first-seen
+//! casing): single-occurrence headers use `header:<name>` and repeated headers
+//! use `header:<name>:all` with values in insertion order. Per-name value order
+//! is preserved, while cross-name interleaving order is controlled by the JMAP
+//! server.
+//!
 //! # Example
 //!
 //! ```rust,ignore
@@ -510,23 +521,22 @@ impl JmapMailer {
             Some(attachments)
         };
 
-        // Build custom headers
-        let headers: Option<Vec<Value>> = if email.headers.is_empty() {
-            None
-        } else {
-            Some(
-                email
-                    .headers
-                    .iter()
-                    .map(|(k, v)| {
-                        json!({
-                            "name": k,
-                            "value": v,
-                        })
-                    })
-                    .collect(),
-            )
-        };
+        // Group custom headers by ASCII case-insensitive name (preserving
+        // first-seen casing and same-name insertion order) for RFC 8621
+        // Section 4.1.3 `header:<name>` / `header:<name>:all` properties.
+        // RFC 8621 Section 4.6 forbids the `headers` property in Email/set.create.
+        let mut grouped_headers: Vec<(&str, Vec<&str>)> = Vec::new();
+        let mut group_indices: HashMap<String, usize> = HashMap::new();
+        for (name, value) in &email.headers {
+            let key = name.to_ascii_lowercase();
+            if let Some(&idx) = group_indices.get(&key) {
+                grouped_headers[idx].1.push(value.as_str());
+            } else {
+                let idx = grouped_headers.len();
+                group_indices.insert(key, idx);
+                grouped_headers.push((name.as_str(), vec![value.as_str()]));
+            }
+        }
 
         let mut email_obj = json!({
             "mailboxIds": { mailbox_id: true },
@@ -555,8 +565,12 @@ impl JmapMailer {
         if let Some(atts) = attachments {
             email_obj["attachments"] = json!(atts);
         }
-        if let Some(hdrs) = headers {
-            email_obj["headers"] = json!(hdrs);
+        for (name, values) in grouped_headers {
+            if values.len() == 1 {
+                email_obj[format!("header:{name}")] = json!(values[0]);
+            } else {
+                email_obj[format!("header:{name}:all")] = json!(values);
+            }
         }
 
         // Mark for sending without saving to mailbox

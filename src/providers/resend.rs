@@ -218,20 +218,7 @@ impl ResendMailer {
                 .first()
                 .map(|a| a.formatted_rfc5322_ascii())
                 .transpose()?,
-            headers: if email.headers.is_empty() {
-                None
-            } else {
-                Some(
-                    email
-                        .headers
-                        .iter()
-                        .map(|(k, v)| ResendHeader {
-                            name: k.clone(),
-                            value: v.clone(),
-                        })
-                        .collect(),
-                )
-            },
+            headers: super::OrderedHeaders::from_unique_headers(&email.headers, "Resend")?,
             attachments: None,
             tags: None,
             scheduled_at: None,
@@ -351,6 +338,7 @@ impl Mailer for ResendMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for (i, email) in emails.iter().enumerate() {
+            super::ensure_unique_header_names(&email.headers, "Resend")?;
             let _ = super::option_name_value_list(email, "tags")?;
             let scheduled_at = super::option_str(email, "scheduled_at")?;
             let _ = parse_resend_template(email)?;
@@ -442,7 +430,7 @@ struct ResendRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    headers: Option<Vec<ResendHeader>>,
+    headers: Option<super::OrderedHeaders>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attachments: Option<Vec<ResendAttachment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -451,12 +439,6 @@ struct ResendRequest {
     scheduled_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     template: Option<serde_json::Map<String, Value>>,
-}
-
-#[derive(Debug, Serialize)]
-struct ResendHeader {
-    name: String,
-    value: String,
 }
 
 #[derive(Debug, Serialize)]

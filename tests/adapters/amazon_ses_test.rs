@@ -672,7 +672,7 @@ async fn deliver_many_preflights_all_emails_before_sending_any_http() {
 }
 
 #[tokio::test]
-async fn deliver_preserves_custom_header_order_and_duplicate_headers_in_mime() {
+async fn deliver_preserves_repeatable_custom_header_order_and_duplicates_in_mime() {
     let server = MockServer::start().await;
     let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
 
@@ -682,10 +682,12 @@ async fn deliver_preserves_custom_header_order_and_duplicate_headers_in_mime() {
         .subject("Multi-value headers")
         .text_body("Hello")
         .header("X-Z-First", "1")
-        .header("References", "<msg-1@example.com>")
+        .header("Comments", "first note")
         .header("X-Tag", "alpha")
-        .header("References", "<msg-2@example.com>")
-        .header("x-tag", "beta");
+        .header("Comments", "second note")
+        .header("x-tag", "beta")
+        .header("References", "<single-ref@example.com>")
+        .header("List-Unsubscribe", "<mailto:unsub@example.com>");
 
     Mock::given(method("POST"))
         .and(path("/"))
@@ -703,13 +705,71 @@ async fn deliver_preserves_custom_header_order_and_duplicate_headers_in_mime() {
 
     let expected_block = concat!(
         "X-Z-First: 1\r\n",
-        "References: <msg-1@example.com>\r\n",
+        "Comments: first note\r\n",
         "X-Tag: alpha\r\n",
-        "References: <msg-2@example.com>\r\n",
+        "Comments: second note\r\n",
         "x-tag: beta\r\n",
+        "References: <single-ref@example.com>\r\n",
+        "List-Unsubscribe: <mailto:unsub@example.com>\r\n",
     );
     assert!(
         headers.contains(expected_block),
-        "expected ordered multi-value headers block in MIME:\n{headers}"
+        "expected ordered repeatable headers block in MIME:\n{headers}"
     );
+}
+
+#[tokio::test]
+async fn deliver_and_batch_reject_duplicate_single_occurrence_headers_before_http() {
+    use missive::{MailError, PreparedEmail};
+
+    let server = MockServer::start().await;
+    let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = valid_email();
+    let cases = [
+        valid_email()
+            .header("References", "<msg-1@example.com>")
+            .header("References", "<msg-2@example.com>"),
+        valid_email()
+            .header("List-Unsubscribe", "<mailto:unsub1@example.com>")
+            .header("list-unsubscribe", "<https://example.com/unsub>"),
+        valid_email()
+            .header("Message-ID", "<1@example.com>")
+            .header("message-id", "<2@example.com>"),
+        valid_email().header("From", "spoof@example.com"),
+    ];
+
+    for bad in &cases {
+        let err = mailer
+            .deliver(bad)
+            .await
+            .expect_err("duplicate single-occurrence header must fail before HTTP");
+        assert!(
+            matches!(err, MailError::UnsupportedFeature(ref msg) if msg.contains("Amazon SES") && msg.contains("single-occurrence")),
+            "unexpected error: {err:?}"
+        );
+
+        let err_batch = mailer
+            .deliver_many(&[valid.clone(), bad.clone()])
+            .await
+            .expect_err("duplicate single-occurrence header on email 2 must fail before HTTP");
+        assert!(matches!(err_batch, MailError::UnsupportedFeature(_)));
+
+        let prepared = vec![
+            PreparedEmail::new(valid.clone()).unwrap(),
+            PreparedEmail::new(bad.clone()).unwrap(),
+        ];
+        let err_prepared = mailer
+            .deliver_many_prepared(&prepared)
+            .await
+            .expect_err("deliver_many_prepared must preflight email 2 before sending email 1");
+        assert!(matches!(err_prepared, MailError::UnsupportedFeature(_)));
+    }
 }

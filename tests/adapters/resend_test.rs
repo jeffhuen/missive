@@ -1082,20 +1082,18 @@ async fn deliver_and_batch_reject_mistyped_provider_options_before_http() {
 }
 
 #[tokio::test]
-async fn deliver_preserves_custom_header_order_and_duplicate_headers() {
+async fn deliver_and_batch_serialize_headers_as_json_object_in_insertion_order() {
     let server = MockServer::start().await;
     let mailer = ResendMailer::new("re_123456789").base_url(server.uri());
 
     let email = Email::new()
         .from("tony.stark@example.com")
         .to("steve.rogers@example.com")
-        .subject("Multi-value headers")
+        .subject("Ordered headers")
         .text_body("Hello")
         .header("X-Z-First", "1")
-        .header("X-Tag", "alpha")
-        .header("X-Middle", "mid")
-        .header("x-tag", "beta")
-        .header("X-Tag", "gamma");
+        .header("X-A-Second", "2")
+        .header("X-M-Third", "3");
 
     Mock::given(method("POST"))
         .and(path("/emails"))
@@ -1104,18 +1102,73 @@ async fn deliver_preserves_custom_header_order_and_duplicate_headers() {
         .mount(&server)
         .await;
 
+    Mock::given(method("POST"))
+        .and(path("/emails/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "batch-id-1"}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
     mailer.deliver(&email).await.unwrap();
+    mailer
+        .deliver_many(std::slice::from_ref(&email))
+        .await
+        .unwrap();
 
     let requests = server.received_requests().await.unwrap();
-    let body: serde_json::Value = requests[0].body_json().unwrap();
-    assert_eq!(
-        body["headers"],
-        json!([
-            {"name": "X-Z-First", "value": "1"},
-            {"name": "X-Tag", "value": "alpha"},
-            {"name": "X-Middle", "value": "mid"},
-            {"name": "x-tag", "value": "beta"},
-            {"name": "X-Tag", "value": "gamma"},
-        ])
-    );
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let raw = String::from_utf8(request.body.clone()).unwrap();
+        assert!(
+            raw.contains(r#""headers":{"X-Z-First":"1","X-A-Second":"2","X-M-Third":"3"}"#),
+            "expected JSON object headers in deterministic insertion order, got:\n{raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deliver_and_batch_reject_duplicate_headers_before_http() {
+    use missive::{MailError, PreparedEmail};
+
+    let server = MockServer::start().await;
+    let mailer = ResendMailer::new("re_123456789").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = valid_email();
+    let exact_dup = valid_email().header("X-Tag", "1").header("X-Tag", "2");
+    let case_dup = valid_email().header("X-Tag", "1").header("x-tag", "2");
+
+    for bad in [&exact_dup, &case_dup] {
+        let err = mailer
+            .deliver(bad)
+            .await
+            .expect_err("duplicate headers must fail before HTTP");
+        assert!(
+            matches!(err, MailError::UnsupportedFeature(ref msg) if msg.contains("Resend") && msg.contains("duplicate header")),
+            "unexpected error: {err:?}"
+        );
+
+        let err_batch = mailer
+            .deliver_many(&[valid.clone(), bad.clone()])
+            .await
+            .expect_err("duplicate header on batch email 2 must fail before HTTP");
+        assert!(matches!(err_batch, MailError::UnsupportedFeature(_)));
+
+        let prepared = vec![
+            PreparedEmail::new(valid.clone()).unwrap(),
+            PreparedEmail::new(bad.clone()).unwrap(),
+        ];
+        let err_prepared = mailer
+            .deliver_many_prepared(&prepared)
+            .await
+            .expect_err("deliver_many_prepared must preflight duplicate headers on email 2");
+        assert!(matches!(err_prepared, MailError::UnsupportedFeature(_)));
+    }
 }

@@ -989,7 +989,7 @@ async fn deliver_deduplicates_recipients_with_to_cc_bcc_precedence() {
 }
 
 #[tokio::test]
-async fn deliver_preserves_custom_header_order_and_duplicate_headers() {
+async fn deliver_emits_rfc8621_header_properties_and_omits_forbidden_headers_array() {
     let server = MockServer::start().await;
     let api_url = format!("{}/api", server.uri());
 
@@ -1023,14 +1023,15 @@ async fn deliver_preserves_custom_header_order_and_duplicate_headers() {
     let payload: Value = requests[0].body_json().unwrap();
     let draft = &payload["methodCalls"][0][1]["create"]["draft"];
 
-    assert_eq!(
-        draft["headers"],
-        json!([
-            {"name": "X-Z-First", "value": "1"},
-            {"name": "X-Tag", "value": "alpha"},
-            {"name": "X-Middle", "value": "mid"},
-            {"name": "x-tag", "value": "beta"},
-            {"name": "X-Tag", "value": "gamma"},
-        ])
+    // RFC 8621 section 4.6 forbids the `headers` property in Email/set.create.
+    assert!(
+        draft.get("headers").is_none(),
+        "forbidden `headers` property must be absent: {draft}"
     );
+    assert_eq!(draft["header:X-Z-First"], json!("1"));
+    assert_eq!(draft["header:X-Middle"], json!("mid"));
+    assert_eq!(draft["header:X-Tag:all"], json!(["alpha", "beta", "gamma"]));
+    assert!(draft.get("header:X-Tag").is_none());
+    assert!(draft.get("header:x-tag").is_none());
+    assert!(draft.get("header:x-tag:all").is_none());
 }

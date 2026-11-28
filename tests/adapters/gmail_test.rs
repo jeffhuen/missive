@@ -714,6 +714,41 @@ async fn deliver_emits_custom_headers_in_deterministic_insertion_order() {
 }
 
 #[tokio::test]
+async fn deliver_preserves_in_place_order_of_raw_recipient_header_overrides() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    let email = Email::new()
+        .from("steve.rogers@example.com")
+        .to("ignored@example.com")
+        .subject("In-place raw recipient override")
+        .text_body("Hello")
+        .header("X-First", "1")
+        .header("To", "tony@example.com")
+        .header("X-Last", "2");
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(header("Content-Type", "message/rfc822"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let headers = unfolded_headers(&requests[0].body);
+    let idx_first = headers.find("X-First: 1\r\n").unwrap();
+    let idx_to = headers.find("To: tony@example.com\r\n").unwrap();
+    let idx_last = headers.find("X-Last: 2\r\n").unwrap();
+    assert!(
+        idx_first < idx_to && idx_to < idx_last,
+        "expected X-First, To, X-Last order in Gmail MIME:\n{headers}"
+    );
+}
+
+#[tokio::test]
 async fn deliver_and_batch_reject_duplicate_headers_before_http() {
     use missive::{MailError, PreparedEmail};
 

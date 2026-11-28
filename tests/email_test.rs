@@ -245,26 +245,26 @@ fn header_adds_multiple_headers_in_insertion_order() {
 #[test]
 fn header_appends_duplicate_headers_preserving_case_and_order() {
     let email = Email::new()
-        .header("References", "<a@example.com>")
+        .header("Comments", "first comment")
         .header("X-Tag", "first")
-        .header("references", "<b@example.com>")
+        .header("comments", "second comment")
         .header("X-TAG", "second")
         .header("X-Tag", "third");
 
     assert_eq!(
         email.headers(),
         &[
-            ("References".to_string(), "<a@example.com>".to_string()),
+            ("Comments".to_string(), "first comment".to_string()),
             ("X-Tag".to_string(), "first".to_string()),
-            ("references".to_string(), "<b@example.com>".to_string()),
+            ("comments".to_string(), "second comment".to_string()),
             ("X-TAG".to_string(), "second".to_string()),
             ("X-Tag".to_string(), "third".to_string()),
         ]
     );
-    assert_eq!(email.header_value("REFERENCES"), Some("<a@example.com>"));
+    assert_eq!(email.header_value("COMMENTS"), Some("first comment"));
     assert_eq!(
-        email.header_values("references").collect::<Vec<_>>(),
-        vec!["<a@example.com>", "<b@example.com>"]
+        email.header_values("comments").collect::<Vec<_>>(),
+        vec!["first comment", "second comment"]
     );
     assert_eq!(email.header_value("x-tag"), Some("first"));
     assert_eq!(

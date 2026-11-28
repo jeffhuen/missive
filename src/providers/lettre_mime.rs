@@ -79,7 +79,9 @@ pub(super) async fn build_message(
         BccHeader::Strip => builder,
         BccHeader::Keep => builder.keep_bcc(),
     };
-    let mut raw_recipient_headers = Vec::new();
+    let mut raw_to = None;
+    let mut raw_cc = None;
+    let mut raw_bcc = None;
     match to_resolved {
         DeduplicatedField::Mailboxes(mailboxes) => {
             for to in mailboxes {
@@ -87,7 +89,7 @@ pub(super) async fn build_message(
             }
         }
         DeduplicatedField::RawHeader { name, value, .. } => {
-            raw_recipient_headers.push((name, value));
+            raw_to = Some((name, value));
         }
     }
     match cc_resolved {
@@ -97,7 +99,7 @@ pub(super) async fn build_message(
             }
         }
         DeduplicatedField::RawHeader { name, value, .. } => {
-            raw_recipient_headers.push((name, value));
+            raw_cc = Some((name, value));
         }
     }
     match bcc_resolved {
@@ -125,24 +127,36 @@ pub(super) async fn build_message(
                     "Cannot safely encode non-ASCII raw Bcc header".into(),
                 ));
             }
-            _ => raw_recipient_headers.push((name, value)),
+            _ => raw_bcc = Some((name, value)),
         },
     }
     if let Some(reply_to) = email.reply_to.first() {
         builder = builder.reply_to(address_to_mailbox(reply_to)?);
     }
+    // Emit custom headers and any surviving raw To/Cc/Bcc overrides in-place at
+    // their original insertion positions.
     for (name, value) in &email.headers {
-        if is_recipient_header(name) {
-            continue;
-        }
-        let name = HeaderName::new_from_ascii(name.clone())
+        let (header_name, header_value) = if name.eq_ignore_ascii_case("to") {
+            let Some((raw_name, raw_value)) = raw_to.take() else {
+                continue;
+            };
+            (raw_name.to_owned(), raw_value.into_owned())
+        } else if name.eq_ignore_ascii_case("cc") {
+            let Some((raw_name, raw_value)) = raw_cc.take() else {
+                continue;
+            };
+            (raw_name.to_owned(), raw_value.into_owned())
+        } else if name.eq_ignore_ascii_case("bcc") {
+            let Some((raw_name, raw_value)) = raw_bcc.take() else {
+                continue;
+            };
+            (raw_name.to_owned(), raw_value.into_owned())
+        } else {
+            (name.clone(), value.clone())
+        };
+        let name = HeaderName::new_from_ascii(header_name)
             .map_err(|_| MailError::BuildError("Invalid header name".into()))?;
-        builder = builder.raw_header(HeaderValue::new(name, value.clone()));
-    }
-    for (name, value) in raw_recipient_headers {
-        let name = HeaderName::new_from_ascii(name.to_owned())
-            .map_err(|_| MailError::BuildError("Invalid header name".into()))?;
-        builder = builder.raw_header(HeaderValue::new(name, value.into_owned()));
+        builder = builder.raw_header(HeaderValue::new(name, header_value));
     }
 
     let (mut body, root_type) = match (&email.html_body, &email.text_body) {
@@ -231,12 +245,6 @@ enum EffectiveRecipients<'a> {
         mailboxes: Vec<Mailbox>,
     },
     UnparsedRaw(&'a str, &'a str),
-}
-
-fn is_recipient_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("to")
-        || name.eq_ignore_ascii_case("cc")
-        || name.eq_ignore_ascii_case("bcc")
 }
 
 fn resolve_recipient_field<'a>(
@@ -1349,6 +1357,60 @@ mod tests {
                 "expected deterministic insertion order:\n{headers}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn build_message_preserves_in_place_order_for_raw_recipient_header_overrides() {
+        let email = Email::new()
+            .from("sender@example.com")
+            .to("ignored@example.com")
+            .subject("In-place raw recipient order")
+            .text_body("Hello")
+            .header("X-First", "1")
+            .header("To", "bob@example.com")
+            .header("X-Middle", "2")
+            .header("Cc", "carol@example.com")
+            .header("Bcc", "secret@example.com")
+            .header("X-Last", "3");
+
+        // SMTP (Strip): raw To and Cc keep their exact positions; Bcc stays stripped
+        // while still present in the envelope.
+        let smtp_msg = build_message(&email, BccHeader::Strip).await.unwrap();
+        let smtp_envelope: Vec<String> = smtp_msg
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            smtp_envelope,
+            vec!["bob@example.com", "carol@example.com", "secret@example.com"]
+        );
+        let smtp_headers = unfolded_headers(&smtp_msg);
+        let idx_first = smtp_headers.find("X-First: 1\r\n").unwrap();
+        let idx_to = smtp_headers.find("To: bob@example.com\r\n").unwrap();
+        let idx_mid = smtp_headers.find("X-Middle: 2\r\n").unwrap();
+        let idx_cc = smtp_headers.find("Cc: carol@example.com\r\n").unwrap();
+        let idx_last = smtp_headers.find("X-Last: 3\r\n").unwrap();
+        assert!(
+            idx_first < idx_to && idx_to < idx_mid && idx_mid < idx_cc && idx_cc < idx_last,
+            "expected in-place raw recipient header order in SMTP MIME:\n{smtp_headers}"
+        );
+        assert_eq!(header_line(&smtp_headers, "Bcc"), None);
+
+        // Gmail (Keep): raw To, Cc, and Bcc all keep their exact positions in-place.
+        let gmail_msg = build_message(&email, BccHeader::Keep).await.unwrap();
+        let gmail_headers = unfolded_headers(&gmail_msg);
+        let g_first = gmail_headers.find("X-First: 1\r\n").unwrap();
+        let g_to = gmail_headers.find("To: bob@example.com\r\n").unwrap();
+        let g_mid = gmail_headers.find("X-Middle: 2\r\n").unwrap();
+        let g_cc = gmail_headers.find("Cc: carol@example.com\r\n").unwrap();
+        let g_bcc = gmail_headers.find("Bcc: secret@example.com\r\n").unwrap();
+        let g_last = gmail_headers.find("X-Last: 3\r\n").unwrap();
+        assert!(
+            g_first < g_to && g_to < g_mid && g_mid < g_cc && g_cc < g_bcc && g_bcc < g_last,
+            "expected in-place raw recipient header order in Gmail MIME:\n{gmail_headers}"
+        );
     }
 
     #[tokio::test]

@@ -46,17 +46,22 @@ type ProviderState = Arc<dyn Any + Send + Sync>;
 /// [`Email::header_value`], and [`Email::header_values`]).
 ///
 /// - [`Email::header`] appends `(name, value)` in deterministic insertion
-///   order and preserves repeated header names (such as `References`,
-///   `List-Unsubscribe`, `Received`, or `X-*` headers).
+///   order and preserves repeated header names (such as `Received`,
+///   `Comments`, `Keywords`, or `X-*` headers).
 /// - [`Email::replace_header`] removes any existing entries matching `name`
 ///   ASCII case-insensitively and appends `(name, value)` at the end.
 /// - [`PreparedEmail`] validates every `(name, value)` pair, including all
 ///   duplicates.
-/// - Multi-value providers (Amazon SES, Postmark, Resend, SocketLabs, Mailgun,
-///   and JMAP) preserve insertion order and repeated header names on the wire.
-/// - Single-value providers (SendGrid, Brevo, Mailjet, Mailtrap, SMTP, and
-///   Gmail) emit unique headers in deterministic insertion order and reject
-///   duplicate header names (matched ASCII case-insensitively) with
+/// - Multi-value providers (Postmark, SocketLabs, Mailgun, Amazon SES for
+///   repeatable headers, and JMAP via RFC 8621 `header:<name>` /
+///   `header:<name>:all` properties preserving per-name value order) emit
+///   repeated headers on the wire. Amazon SES rejects duplicate
+///   single-occurrence headers (such as `References`, `List-Unsubscribe`,
+///   `From`, `To`, `Subject`, or `Message-ID`) with
+///   [`MailError::UnsupportedFeature`].
+/// - Single-value providers (Resend, SendGrid, Brevo, Mailjet, Mailtrap,
+///   SMTP, and Gmail) emit unique headers in deterministic insertion order and
+///   reject duplicate header names (matched ASCII case-insensitively) with
 ///   [`MailError::UnsupportedFeature`] before sending.
 ///
 /// ## Duplicate-Recipient Delivery Semantics
@@ -503,16 +508,17 @@ impl Email {
     /// Append a custom header in insertion order.
     ///
     /// Calling this method multiple times with the same header name preserves
-    /// all values in insertion order (for example, repeated `References`,
-    /// `List-Unsubscribe`, `Received`, or `X-*` headers). Use
-    /// [`Email::replace_header`] when you want to replace existing values for
-    /// a header name.
+    /// all values in insertion order (for example, repeated `Received`,
+    /// `Comments`, `Keywords`, or `X-*` headers). Use [`Email::replace_header`]
+    /// when you want to replace existing values for a header name.
     ///
-    /// Providers with native multi-value header support (Amazon SES, Postmark,
-    /// Resend, SocketLabs, Mailgun, JMAP) emit all values in order. Providers
-    /// limited to a single value per header name (SendGrid, Brevo, Mailjet,
-    /// Mailtrap, SMTP, Gmail) reject ASCII case-insensitive duplicate header
-    /// names with [`MailError::UnsupportedFeature`].
+    /// Multi-value providers (Postmark, SocketLabs, Mailgun, Amazon SES for
+    /// repeatable headers, and JMAP via `header:<name>:all` preserving per-name
+    /// value order) emit repeated headers. Single-value providers (Resend,
+    /// SendGrid, Brevo, Mailjet, Mailtrap, SMTP, Gmail) reject ASCII
+    /// case-insensitive duplicate header names with
+    /// [`MailError::UnsupportedFeature`]. Amazon SES also rejects duplicate
+    /// single-occurrence headers with [`MailError::UnsupportedFeature`].
     ///
     /// # Examples
     ///

@@ -450,6 +450,70 @@ async fn push_inline_attachments(
     Ok(())
 }
 
+fn is_ses_single_occurrence_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "from"
+            | "sender"
+            | "reply-to"
+            | "to"
+            | "cc"
+            | "bcc"
+            | "message-id"
+            | "in-reply-to"
+            | "references"
+            | "subject"
+            | "date"
+            | "mime-version"
+            | "content-type"
+            | "content-transfer-encoding"
+            | "content-disposition"
+            | "content-description"
+            | "content-id"
+            | "return-path"
+            | "list-unsubscribe"
+            | "list-unsubscribe-post"
+            | "list-help"
+            | "list-subscribe"
+            | "list-post"
+            | "list-owner"
+            | "list-archive"
+    )
+}
+
+fn validate_ses_headers(email: &Email) -> Result<(), MailError> {
+    if email.headers.is_empty() {
+        return Ok(());
+    }
+
+    let mut seen_restricted = HashSet::with_capacity(email.headers.len() + 8);
+    // Seed headers that `build_mime_message` emits from structured fields so a
+    // custom header cannot duplicate them in the raw MIME output.
+    for emitted in ["from", "to", "subject", "mime-version", "content-type"] {
+        seen_restricted.insert(emitted.to_string());
+    }
+    if !email.deduplicated_recipients().cc.is_empty() {
+        seen_restricted.insert("cc".to_string());
+    }
+    if !email.reply_to.is_empty() {
+        seen_restricted.insert("reply-to".to_string());
+    }
+    if email.attachments.is_empty() && !(email.text_body.is_some() && email.html_body.is_some()) {
+        seen_restricted.insert("content-transfer-encoding".to_string());
+    }
+
+    for (name, _) in &email.headers {
+        let lower = name.to_ascii_lowercase();
+        if is_ses_single_occurrence_header(&lower) && !seen_restricted.insert(lower) {
+            return Err(MailError::UnsupportedFeature(
+                "Amazon SES does not support duplicate single-occurrence headers".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Build a MIME message from an Email.
 async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
     let from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
@@ -457,6 +521,8 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
     if email.to.is_empty() {
         return Err(MailError::MissingField("to"));
     }
+
+    validate_ses_headers(email)?;
 
     let mut message = String::new();
     let boundary = format!("----=_Part_{}", uuid::Uuid::new_v4().simple());
@@ -666,6 +732,7 @@ fn validate_ses_email(email: &Email) -> Result<(), MailError> {
     if email.to.is_empty() {
         return Err(MailError::MissingField("to"));
     }
+    validate_ses_headers(email)?;
     let _ = super::option_str(email, "configuration_set_name")?;
     let _ = super::option_name_value_list(email, "tags")?;
     let _ = super::option_str(email, "security_token")?;

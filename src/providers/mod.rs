@@ -492,6 +492,7 @@ fn encode_url_path_segment(segment: &str, label: &str) -> Result<String, crate::
     feature = "brevo",
     feature = "mailjet",
     feature = "mailtrap",
+    feature = "resend",
     feature = "sendgrid",
     all(
         feature = "smtp",
@@ -522,6 +523,7 @@ fn ensure_unique_header_names(
     feature = "brevo",
     feature = "mailjet",
     feature = "mailtrap",
+    feature = "resend",
     feature = "sendgrid",
     test
 ))]
@@ -532,6 +534,7 @@ struct OrderedHeaders(Vec<(String, String)>);
     feature = "brevo",
     feature = "mailjet",
     feature = "mailtrap",
+    feature = "resend",
     feature = "sendgrid",
     test
 ))]
@@ -562,6 +565,7 @@ impl OrderedHeaders {
     feature = "brevo",
     feature = "mailjet",
     feature = "mailtrap",
+    feature = "resend",
     feature = "sendgrid",
     test
 ))]
