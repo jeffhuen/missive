@@ -287,20 +287,32 @@ async fn changed_session_state_refreshes_both_ids() {
 
 #[tokio::test]
 async fn rejected_cached_ids_refresh_without_session_state_change() {
-    for (rejection, error_type, new_identity, new_drafts) in [
+    for (rejections, error_type, new_identity, new_drafts) in [
         (
-            json!(["Email/set", {"notCreated": {"draft": {
+            json!([["Email/set", {"notCreated": {"draft": {
                 "type": "invalidProperties", "properties": ["mailboxIds"]
-            }}}, "e0"]),
+            }}}, "e0"]]),
             "invalidProperties",
             "identity",
             "new-drafts",
         ),
         (
-            json!(["error", {"type": "invalidArguments", "properties": ["identityId"]}, "s0"]),
+            json!([["error", {"type": "invalidArguments", "properties": ["identityId"]}, "s0"]]),
             "invalidArguments",
             "new-identity",
             "old-drafts",
+        ),
+        (
+            json!([
+                ["error", {"type": "serverFail", "description": "Draft creation failed"}, "e0"],
+                ["EmailSubmission/set", {"notCreated": {"sub": {
+                    "type": "invalidProperties", "properties": ["emailId"],
+                    "description": "Unresolved #draft"
+                }}}, "s0"]
+            ]),
+            "serverFail",
+            "identity",
+            "new-drafts",
         ),
     ] {
         let server = MockServer::start().await;
@@ -321,18 +333,21 @@ async fn rejected_cached_ids_refresh_without_session_state_change() {
 
         submission_call("identity", "old-drafts")
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "methodResponses": [rejection],
+                "methodResponses": rejections,
                 "sessionState": "abc123"
             })))
             .expect(1)
             .mount(&server)
             .await;
         let error = mailer.deliver(&valid_email()).await.unwrap_err();
-        assert!(matches!(
-            error,
-            MailError::ProviderError { provider: "jmap", status: None, message }
-                if message.contains(error_type)
-        ));
+        assert!(
+            matches!(
+                &error,
+                MailError::ProviderError { provider: "jmap", status: None, message }
+                    if message.starts_with(error_type)
+            ),
+            "expected {error_type}, got {error}"
+        );
         server.verify().await;
         assert_eq!(server.received_requests().await.unwrap().len(), 5);
         server.reset().await;

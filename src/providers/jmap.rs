@@ -749,7 +749,8 @@ impl Mailer for JmapMailer {
 
         let jmap_response = self.read_method_response(&session, response).await?;
 
-        let mut method_error = None;
+        let mut first_error = None;
+        let mut invalidate_cache = false;
         for (method, result, call_id) in &jmap_response.method_responses {
             if matches!(method.as_str(), "Email/set" | "EmailSubmission/set") {
                 if let Some(error) = result["notCreated"]
@@ -757,16 +758,11 @@ impl Mailer for JmapMailer {
                     .and_then(|errors| errors.values().next())
                 {
                     // A removed mailbox or identity need not change the session state.
-                    self.invalidate_session(&session)?;
-                    let error_type = error["type"].as_str().unwrap_or("unknown");
-                    let description = error["description"].as_str().unwrap_or("Creation failed");
-                    return Err(MailError::provider(
-                        "jmap",
-                        format!("{error_type}: {description}"),
-                    ));
+                    invalidate_cache = true;
+                    first_error.get_or_insert((error, "Creation failed"));
                 }
             } else if method == "error" {
-                method_error.get_or_insert(result);
+                first_error.get_or_insert((result, "Unknown error"));
                 let id_property = match call_id.as_str() {
                     "e0" => Some("mailboxIds"),
                     "s0" => Some("identityId"),
@@ -779,15 +775,20 @@ impl Mailer for JmapMailer {
                         .iter()
                         .any(|property| property.as_str() == Some(id_property))
                     {
-                        self.invalidate_session(&session)?;
+                        invalidate_cache = true;
                     }
                 }
             }
         }
 
-        if let Some(error) = method_error {
+        if invalidate_cache {
+            self.invalidate_session(&session)?;
+        }
+        if let Some((error, fallback_description)) = first_error {
             let error_type = error["type"].as_str().unwrap_or("unknown");
-            let description = error["description"].as_str().unwrap_or("Unknown error");
+            let description = error["description"]
+                .as_str()
+                .unwrap_or(fallback_description);
             return Err(MailError::provider(
                 "jmap",
                 format!("{error_type}: {description}"),
