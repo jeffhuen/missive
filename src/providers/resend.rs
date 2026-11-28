@@ -13,7 +13,7 @@
 //! Resend-specific options should be set via [`ResendEmailExt`]:
 //!
 //! ```rust,ignore
-//! use chrono::Utc;
+//! use jiff::Timestamp;
 //! use missive::providers::ResendEmailExt;
 //!
 //! let email = Email::new()
@@ -21,7 +21,7 @@
 //!     .to("recipient@example.com")
 //!     .subject("Hello")
 //!     .resend_tag("category", "welcome")
-//!     .resend_scheduled_at(Utc::now())
+//!     .resend_scheduled_at(Timestamp::now())
 //!     .resend_idempotency_key("unique-key-123");
 //! ```
 //!
@@ -50,7 +50,7 @@
 //! ```
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -80,7 +80,7 @@ pub trait ResendEmailExt: Sized {
 
     /// Schedule a Resend email for a future time.
     #[must_use = "resend_scheduled_at returns a modified email; chain or assign the returned value"]
-    fn resend_scheduled_at(self, scheduled_at: DateTime<Utc>) -> Self;
+    fn resend_scheduled_at(self, scheduled_at: Timestamp) -> Self;
 
     /// Set the Resend idempotency key request header.
     #[must_use = "resend_idempotency_key returns a modified email; chain or assign the returned value"]
@@ -116,10 +116,10 @@ impl ResendEmailExt for Email {
         self
     }
 
-    fn resend_scheduled_at(mut self, scheduled_at: DateTime<Utc>) -> Self {
+    fn resend_scheduled_at(mut self, scheduled_at: Timestamp) -> Self {
         self.provider_options.insert(
             "scheduled_at".to_string(),
-            Value::String(scheduled_at.to_rfc3339()),
+            Value::String(scheduled_at.to_string()),
         );
         self
     }

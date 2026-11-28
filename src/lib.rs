@@ -121,13 +121,11 @@
         feature = "gmail",
         feature = "protonbridge",
         feature = "mailgun",
-        feature = "preview",
-        feature = "preview-axum",
-        feature = "preview-actix"
+        feature = "preview"
     )
 ))]
 compile_error!(
-    "missive features smtp, gmail, protonbridge, mailgun, preview, preview-axum, and preview-actix are native-only on wasm32-unknown-unknown. Use HTTP JSON providers such as resend, postmark, sendgrid, brevo, amazon_ses, mailtrap, mailjet, socketlabs, or jmap."
+    "missive features smtp, gmail, protonbridge, mailgun, and preview are native-only on wasm32-unknown-unknown. Use HTTP JSON providers such as resend, postmark, sendgrid, brevo, amazon_ses, mailtrap, mailjet, socketlabs, or jmap."
 );
 
 /// The version of the missive crate.
@@ -150,19 +148,9 @@ mod storage;
 #[cfg(feature = "local")]
 pub mod testing;
 
-#[cfg(any(
-    all(
-        feature = "preview",
-        not(all(target_family = "wasm", target_os = "unknown"))
-    ),
-    all(
-        feature = "preview-axum",
-        not(all(target_family = "wasm", target_os = "unknown"))
-    ),
-    all(
-        feature = "preview-actix",
-        not(all(target_family = "wasm", target_os = "unknown"))
-    )
+#[cfg(all(
+    feature = "preview",
+    not(all(target_family = "wasm", target_os = "unknown"))
 ))]
 pub mod preview;
 
@@ -210,14 +198,14 @@ thread_local! {
 ///
 /// The preview UI no longer uses process-global storage. Create a
 /// [`providers::LocalMailer`], call [`providers::LocalMailer::storage`], and
-/// pass that storage to the preview server or router explicitly.
+/// pass that storage to the preview server explicitly.
 ///
 /// ```rust,ignore
 /// use missive::providers::LocalMailer;
-/// use missive::preview::mailbox_router;
+/// use missive::preview::PreviewServer;
 ///
 /// let mailer = LocalMailer::new();
-/// let app = app.nest("/dev/mailbox", mailbox_router(mailer.storage()));
+/// let handle = PreviewServer::new("127.0.0.1:3025", mailer.storage())?.spawn();
 /// ```
 #[cfg(feature = "local")]
 #[deprecated(

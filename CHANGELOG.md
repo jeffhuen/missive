@@ -7,12 +7,30 @@
 - **Breaking:** Marked `MailError::ProviderError` and
   `MailError::AttachmentReadError` struct variants as `#[non_exhaustive]` so
   downstream pattern matches require `..`.
+- **Breaking:** Replaced `chrono::DateTime<chrono::Utc>` with `jiff::Timestamp`
+  in `StoredEmail::sent_at` and `ResendEmailExt::resend_scheduled_at`, and
+  migrated Amazon SES SigV4 timestamps from `chrono` to `jiff`.
+- **Breaking:** Upgraded `askama` from `0.13` to `0.16` for the `templates`
+  feature.
+- **Breaking:** Changed the `full` feature bundle to enable `preview` instead of
+  `preview-axum`.
 
 ### Added
 
 - Added an optional structured `code: Option<String>` field to
   `MailError::ProviderError`, along with `MailError::provider_with_code(...)`
   and `MailError::provider_code()`.
+- Exposed `missive::preview::core` publicly (including `delete_email`,
+  `get_attachment`, `AttachmentError`, and `content_disposition_attachment`) so
+  callers can wire mailbox preview routes into any HTTP framework.
+
+### Removed
+
+- **Breaking:** Removed the `preview-axum` and `preview-actix` features along
+  with `mailbox_router`, `mailbox_router_with_config`, `ActixAppState`,
+  `actix_configure`, and the `axum`, `tower-http`, and `actix-web` dependencies.
+  Use the standalone `preview` server or build custom routes with
+  `missive::preview::core`.
 
 ### Fixed
 

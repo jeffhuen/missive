@@ -7,14 +7,13 @@
 //!
 //! ```rust,ignore
 //! use missive::providers::LocalMailer;
-//! use missive::preview::mailbox_router;
+//! use missive::preview::PreviewServer;
 //!
 //! let mailer = LocalMailer::new();
 //! let storage = mailer.storage();
 //!
-//! // Mount preview UI
-//! let app = Router::new()
-//!     .nest("/dev/mailbox", mailbox_router(storage));
+//! // Start the standalone preview server
+//! let handle = PreviewServer::new("127.0.0.1:3025", storage)?.spawn();
 //! ```
 //!
 //! # Testing Usage

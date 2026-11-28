@@ -9,7 +9,7 @@ Enable the `templates` feature:
 ```toml
 [dependencies]
 missive = { version = "0.7.0", features = ["resend", "templates"] }
-askama = "0.13"
+askama = "0.16"
 ```
 
 ## Basic Usage

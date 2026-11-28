@@ -47,9 +47,7 @@ jmap = ["_http"]  # JMAP protocol for Stalwart, Fastmail, etc.
 
 # Development & Testing
 local = ["dep:regex"]  # LocalMailer + test assertions (regex for matching)
-preview = ["local", "dep:tiny_http"]  # Standalone preview server (primary)
-preview-axum = ["local", "dep:axum", "dep:tower-http", "_async_attachment_io"]  # Embed in Axum app
-preview-actix = ["local", "dep:actix-web", "_async_attachment_io"]  # Embed in Actix app
+preview = ["local", "dep:tiny_http"]  # Standalone preview server and preview::core helpers
 
 # Observability
 metrics = ["dep:metrics"]  # Prometheus-style counters/histograms
@@ -58,7 +56,7 @@ metrics = ["dep:metrics"]  # Prometheus-style counters/histograms
 templates = ["dep:askama"]
 
 # Bundles
-full = ["smtp", "resend", "unsent", "postmark", "sendgrid", "brevo", "mailgun", "amazon_ses", "mailtrap", "mailjet", "socketlabs", "gmail", "protonbridge", "jmap", "local", "templates", "preview-axum"]
+full = ["smtp", "resend", "unsent", "postmark", "sendgrid", "brevo", "mailgun", "amazon_ses", "mailtrap", "mailjet", "socketlabs", "gmail", "protonbridge", "jmap", "local", "templates", "preview"]
 dev = ["local", "preview"]
 
 [dependencies]
@@ -77,7 +75,7 @@ idna = "1.0"
 regex = { version = "1", optional = true }
 
 # Optional: Templating
-askama = { version = "0.13", optional = true }
+askama = { version = "0.16", default-features = false, features = ["std"], optional = true }
 
 # Optional: Metrics
 metrics = { version = "0.24", optional = true }
@@ -92,20 +90,17 @@ urlencoding = { version = "2", optional = true }
 flate2 = { version = "1.0", optional = true }
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-actix-web = { version = "4", optional = true }
-axum = { version = "0.8", optional = true }
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"], optional = true }
 parking_lot = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"], optional = true }
 tiny_http = { version = "0.12", optional = true }
 tokio = { version = "1", default-features = false, features = ["fs", "rt", "time"], optional = true }
-tower-http = { version = "0.6", features = ["fs"], optional = true }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
-chrono = { version = "0.4", features = ["serde", "wasmbind"] }
 futures-core = { version = "0.3", default-features = false, optional = true }
+jiff = { version = "1", default-features = false, features = ["std", "serde", "js"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"], optional = true }
 uuid = { version = "1", features = ["v4", "js"] }
 web-time = "1"
@@ -115,8 +110,6 @@ futures-core = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["full", "test-util"] }
 wiremock = "0.6"
 serde_urlencoded = "0.7"
-tower = { version = "0.5", features = ["util"] }
-http-body-util = "0.1"
 ureq = { version = "2", features = ["json"] }
 
 [[example]]
@@ -163,7 +156,7 @@ required-features = ["preview"]
 
 [[test]]
 name = "preview_test"
-required-features = ["preview-axum"]
+required-features = ["preview"]
 
 [[test]]
 name = "telemetry_test"

@@ -36,7 +36,7 @@ References:
 - Keep native dependency features native: reqwest uses `rustls-tls` and
   `multipart` only off WASM, and Tokio filesystem support is native-only.
 - Enable WASM-compatible randomness/time behavior through target-specific
-  `uuid`, `chrono`, and `web-time` dependencies.
+  `uuid`, `jiff`, and `web-time` dependencies.
 - Use `#[async_trait(?Send)]` only on `wasm32-unknown-unknown`, while preserving
   `Send + Sync` mailer bounds on native targets.
 - Keep the compatibility global mailer, but use thread-local `RefCell` storage
@@ -44,7 +44,7 @@ References:
 - Treat path-backed attachments as unsupported on WASM. Byte-backed attachments
   work everywhere.
 - Gate native-only features with a clear compile error: `smtp`, `gmail`,
-  `protonbridge`, `mailgun`, `preview`, `preview-axum`, and `preview-actix`.
+  `protonbridge`, `mailgun`, and `preview`.
 - Replace Amazon SES signing's `ring` dependency with pure-Rust `hmac` + `sha2`
   so SES can compile on WASM.
 - Add CI coverage for the core crate and the supported WASM provider set.

@@ -173,12 +173,11 @@ Use `EMAIL_PROVIDER` explicitly when:
 # Development setup (local + preview UI)
 missive = { version = "0.7.0", features = ["dev"] }
 
-# Broad bundle: all providers + local + templates + Axum preview UI
+# Broad bundle: all providers + local + templates + preview UI
 missive = { version = "0.7.0", features = ["full"] }
 ```
 
-The `full` bundle does not include `metrics`, the standalone `preview` server,
-or `preview-actix`; enable those features explicitly when you need them.
+The `full` bundle does not include `metrics`; enable it explicitly when you need it.
 
 ### WebAssembly
 
@@ -209,7 +208,7 @@ HTTP providers use reqwest's WASM Fetch backend, so the host must provide a
 wasm-bindgen/fetch-compatible runtime.
 
 Native-only features on `wasm32-unknown-unknown`: `smtp`, `gmail`,
-`protonbridge`, `mailgun`, `preview`, `preview-axum`, and `preview-actix`.
+`protonbridge`, `mailgun`, and `preview`.
 The `dev` and `full` bundles are native-only because they include native-only
 features.
 
@@ -267,13 +266,11 @@ portable filesystem.
 | `protonbridge` | Proton Mail via local Bridge |
 | `unsent` | Unsent API |
 | `local` | LocalMailer - in-memory storage + test assertions |
-| `preview` | Standalone preview server via tiny_http; also enables `local` |
-| `preview-axum` | Preview UI embedded in Axum; also enables `local` |
-| `preview-actix` | Preview UI embedded in Actix; also enables `local` |
+| `preview` | Standalone preview server via tiny_http and `preview::core` helpers; also enables `local` |
 | `templates` | Askama template integration |
 | `metrics` | Prometheus-style metrics |
 | `dev` | Enables `local` + `preview` |
-| `full` | All providers + `local` + `templates` + `preview-axum`; excludes `metrics`, `preview`, and `preview-actix` |
+| `full` | All providers + `local` + `templates` + `preview`; excludes `metrics` |
 
 ## Environment Variables
 
@@ -362,7 +359,7 @@ let email = Email::new()
 Pass options specific to your email provider:
 
 ```rust
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use missive::Email;
 use missive::providers::ResendEmailExt;
 use serde_json::json;
@@ -372,7 +369,7 @@ let email = Email::new()
     .to("user@example.com")
     .subject("Welcome")
     .resend_tag("category", "welcome")
-    .resend_scheduled_at(Utc::now() + Duration::hours(1))
+    .resend_scheduled_at(Timestamp::now() + SignedDuration::from_hours(1))
     .resend_idempotency_key("welcome-123");
 
 // SendGrid: raw options remain available for provider features
@@ -571,31 +568,13 @@ If your preview emails omit a `from` address, set a default sender:
 EMAIL_FROM=noreply@example.com
 ```
 
-### Axum Integration
+### Custom Web Frameworks
 
-Embed the preview UI into your Axum app:
-
-```rust
-use missive::providers::LocalMailer;
-use missive::preview::mailbox_router;
-
-let mailer = LocalMailer::new();
-let storage = mailer.storage();
-missive::configure(mailer);
-
-let mut app = Router::new()
-    .route("/", get(home));
-
-// Use .nest_service() if your app has custom state (Router<AppState>)
-// Use .nest() if your app is Router<()>
-app = app.nest_service("/dev/mailbox", mailbox_router(storage));
-```
-
-Then visit `http://localhost:3000/dev/mailbox`. See [docs/preview.md](./docs/preview.md) for more details.
-
-### Actix Integration
-
-See [docs/preview.md](./docs/preview.md) for Actix configuration.
+If you want to mount preview routes inside your own web server, use the
+framework-agnostic helpers in `missive::preview::core` (`list_emails`,
+`render_index`, `get_email`, `get_email_html`, `get_attachment`,
+`delete_email`, `clear_emails`, and `content_disposition_attachment`). See
+[docs/preview.md](./docs/preview.md) for routes and wiring details.
 
 ### Features
 

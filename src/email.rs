@@ -526,7 +526,7 @@ impl Email {
     /// ```rust,ignore
     /// Email::new()
     ///     .put_private("template_path", "emails/welcome.html")
-    ///     .put_private("sent_at", chrono::Utc::now().to_rfc3339())
+    ///     .put_private("sent_at", jiff::Timestamp::now().to_string())
     /// ```
     #[must_use = "put_private returns a modified email; chain or assign the returned value"]
     pub fn put_private(

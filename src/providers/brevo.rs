@@ -15,7 +15,7 @@
 //! Brevo-specific options can be set via `provider_option`:
 //!
 //! ```rust,ignore
-//! use chrono::{Utc, Duration};
+//! use jiff::{SignedDuration, Timestamp};
 //!
 //! let email = Email::new()
 //!     .from("sender@example.com")
@@ -25,7 +25,7 @@
 //!     .provider_option("template_id", 123)
 //!     .provider_option("params", json!({"name": "John", "order_id": 456}))
 //!     .provider_option("tags", vec!["welcome", "onboarding"])
-//!     .provider_option("schedule_at", (Utc::now() + Duration::hours(1)).to_rfc3339());
+//!     .provider_option("schedule_at", (Timestamp::now() + SignedDuration::from_hours(1)).to_string());
 //! ```
 //!
 //! Brevo attachments expose only a filename and content; inline disposition and

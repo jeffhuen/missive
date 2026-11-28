@@ -1,12 +1,14 @@
 //! Shared logic for mailbox preview.
 //!
-//! Framework-agnostic types and rendering functions used by both Axum and Actix adapters.
+//! Framework-agnostic types and rendering functions for the standalone preview
+//! server and custom HTTP framework integrations.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::Serialize;
+use thiserror::Error;
 
 use crate::attachment::{Attachment, AttachmentType};
 use crate::error::MailError;
@@ -16,8 +18,8 @@ use crate::storage::{MemoryStorage, Storage, StoredEmail};
 // Configuration
 // ============================================================================
 
-/// Configuration for CSP nonces and base path.
-#[derive(Clone, Default)]
+/// Configuration for CSP nonces.
+#[derive(Clone, Debug, Default)]
 pub struct PreviewConfig {
     /// Script CSP nonce (for inline scripts)
     pub script_nonce: Option<String>,
@@ -30,7 +32,7 @@ pub struct PreviewConfig {
 // ============================================================================
 
 /// Email list item for JSON API.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct EmailListItem {
     pub id: String,
     pub subject: String,
@@ -48,14 +50,14 @@ pub struct EmailListItem {
 }
 
 /// Provider option key-value pair.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ProviderOption {
     pub key: String,
     pub value: String,
 }
 
 /// Attachment metadata.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct AttachmentInfo {
     pub index: usize,
     pub filename: String,
@@ -80,7 +82,7 @@ impl From<&StoredEmail> for EmailListItem {
             cc: email.cc.iter().map(|a| a.formatted_rfc5322()).collect(),
             bcc: email.bcc.iter().map(|a| a.formatted_rfc5322()).collect(),
             reply_to: email.reply_to.first().map(|a| a.formatted_rfc5322()),
-            sent_at: Some(stored.sent_at.to_rfc3339()),
+            sent_at: Some(stored.sent_at.to_string()),
             text_body: email.text_body.clone(),
             html_body: email.html_body.clone(),
             headers: email.headers.clone(),
@@ -114,7 +116,7 @@ impl From<&StoredEmail> for EmailListItem {
 }
 
 /// Wrapper for JSON list response.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct EmailListResponse {
     pub data: Vec<EmailListItem>,
 }
@@ -123,24 +125,26 @@ pub struct EmailListResponse {
 // Service Functions
 // ============================================================================
 
-/// Get all emails as EmailListItems.
-pub fn list_emails(storage: &Arc<MemoryStorage>) -> Vec<EmailListItem> {
+/// Get all emails as [`EmailListItem`] entries, newest first.
+pub fn list_emails(storage: &MemoryStorage) -> Vec<EmailListItem> {
     storage.all().iter().map(EmailListItem::from).collect()
 }
 
 /// Get a single email by ID.
-pub fn get_email(storage: &Arc<MemoryStorage>, id: &str) -> Option<EmailListItem> {
+pub fn get_email(storage: &MemoryStorage, id: &str) -> Option<EmailListItem> {
     storage.get(id).map(|e| EmailListItem::from(&e))
 }
 
-/// Get raw HTML body for an email, with CID references replaced.
-pub fn get_email_html(storage: &Arc<MemoryStorage>, id: &str) -> Option<String> {
+/// Get raw HTML body for an email, with inline `cid:` references rewritten to
+/// attachment URLs.
+pub fn get_email_html(storage: &MemoryStorage, id: &str) -> Option<String> {
     let stored = storage.get(id)?;
     let html = stored.email.html_body.clone()?;
     Some(replace_cid_references(&html, id, &stored.email.attachments))
 }
 
-/// Get attachment data and metadata.
+/// Attachment bytes and metadata returned by [`get_attachment`].
+#[derive(Debug)]
 pub struct AttachmentData {
     pub data: Vec<u8>,
     pub filename: String,
@@ -157,9 +161,16 @@ impl AttachmentData {
     }
 }
 
-pub(crate) enum AttachmentError {
+/// Errors returned when loading an attachment from preview storage.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum AttachmentError {
+    /// Either the email ID or the attachment index does not exist.
+    #[error("preview attachment not found")]
     NotFound,
-    Read(MailError),
+    /// The attachment exists, but reading its underlying file failed.
+    #[error("failed to read preview attachment: {0}")]
+    Read(#[source] MailError),
 }
 
 fn find_attachment(
@@ -173,9 +184,13 @@ fn find_attachment(
         .ok_or(AttachmentError::NotFound)
 }
 
-/// Get attachment by email ID and index.
-#[cfg(feature = "preview")]
-pub(crate) fn get_attachment(
+/// Get an attachment by email ID and attachment index.
+///
+/// # Errors
+///
+/// Returns [`AttachmentError::NotFound`] when the email or index is missing,
+/// and [`AttachmentError::Read`] when a path-backed attachment cannot be read.
+pub fn get_attachment(
     storage: &MemoryStorage,
     id: &str,
     idx: usize,
@@ -185,22 +200,11 @@ pub(crate) fn get_attachment(
     Ok(AttachmentData::new(attachment, data))
 }
 
-/// Get attachment without blocking the async executor on file I/O.
-#[cfg(any(feature = "preview-axum", feature = "preview-actix"))]
-pub(crate) async fn get_attachment_async(
-    storage: &MemoryStorage,
-    id: &str,
-    idx: usize,
-) -> Result<AttachmentData, AttachmentError> {
-    let attachment = find_attachment(storage, id, idx)?;
-    let data = attachment
-        .get_data_async()
-        .await
-        .map_err(AttachmentError::Read)?;
-    Ok(AttachmentData::new(attachment, data))
-}
-
-pub(crate) fn content_disposition_attachment(filename: &str) -> String {
+/// Build an escaped `Content-Disposition` header value for an attachment download.
+///
+/// Strips control characters and escapes backslashes and double quotes so
+/// untrusted filenames cannot inject headers or break out of the quoted-string.
+pub fn content_disposition_attachment(filename: &str) -> String {
     let mut value = String::from("attachment; filename=\"");
     for c in filename.chars().filter(|c| !c.is_control()) {
         if matches!(c, '\\' | '"') {
@@ -212,8 +216,13 @@ pub(crate) fn content_disposition_attachment(filename: &str) -> String {
     value
 }
 
+/// Delete a single email by ID. Returns `true` if the email existed.
+pub fn delete_email(storage: &MemoryStorage, id: &str) -> bool {
+    storage.delete(id)
+}
+
 /// Clear all emails from storage.
-pub fn clear_emails(storage: &Arc<MemoryStorage>) {
+pub fn clear_emails(storage: &MemoryStorage) {
     storage.clear();
 }
 
@@ -245,18 +254,16 @@ fn replace_cid_references(html: &str, email_id: &str, attachments: &[Attachment]
 /// Render the index HTML page.
 pub fn render_index(
     emails: &[EmailListItem],
-    script_nonce: Option<String>,
-    style_nonce: Option<String>,
+    script_nonce: Option<&str>,
+    style_nonce: Option<&str>,
 ) -> String {
     let css = include_str!("../../templates/preview/styles.css");
     let js = include_str!("../../templates/preview/script.js");
 
     let style_nonce_attr = style_nonce
-        .as_ref()
         .map(|n| format!(" nonce=\"{}\"", html_escape(n)))
         .unwrap_or_default();
     let script_nonce_attr = script_nonce
-        .as_ref()
         .map(|n| format!(" nonce=\"{}\"", html_escape(n)))
         .unwrap_or_default();
 

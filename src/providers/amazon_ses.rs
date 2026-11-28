@@ -56,8 +56,8 @@ use std::fmt::Write as _;
 
 use async_trait::async_trait;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
+use jiff::Timestamp;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 
@@ -227,12 +227,12 @@ impl AmazonSesMailer {
     fn sign_request(
         &self,
         body: &str,
-        date_time: DateTime<Utc>,
+        date_time: Timestamp,
         security_token: Option<&str>,
     ) -> Vec<(String, String)> {
         let host = self.host_header();
-        let amz_date_str = amz_datetime(&date_time);
-        let date = amz_date(&date_time);
+        let amz_date_str = amz_datetime(date_time);
+        let date = amz_date(date_time);
 
         // Build headers map
         let mut headers = vec![
@@ -286,7 +286,7 @@ impl AmazonSesMailer {
         );
 
         // Generate signature
-        let signature = self.generate_signature(&string_to_sign, &date_time);
+        let signature = self.generate_signature(&string_to_sign, date_time);
 
         // Build authorization header
         let authorization = format!(
@@ -299,7 +299,7 @@ impl AmazonSesMailer {
         headers
     }
 
-    fn generate_signature(&self, string_to_sign: &str, date_time: &DateTime<Utc>) -> String {
+    fn generate_signature(&self, string_to_sign: &str, date_time: Timestamp) -> String {
         let date = amz_date(date_time);
 
         // AWS4 + secret
@@ -336,12 +336,12 @@ fn hex_sha256(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn amz_date(dt: &DateTime<Utc>) -> String {
-    dt.format("%Y%m%d").to_string()
+fn amz_date(ts: Timestamp) -> String {
+    ts.strftime("%Y%m%d").to_string()
 }
 
-fn amz_datetime(dt: &DateTime<Utc>) -> String {
-    dt.format("%Y%m%dT%H%M%SZ").to_string()
+fn amz_datetime(ts: Timestamp) -> String {
+    ts.strftime("%Y%m%dT%H%M%SZ").to_string()
 }
 
 fn encoded_header_value(field: &str, value: &str) -> Result<String, MailError> {
@@ -690,7 +690,7 @@ impl Mailer for AmazonSesMailer {
         email.ensure_provider(self.provider_name())?;
         let security_token = super::option_str(email, "security_token")?;
         let body = self.build_body(email).await?;
-        let date_time = Utc::now();
+        let date_time = Timestamp::now();
 
         let headers = self.sign_request(&body, date_time, security_token);
         let url = self.base_url();
@@ -1313,5 +1313,38 @@ mod tests {
         ));
         assert!(raw.contains("Cc: bob@example.com\r\n"));
         assert!(!raw.contains("Bcc:"));
+    }
+
+    #[test]
+    fn amz_date_and_datetime_format_utc_for_sigv4() {
+        let ts: Timestamp = "2026-11-28T04:50:00Z".parse().unwrap();
+        assert_eq!(amz_date(ts), "20261128");
+        assert_eq!(amz_datetime(ts), "20261128T045000Z");
+
+        let padded: Timestamp = "2024-01-05T03:04:05Z".parse().unwrap();
+        assert_eq!(amz_date(padded), "20240105");
+        assert_eq!(amz_datetime(padded), "20240105T030405Z");
+    }
+
+    #[test]
+    fn sign_request_sets_sigv4_date_headers_and_credential_scope() {
+        let mailer = AmazonSesMailer::new("us-east-1", "AKIAIOSFODNN7EXAMPLE", "secret");
+        let ts: Timestamp = "2026-11-28T04:50:00Z".parse().unwrap();
+        let headers = mailer.sign_request("Action=SendRawEmail", ts, None);
+
+        let amz_date_header = headers
+            .iter()
+            .find(|(name, _)| name == "X-Amz-Date")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(amz_date_header, Some("20261128T045000Z"));
+
+        let authorization = headers
+            .iter()
+            .find(|(name, _)| name == "Authorization")
+            .map(|(_, value)| value.as_str())
+            .unwrap();
+        assert!(authorization.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261128/us-east-1/ses/aws4_request, SignedHeaders=content-length;content-type;host;x-amz-date, Signature="
+        ));
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! Ported from Swoosh's resend_test.exs
 
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
 use missive::providers::{ResendEmailExt, ResendMailer};
 use missive::{Attachment, Email, MailError, Mailer, PreparedEmail};
 use serde_json::json;
@@ -199,7 +199,7 @@ async fn deliver_with_tags_returns_ok() {
 async fn typed_resend_options_are_sent() {
     let server = MockServer::start().await;
     let mailer = ResendMailer::new("re_123456789").base_url(server.uri());
-    let scheduled_at = Utc.with_ymd_and_hms(2024, 12, 1, 0, 0, 0).unwrap();
+    let scheduled_at: Timestamp = "2024-12-01T00:00:00Z".parse().unwrap();
 
     Mock::given(method("POST"))
         .and(path("/emails"))
@@ -214,7 +214,7 @@ async fn typed_resend_options_are_sent() {
                 {"name": "category", "value": "welcome"},
                 {"name": "source", "value": "signup"}
             ],
-            "scheduled_at": "2024-12-01T00:00:00+00:00",
+            "scheduled_at": "2024-12-01T00:00:00Z",
             "template": {
                 "id": "welcome-template",
                 "variables": {

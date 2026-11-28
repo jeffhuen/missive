@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::email::Email;
 
@@ -15,7 +15,7 @@ pub struct StoredEmail {
     /// The email content.
     pub email: Email,
     /// When the email was "sent" (stored).
-    pub sent_at: DateTime<Utc>,
+    pub sent_at: Timestamp,
 }
 
 /// Trait for email storage backends.
@@ -117,13 +117,13 @@ fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 impl Storage for MemoryStorage {
     fn push(&self, email: Email) -> String {
         let id = uuid::Uuid::new_v4().to_string();
-        let sent_at = Utc::now();
+        let sent_at = Timestamp::now();
 
         // Store sent_at in the email's private field
         let mut email = email;
         email.private.insert(
             "sent_at".to_string(),
-            serde_json::json!(sent_at.to_rfc3339()),
+            serde_json::json!(sent_at.to_string()),
         );
 
         let stored = StoredEmail {

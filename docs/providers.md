@@ -59,7 +59,7 @@ let client = EmailClient::new(mailer)
 **Typed Provider Options:**
 
 ```rust
-use chrono::Utc;
+use jiff::Timestamp;
 use missive::Email;
 use missive::providers::ResendEmailExt;
 
@@ -67,7 +67,7 @@ let email = Email::new()
     .to("user@example.com")
     .subject("Hello")
     .resend_tag("category", "welcome")
-    .resend_scheduled_at(Utc::now())
+    .resend_scheduled_at(Timestamp::now())
     .resend_idempotency_key("welcome-123");
 ```
 

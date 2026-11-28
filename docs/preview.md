@@ -1,6 +1,6 @@
 # Mailbox Preview
 
-View sent emails in your browser during development. Emails are stored in memory and displayed via a web UI.
+View sent emails in your browser during development. Emails are stored in memory and displayed through a web UI.
 
 ## Requirements
 
@@ -14,34 +14,26 @@ The preview UI requires `LocalMailer`, which stores emails in `MemoryStorage`.
 
 ## Quick Start
 
-Choose the integration that fits your setup:
+Enable the `preview` feature (or the `dev` bundle):
 
 | Feature | Use Case | Enables |
 |---------|----------|---------|
-| `preview` | Standalone server (recommended) | `local`, `tiny_http` |
-| `preview-axum` | Embed in Axum app | `local`, `axum`, `tower-http` |
-| `preview-actix` | Embed in Actix app | `local`, `actix-web` |
+| `preview` | Standalone server and `preview::core` helpers | `local`, `tiny_http` |
 | `dev` | Development bundle | `local`, `preview` |
 
 ```toml
-# Standalone server (simplest - no framework required)
+# Standalone server and framework-agnostic preview::core helpers
 missive = { version = "0.7.0", features = ["preview"] }
 
-# Embed in Axum app
-missive = { version = "0.7.0", features = ["preview-axum"] }
-
-# Embed in Actix app
-missive = { version = "0.7.0", features = ["preview-actix"] }
-
-# Development bundle (local + standalone preview)
+# Development bundle (local + preview)
 missive = { version = "0.7.0", features = ["dev"] }
 ```
 
 ---
 
-## Standalone Server (Recommended)
+## Standalone Server
 
-The simplest option. Runs a lightweight HTTP server on a separate port - no framework integration needed.
+The standalone server runs a lightweight HTTP server on a separate port with no web framework dependency.
 
 ### How It Works
 
@@ -54,125 +46,86 @@ Your App                          Preview Server
 LocalMailer ──► MemoryStorage ◄── PreviewServer
    │               (shared)             │
    ▼                                    ▼
-missive::deliver()              http://127.0.0.1:3025
+client.deliver()                 http://127.0.0.1:3025
 ```
 
-When you send an email with `LocalMailer`, it's stored in `MemoryStorage`. The preview server reads from the same storage to display emails in the browser.
+When you send an email with `LocalMailer`, it is stored in `MemoryStorage`. The preview server reads from the same storage to display emails in the browser.
 
 ### Default Sender
 
-If your preview emails omit a `from` address, add a default sender to your
-environment:
+If your preview emails omit a `from` address, pass `.with_default_from(...)` on `EmailClient` or set `EMAIL_FROM` in your environment:
 
 ```bash
 EMAIL_FROM=noreply@example.com
 ```
 
-### Complete Example
+### Background Server Example
 
-Here's a full working example with an async web app:
+Start the preview server in a background thread alongside your application and shut it down cleanly when done:
 
 ```rust
-use axum::{Router, routing::get};
-use missive::{Email, deliver};
+use missive::{Email, EmailClient};
+use missive::preview::PreviewServer;
 use missive::providers::LocalMailer;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Create the local mailer and keep its preview storage
     let mailer = LocalMailer::new();
     let storage = mailer.storage();
-    missive::configure(mailer);
+    let client = EmailClient::new(mailer)
+        .with_default_from("noreply@example.com");
 
     // 2. Start preview server with the same storage
-    missive::preview::PreviewServer::new("127.0.0.1:3025", storage)
-        .expect("Failed to start preview server")
-        .spawn();
-
+    let handle = PreviewServer::new("127.0.0.1:3025", storage)?.spawn();
     println!("Preview UI at http://127.0.0.1:3025");
 
-    // 3. Your app - emails sent here appear in the preview UI
-    let app = Router::new()
-        .route("/", get(|| async { "Hello" }))
-        .route("/send", get(send_test_email));
-
-    println!("App at http://127.0.0.1:3000");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await.unwrap();
-    axum::serve(listener, app).await.unwrap();
-}
-
-async fn send_test_email() -> &'static str {
+    // 3. Deliver an email from your app
     let email = Email::new()
         .to("user@example.com")
         .subject("Test Email")
         .text_body("This will appear in the preview UI!");
+    client.deliver(email).await?;
 
-    match deliver(&email).await {
-        Ok(_) => "Email sent! Check http://127.0.0.1:3025",
-        Err(e) => {
-            eprintln!("Failed: {}", e);
-            "Failed to send"
-        }
-    }
+    // Run your app here, then stop the preview server on exit.
+    handle.shutdown()?;
+    Ok(())
 }
 ```
 
-Now:
-1. Visit `http://127.0.0.1:3000/send` to send a test email
-2. Visit `http://127.0.0.1:3025` to see it in the preview UI
+Visit `http://127.0.0.1:3025` to inspect captured emails.
 
-### Minimal Example
+### Blocking Mode
 
-If you just want the preview server without environment config:
+For a dedicated preview server binary (blocks until an error occurs):
 
 ```rust
+use missive::preview::serve;
 use missive::providers::LocalMailer;
-use missive::preview::PreviewServer;
 
 fn main() -> std::io::Result<()> {
     let mailer = LocalMailer::new();
     let storage = mailer.storage();
     missive::configure(mailer);
 
-    let handle = PreviewServer::new("127.0.0.1:3025", storage)?.spawn();
-    println!("Preview UI at http://127.0.0.1:3025");
-
-    // Run your app here.
-    handle.shutdown()
-}
-```
-
-### Blocking Mode
-
-For a dedicated preview server binary (blocks forever):
-
-```rust
-use missive::preview::serve;
-
-fn main() -> std::io::Result<()> {
-    let mailer = missive::providers::LocalMailer::new();
-    let storage = mailer.storage();
-    missive::configure(mailer);
-    
     println!("Preview server at http://127.0.0.1:3025");
-    serve("127.0.0.1:3025", storage)  // Blocks forever
+    serve("127.0.0.1:3025", storage)
 }
 ```
 
 ### With CSP Nonces
 
-If your app requires Content Security Policy nonces:
+If your environment requires Content Security Policy nonces:
 
 ```rust
-use missive::preview::{PreviewServer, PreviewConfig};
+use missive::preview::{PreviewConfig, PreviewServer};
 
 let config = PreviewConfig {
     script_nonce: Some("abc123".to_string()),
     style_nonce: Some("def456".to_string()),
 };
 
-PreviewServer::with_config("127.0.0.1:3025", storage, config)?
-    .spawn();
+let handle = PreviewServer::with_config("127.0.0.1:3025", storage, config)?.spawn();
 ```
 
 ### Key Points
@@ -182,159 +135,73 @@ PreviewServer::with_config("127.0.0.1:3025", storage, config)?
 | **Shared storage** | `LocalMailer` and `PreviewServer` must use the same `MemoryStorage` instance |
 | **Background server** | Keep the `PreviewServerHandle` returned by `spawn()` to call `handle.shutdown()`. Dropping the handle detaches the server. |
 | **Attachment downloads** | The standalone server runs up to eight downloads at a time and returns HTTP 503 when all download workers are busy. Shutdown waits for active downloads. |
-| **Port separation** | Preview runs on a different port (e.g., 3025) from your app (e.g., 3000) |
-| **Development only** | Don't run the preview server in production |
+| **Port separation** | Preview runs on a different port (for example, 3025) from your app (for example, 3000) |
+| **Development only** | Do not run the preview server in production |
 
 ---
 
-## Axum Integration
+## Custom Web Framework Integration
 
-Embed the preview UI into your existing Axum application at a route like `/dev/mailbox`.
+Missive does not bundle HTTP framework adapters. If you want to mount the preview UI inside your existing web server, wire routes directly to `missive::preview::core`:
 
-### Basic Setup
-
-```rust
-use axum::Router;
-use missive::providers::LocalMailer;
-use missive::preview::mailbox_router;
-
-#[tokio::main]
-async fn main() {
-    let mailer = LocalMailer::new();
-    let storage = mailer.storage();
-
-    missive::configure(mailer);
-
-    // Mount preview UI at /dev/mailbox
-    let app = Router::new()
-        .nest("/dev/mailbox", mailbox_router(storage))
-        .route("/", axum::routing::get(|| async { "Hello" }));
-
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
-    axum::serve(listener, app).await.unwrap();
-}
-```
-
-Visit `http://localhost:3000/dev/mailbox` to see sent emails.
-
-### Apps with Custom State
-
-`mailbox_router()` returns `Router<()>`. If your app uses custom state, you need `.nest_service()` instead of `.nest()`:
+| Route | Core Helper | Response Notes |
+|-------|-------------|----------------|
+| `GET /` | `core::list_emails(&storage)` + `core::render_index(&emails, script_nonce, style_nonce)` | `text/html; charset=utf-8` |
+| `GET /json` | `EmailListResponse { data: core::list_emails(&storage) }` | `application/json` |
+| `GET /{id}` | `core::get_email(&storage, &id)` | `application/json`, or `404` when `None` |
+| `GET /{id}/html` | `core::get_email_html(&storage, &id)` | `text/html; charset=utf-8` with header `Content-Security-Policy: sandbox`, or `404` when `None` |
+| `GET /{id}/attachments/{idx}` | `core::get_attachment(&storage, &id, idx)` | Set `Content-Type` from `attachment.content_type` and `Content-Disposition` via `core::content_disposition_attachment(&attachment.filename)`. Map `AttachmentError::NotFound` to `404` and `AttachmentError::Read(_)` to `500`. |
+| `DELETE /{id}` (optional) | `core::delete_email(&storage, &id)` | Returns `true` if the email existed |
+| `POST /clear` | `core::clear_emails(&storage)` | `204 No Content` |
 
 ```rust
-// Your app has custom state
-let app: Router<AppState> = Router::new()
-    .route("/", get(home))
-    .nest_service("/dev/mailbox", mailbox_router(storage));  // not .nest()
-```
-
-| Your App | Method | Why |
-|----------|--------|-----|
-| `Router<()>` | `.nest()` | Same state type |
-| `Router<AppState>` | `.nest_service()` | Different state types - treats nested router as opaque service |
-
-### Conditional Mounting
-
-To mount the preview only when `LocalMailer` is configured (e.g., in development), you need to conditionally add the route. There are two Rust idioms for this:
-
-**Mutable binding:**
-
-```rust
-let preview_storage = Some(mailer.storage());
-
-let mut app = Router::new()
-    .route("/health", get(health))
-    .nest("/api", api::router());
-
-if let Some(storage) = preview_storage {
-    app = app.nest_service("/dev/mailbox", mailbox_router(storage));
-}
-
-axum::serve(listener, app).await.unwrap();
-```
-
-**Shadowing (avoids `mut`):**
-
-```rust
-let preview_storage = Some(mailer.storage());
-
-let app = Router::new()
-    .route("/health", get(health))
-    .nest("/api", api::router());
-
-let app = if let Some(storage) = preview_storage {
-    app.nest_service("/dev/mailbox", mailbox_router(storage))
-} else {
-    app
+use std::sync::Arc;
+use missive::MemoryStorage;
+use missive::preview::core::{
+    self, AttachmentData, AttachmentError, EmailListResponse, PreviewConfig,
 };
 
-axum::serve(listener, app).await.unwrap();
-```
+fn render_mailbox_page(storage: &MemoryStorage, config: &PreviewConfig) -> String {
+    let emails = core::list_emails(storage);
+    core::render_index(
+        &emails,
+        config.script_nonce.as_deref(),
+        config.style_nonce.as_deref(),
+    )
+}
 
-Both achieve the same result. Shadowing is often preferred in Rust because it avoids `mut` when you're just transforming a value once.
-
-### With CSP Nonces
-
-```rust
-use missive::preview::{mailbox_router_with_config, PreviewConfig};
-
-let config = PreviewConfig {
-    script_nonce: Some("abc123".to_string()),
-    style_nonce: Some("def456".to_string()),
-};
-
-let router = mailbox_router_with_config(storage, config);
-```
-
----
-
-## Actix Integration
-
-Configure routes on an Actix scope:
-
-```rust
-use actix_web::{App, HttpServer, web};
-use missive::providers::LocalMailer;
-use missive::preview::{actix_configure, ActixAppState, PreviewConfig};
-
-#[actix_web::main]
-async fn main() -> std::io::Result<()> {
-    let mailer = LocalMailer::new();
-    let storage = mailer.storage();
-
-    missive::configure(mailer);
-
-    let state = ActixAppState {
-        storage,
-        config: PreviewConfig::default(),
+fn serialize_mailbox_json(storage: &MemoryStorage) -> serde_json::Result<String> {
+    let payload = EmailListResponse {
+        data: core::list_emails(storage),
     };
+    serde_json::to_string(&payload)
+}
 
-    HttpServer::new(move || {
-        let state = state.clone();
-        App::new()
-            .service(
-                web::scope("/dev/mailbox")
-                    .configure(|cfg| actix_configure(cfg, state))
-            )
-    })
-    .bind("127.0.0.1:3000")?
-    .run()
-    .await
+fn load_download(
+    storage: &Arc<MemoryStorage>,
+    id: &str,
+    idx: usize,
+) -> Result<(AttachmentData, String), AttachmentError> {
+    let attachment = core::get_attachment(storage, id, idx)?;
+    let disposition = core::content_disposition_attachment(&attachment.filename);
+    Ok((attachment, disposition))
 }
 ```
+
+In an async runtime, run `core::get_attachment` on a blocking thread pool (for example, `tokio::task::spawn_blocking`) when serving lazy path-backed attachments so file reads do not block executor threads.
 
 ---
 
 ## Features
 
-- **Email list** - View all sent emails with sender, recipient, subject
-- **HTML preview** - Rendered HTML body with inline image support
-- **Plain text view** - View text body
-- **Headers** - Inspect all email headers
-- **Attachments** - Download attachments
-- **Delete** - Remove individual emails or clear all
-- **Dark mode** - Toggle between light and dark themes
-- **JSON API** - Programmatic access to mailbox
+- **Email list**: View all sent emails with sender, recipient, and subject
+- **HTML preview**: Rendered HTML body in a sandboxed iframe with inline `cid:` image rewriting
+- **Plain text view**: Inspect text bodies
+- **Headers**: Inspect custom email headers and provider options
+- **Attachments**: Download attachments with escaped filenames
+- **Clear**: Remove individual emails via `core::delete_email` or clear all emails via `POST /clear`
+- **Dark mode**: Toggle between light and dark themes
+- **JSON API**: Programmatic access to stored emails
 
 ## Routes
 
@@ -372,11 +239,11 @@ curl -X POST http://localhost:3025/clear
 
 ## Shared Storage
 
-The `LocalMailer` and preview UI share storage via `Arc`:
+`LocalMailer` and the preview server share storage via `Arc`:
 
 ```rust
 use std::sync::Arc;
-use missive::storage::MemoryStorage;
+use missive::MemoryStorage;
 use missive::providers::LocalMailer;
 
 // Option 1: Get storage from mailer
@@ -386,41 +253,26 @@ let storage = mailer.storage();
 // Option 2: Create shared storage first
 let storage = MemoryStorage::shared();
 let mailer = LocalMailer::with_storage(Arc::clone(&storage));
-
-// Both approaches work - storage is shared
 ```
 
 ---
 
-## Development-Only Mounting
+## Development-Only Startup
 
 ### Using Conditional Compilation
 
 ```rust
-fn setup_app(storage: Arc<MemoryStorage>) -> Router {
-    let app = Router::new()
-        .route("/", get(home));
-
-    #[cfg(debug_assertions)]
-    let app = app.nest_service("/dev/mailbox", mailbox_router(storage));
-
-    app
-}
+#[cfg(debug_assertions)]
+let _preview = missive::preview::PreviewServer::new("127.0.0.1:3025", mailer.storage())?
+    .spawn();
 ```
-
-> **Note:** Use `.nest()` if your app is `Router<()>`, or `.nest_service()` if your app has custom state. See [Apps with Custom State](#apps-with-custom-state).
 
 ### Using Environment Variables
 
 ```rust
-let preview_storage = std::env::var("ENABLE_MAILBOX_PREVIEW")
-    .ok()
-    .map(|_| mailer.storage());
-
-if let Some(storage) = preview_storage {
-    // Axum: app = app.nest_service("/dev/mailbox", mailbox_router(storage));
-    // Standalone:
-    PreviewServer::new("127.0.0.1:3025", storage)?.spawn();
+if std::env::var("ENABLE_MAILBOX_PREVIEW").is_ok() {
+    missive::preview::PreviewServer::new("127.0.0.1:3025", mailer.storage())?
+        .spawn();
 }
 ```
 
@@ -433,7 +285,7 @@ By default, `MemoryStorage` keeps all emails. For long-running dev servers:
 ```rust
 // Periodically clear old emails
 tokio::spawn(async move {
-    let mut interval = tokio::time::interval(Duration::from_secs(3600));
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
     loop {
         interval.tick().await;
         if storage.count() > 100 {
@@ -450,14 +302,5 @@ tokio::spawn(async move {
 The mailbox preview is for development only. In production:
 
 1. Use a real email provider (`resend`, `sendgrid`, etc.)
-2. Don't mount the preview routes or start the preview server
-3. Consider disabling the `preview` feature entirely
-
-```rust
-// Only compile preview code in dev builds
-#[cfg(debug_assertions)]
-{
-    let storage = mailer.storage();
-    missive::preview::PreviewServer::new("127.0.0.1:3025", storage)?.spawn();
-}
-```
+2. Do not mount custom preview routes or start the preview server
+3. Disable the `preview` feature in production builds

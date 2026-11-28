@@ -1,23 +1,17 @@
-//! Preview UI tests.
+//! Framework-agnostic preview core tests.
 //!
-//! Tests for the mailbox preview functionality, inspired by Swoosh's MailboxPreviewTest.
+//! Tests the `missive::preview::core` helpers directly without an HTTP framework.
+//! Standalone server HTTP tests live in `tests/preview_standalone_test.rs`.
 //!
-//! Run with: cargo test --features dev --test preview_test
+//! Run with: cargo test --features preview --test preview_test
 
-use std::sync::Arc;
+use jiff::Timestamp;
+use missive::preview::core::{self, AttachmentError, EmailListResponse, PreviewConfig};
+use missive::{Attachment, Email, MailError, MemoryStorage, Storage};
 
-use http_body_util::BodyExt;
-use missive::{Attachment, Email, MemoryStorage, Storage};
-use tower::ServiceExt;
+fn create_test_storage() -> MemoryStorage {
+    let storage = MemoryStorage::new();
 
-// Re-use axum types from missive's dependency
-use missive::preview::reexports::*;
-
-/// Create test storage with sample emails.
-fn create_test_storage() -> Arc<MemoryStorage> {
-    let storage = MemoryStorage::shared();
-
-    // Email 1: Full-featured email with all fields
     let email1 = Email::new()
         .subject("Peace, love, not war")
         .from(("Admin", "admin@avengers.org"))
@@ -38,7 +32,6 @@ fn create_test_storage() -> Arc<MemoryStorage> {
             Attachment::from_bytes("file.png", b"fake png data".to_vec()).content_type("image/png"),
         );
 
-    // Email 2: Minimal email with emoji in subject
     let email2 = Email::new()
         .subject("Avengers Assemble! 🦸‍♂️")
         .from("noreply@shield.gov")
@@ -52,437 +45,230 @@ fn create_test_storage() -> Arc<MemoryStorage> {
     storage
 }
 
-/// Create empty storage.
-fn create_empty_storage() -> Arc<MemoryStorage> {
-    MemoryStorage::shared()
-}
-
 // ============================================================================
-// JSON API Tests
+// Listing & JSON Serialization Tests
 // ============================================================================
 
-#[tokio::test]
-async fn test_json_renders_emails() {
+#[test]
+fn list_emails_serializes_full_response_with_rfc3339_timestamps() {
     let storage = create_test_storage();
-    let app = missive::preview::mailbox_router(storage);
+    let response = EmailListResponse {
+        data: core::list_emails(&storage),
+    };
+    let json = serde_json::to_value(&response).unwrap();
 
-    let response = app
-        .oneshot(Request::builder().uri("/json").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(content_type.contains("application/json"));
-
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-    // Check structure
-    assert!(json.get("data").is_some());
     let data = json["data"].as_array().unwrap();
     assert_eq!(data.len(), 2);
+    // Newest first
+    assert_eq!(data[0]["subject"], "Avengers Assemble! 🦸‍♂️");
+    assert_eq!(data[1]["subject"], "Peace, love, not war");
 
-    // Emails are returned newest-first, so find by subject
-    let email1 = data
-        .iter()
-        .find(|e| e["subject"] == "Peace, love, not war")
-        .unwrap();
+    let email1 = &data[1];
     assert_eq!(email1["from"], "\"Admin\" <admin@avengers.org>");
     assert_eq!(email1["reply_to"], "maria.hill@avengers.org");
-
-    // Check to/cc/bcc arrays
-    let to = email1["to"].as_array().unwrap();
-    assert_eq!(to.len(), 1);
-    assert_eq!(to[0], "random@villain.me");
-
-    let cc = email1["cc"].as_array().unwrap();
-    assert_eq!(cc.len(), 2);
-
-    let bcc = email1["bcc"].as_array().unwrap();
-    assert_eq!(bcc.len(), 2);
-
-    // Check headers
+    assert_eq!(email1["to"], serde_json::json!(["random@villain.me"]));
+    assert_eq!(email1["cc"].as_array().unwrap().len(), 2);
+    assert_eq!(email1["bcc"].as_array().unwrap().len(), 2);
     assert_eq!(email1["headers"]["X-Magic-Number"], "7");
 
-    // Check provider_options
+    let sent_at = email1["sent_at"].as_str().unwrap();
+    assert!(sent_at.parse::<Timestamp>().is_ok());
+
     let provider_options = email1["provider_options"].as_array().unwrap();
     assert_eq!(provider_options.len(), 1);
     assert_eq!(provider_options[0]["key"], "template_model");
 
-    // Check attachments
     let attachments = email1["attachments"].as_array().unwrap();
     assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0]["index"], 0);
     assert_eq!(attachments[0]["filename"], "file.png");
     assert_eq!(attachments[0]["content_type"], "image/png");
     assert_eq!(attachments[0]["type"], "attachment");
+    assert_eq!(attachments[0]["size"], b"fake png data".len());
 
-    // Check second email (with emoji)
-    let email2 = data
-        .iter()
-        .find(|e| e["subject"] == "Avengers Assemble! 🦸‍♂️")
-        .unwrap();
-    assert!(email2["bcc"].as_array().unwrap().is_empty());
+    let email2 = &data[0];
     assert!(email2["cc"].as_array().unwrap().is_empty());
+    assert!(email2["bcc"].as_array().unwrap().is_empty());
     assert!(email2["attachments"].as_array().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn test_json_empty_storage() {
-    let storage = create_empty_storage();
-    let app = missive::preview::mailbox_router(storage);
+#[test]
+fn list_emails_on_empty_storage_serializes_empty_data_array() {
+    let storage = MemoryStorage::new();
+    let response = EmailListResponse {
+        data: core::list_emails(&storage),
+    };
+    let json = serde_json::to_value(&response).unwrap();
 
-    let response = app
-        .oneshot(Request::builder().uri("/json").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-    let data = json["data"].as_array().unwrap();
-    assert!(data.is_empty());
+    assert!(json["data"].as_array().unwrap().is_empty());
 }
 
 // ============================================================================
-// Index Tests
+// Index Rendering & CSP Nonce Tests
 // ============================================================================
 
-#[tokio::test]
-async fn test_index_renders_html() {
+#[test]
+fn render_index_renders_emails_escapes_html_and_sandboxes_iframe() {
     let storage = create_test_storage();
-    let app = missive::preview::mailbox_router(storage);
+    storage.push(
+        Email::new()
+            .from(("<script>alert(1)</script>", "xss@example.com"))
+            .subject("<b>Urgent</b> & 'quoted'"),
+    );
 
-    let response = app
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let emails = core::list_emails(&storage);
+    let html = core::render_index(&emails, None, None);
 
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(content_type.contains("text/html"));
-
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let html = String::from_utf8(body.to_vec()).unwrap();
-
-    // Should contain email subjects
     assert!(html.contains("Peace, love, not war"));
     assert!(html.contains("Avengers Assemble!"));
-    assert!(html.contains("2 messages"));
+    assert!(html.contains("3 messages"));
+    assert!(html.contains("&lt;b&gt;Urgent&lt;/b&gt; &amp; &#x27;quoted&#x27;"));
+    assert!(!html.contains("<b>Urgent</b>"));
     assert!(html.contains(r#"<iframe src="${basePath}/${emailId}/html" sandbox=""></iframe>"#));
     assert!(!html.contains("allow-same-origin"));
     assert!(!html.contains("allow-scripts"));
 }
 
-#[tokio::test]
-async fn test_index_empty_state() {
-    let storage = create_empty_storage();
-    let app = missive::preview::mailbox_router(storage);
+#[test]
+fn render_index_empty_and_singular_message_counts() {
+    let empty_html = core::render_index(&[], None, None);
+    assert!(empty_html.contains("No emails yet"));
+    assert!(empty_html.contains("0 messages"));
 
-    let response = app
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let storage = MemoryStorage::new();
+    storage.push(Email::new().subject("Solo"));
+    let single_html = core::render_index(&core::list_emails(&storage), None, None);
+    assert!(!single_html.contains("No emails yet"));
+    assert!(single_html.contains("1 message<"));
+}
 
-    assert_eq!(response.status(), StatusCode::OK);
+#[test]
+fn render_index_applies_and_escapes_csp_nonces() {
+    let config = PreviewConfig {
+        script_nonce: Some("script\"nonce<1>".to_string()),
+        style_nonce: Some("style'nonce&2".to_string()),
+    };
 
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let html = String::from_utf8(body.to_vec()).unwrap();
+    let html = core::render_index(
+        &[],
+        config.script_nonce.as_deref(),
+        config.style_nonce.as_deref(),
+    );
 
-    assert!(html.contains("No emails yet"));
-    assert!(html.contains("0 messages"));
+    assert!(html.contains(r#"<style nonce="style&#x27;nonce&amp;2">"#));
+    assert!(html.contains(r#"<script nonce="script&quot;nonce&lt;1&gt;">"#));
 }
 
 // ============================================================================
-// Single Email View Tests
+// Retrieval, Deletion & Clearing Tests
 // ============================================================================
 
-#[tokio::test]
-async fn test_view_email_by_id() {
+#[test]
+fn get_delete_and_clear_emails_manage_storage() {
     let storage = create_test_storage();
-    let emails = storage.all();
-    // Find the email with attachments (Peace, love, not war)
-    let target_email = emails
-        .iter()
-        .find(|e| e.email.subject_line() == "Peace, love, not war")
-        .unwrap();
-    let target_id = &target_email.id;
+    let all = core::list_emails(&storage);
+    let first_id = all[0].id.clone();
+    let second_id = all[1].id.clone();
 
-    let app = missive::preview::mailbox_router(storage);
+    let fetched = core::get_email(&storage, &first_id).unwrap();
+    assert_eq!(fetched.subject, all[0].subject);
+    assert!(core::get_email(&storage, "nonexistent-id").is_none());
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/{}", target_id))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    assert!(core::delete_email(&storage, &first_id));
+    assert!(!core::delete_email(&storage, &first_id));
+    assert!(core::get_email(&storage, &first_id).is_none());
+    assert!(core::get_email(&storage, &second_id).is_some());
 
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-    assert_eq!(json["subject"], "Peace, love, not war");
-}
-
-#[tokio::test]
-async fn test_view_email_not_found() {
-    let storage = create_test_storage();
-    let app = missive::preview::mailbox_router(storage);
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/nonexistent-id")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    core::clear_emails(&storage);
+    assert!(core::list_emails(&storage).is_empty());
 }
 
 // ============================================================================
-// HTML Body Tests
+// HTML Body & CID Inline Rewriting Tests
 // ============================================================================
 
-#[tokio::test]
-async fn test_email_html_body() {
-    let storage = create_test_storage();
-    let emails = storage.all();
-    let target_email = emails
-        .iter()
-        .find(|e| e.email.subject_line() == "Peace, love, not war")
-        .unwrap();
-    let target_id = &target_email.id;
-
-    let app = missive::preview::mailbox_router(storage);
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/{}/html", target_id))
-                .body(Body::empty())
-                .unwrap(),
+#[test]
+fn get_email_html_rewrites_cid_references_for_content_id_and_filename() {
+    let storage = MemoryStorage::new();
+    let email = Email::new()
+        .subject("Inline images")
+        .html_body(
+            r#"<img src="cid:company-logo"><img src="cid:badge.png"><img src="cid:unknown">"#,
         )
-        .await
-        .unwrap();
+        .attachment(
+            Attachment::from_bytes("logo.png", vec![1, 2, 3])
+                .inline()
+                .content_id("company-logo"),
+        )
+        .attachment(Attachment::from_bytes("badge.png", vec![4, 5, 6]).inline());
 
-    assert_eq!(response.status(), StatusCode::OK);
+    let id = storage.push(email);
+    let html = core::get_email_html(&storage, &id).unwrap();
 
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(content_type.contains("text/html"));
-    assert_eq!(response.headers()["content-security-policy"], "sandbox");
+    assert_eq!(
+        html,
+        format!(
+            r#"<img src="{id}/attachments/0"><img src="{id}/attachments/1"><img src="cid:unknown">"#
+        )
+    );
+}
 
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let html = String::from_utf8(body.to_vec()).unwrap();
+#[test]
+fn get_email_html_returns_none_for_missing_email_or_text_only_email() {
+    let storage = MemoryStorage::new();
+    let text_only_id = storage.push(Email::new().subject("Text").text_body("Plain only"));
 
-    assert!(html.contains("<p>Lorem ipsum dolor sit amet</p>"));
+    assert!(core::get_email_html(&storage, &text_only_id).is_none());
+    assert!(core::get_email_html(&storage, "nonexistent-id").is_none());
 }
 
 // ============================================================================
-// Attachment Tests
+// Attachment Retrieval & Content-Disposition Escaping Tests
 // ============================================================================
 
-#[tokio::test]
-async fn test_download_attachment() {
-    let storage = create_test_storage();
-    let emails = storage.all();
-    // Find email with attachments
-    let target_email = emails
-        .iter()
-        .find(|e| !e.email.attachments().is_empty())
-        .unwrap();
-    let target_id = &target_email.id;
-
-    let app = missive::preview::mailbox_router(storage);
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/{}/attachments/0", target_id))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let content_disposition = response
-        .headers()
-        .get("content-disposition")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert_eq!(content_disposition, "attachment; filename=\"file.png\"");
-
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert_eq!(content_type, "image/png");
-
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&body[..], b"fake png data");
+#[test]
+fn content_disposition_escapes_quotes_backslashes_and_strips_controls() {
+    assert_eq!(
+        core::content_disposition_attachment("draft\\report\"\r\n\0.txt"),
+        r#"attachment; filename="draft\\report\".txt""#
+    );
+    assert_eq!(
+        core::content_disposition_attachment("file.png"),
+        r#"attachment; filename="file.png""#
+    );
 }
 
-#[tokio::test]
-async fn test_download_attachment_not_found() {
-    let storage = create_test_storage();
-    let emails = storage.all();
-    let target_email = emails
-        .iter()
-        .find(|e| !e.email.attachments().is_empty())
-        .unwrap();
-    let target_id = &target_email.id;
-
-    let app = missive::preview::mailbox_router(storage);
-
-    // Attachment index out of bounds
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/{}/attachments/99", target_id))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-}
-
-const ESCAPED_DISPOSITION: &str = r#"attachment; filename="draft\\report\".txt""#;
-
-fn attachment_error_fixture() -> (Arc<MemoryStorage>, String) {
-    let storage = create_empty_storage();
+#[test]
+fn get_attachment_returns_data_and_distinguishes_missing_from_unreadable() {
+    let storage = MemoryStorage::new();
     let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     std::fs::write(&path, b"lazy attachment").unwrap();
     let lazy = Attachment::from_path_lazy(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
+
     let id = storage.push(
         Email::new()
-            .attachment(Attachment::from_bytes("draft\\report\"\r\n\0.txt", vec![1]))
+            .attachment(
+                Attachment::from_bytes("file.png", b"fake png data".to_vec())
+                    .content_type("image/png"),
+            )
             .attachment(lazy),
     );
-    (storage, id)
-}
 
-#[tokio::test]
-async fn axum_escapes_download_filename_and_distinguishes_read_errors() {
-    let (storage, id) = attachment_error_fixture();
-    let app = missive::preview::mailbox_router(storage);
+    let attachment = core::get_attachment(&storage, &id, 0).unwrap();
+    assert_eq!(attachment.filename, "file.png");
+    assert_eq!(attachment.content_type, "image/png");
+    assert_eq!(attachment.data, b"fake png data");
 
-    for (uri, expected) in [
-        (format!("/{id}/attachments/0"), StatusCode::OK),
-        (
-            format!("/{id}/attachments/1"),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        ),
-        (
-            "/missing-email/attachments/0".to_owned(),
-            StatusCode::NOT_FOUND,
-        ),
-    ] {
-        let response = app
-            .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), expected);
-        if expected == StatusCode::OK {
-            assert_eq!(
-                response.headers()["content-disposition"],
-                ESCAPED_DISPOSITION
-            );
-        }
-    }
-}
+    let unreadable = core::get_attachment(&storage, &id, 1).unwrap_err();
+    assert!(matches!(
+        unreadable,
+        AttachmentError::Read(MailError::AttachmentFileNotFound(_))
+    ));
 
-#[cfg(feature = "preview-actix")]
-#[actix_web::test]
-async fn actix_escapes_download_filename_and_distinguishes_read_errors() {
-    use actix_web::{http::StatusCode, test, App};
-    use missive::preview::{actix_configure, ActixAppState, PreviewConfig};
+    let out_of_bounds = core::get_attachment(&storage, &id, 99).unwrap_err();
+    assert!(matches!(out_of_bounds, AttachmentError::NotFound));
 
-    let (storage, id) = attachment_error_fixture();
-    let state = ActixAppState {
-        storage,
-        config: PreviewConfig::default(),
-    };
-    let app = test::init_service(App::new().configure(|cfg| actix_configure(cfg, state))).await;
-
-    for (uri, expected) in [
-        (format!("/{id}/attachments/0"), StatusCode::OK),
-        (
-            format!("/{id}/attachments/1"),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        ),
-        (
-            "/missing-email/attachments/0".to_owned(),
-            StatusCode::NOT_FOUND,
-        ),
-    ] {
-        let response =
-            test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
-        assert_eq!(response.status(), expected);
-        if expected == StatusCode::OK {
-            assert_eq!(
-                response.headers().get("content-disposition").unwrap(),
-                ESCAPED_DISPOSITION,
-            );
-        }
-    }
-}
-
-// ============================================================================
-// Clear All Tests
-// ============================================================================
-
-#[tokio::test]
-async fn test_clear_all() {
-    let storage = create_test_storage();
-    assert_eq!(storage.all().len(), 2);
-
-    let app = missive::preview::mailbox_router(Arc::clone(&storage));
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/clear")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert!(storage.all().is_empty());
+    let missing_email = core::get_attachment(&storage, "missing-email", 0).unwrap_err();
+    assert!(matches!(missing_email, AttachmentError::NotFound));
 }

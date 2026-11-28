@@ -331,14 +331,8 @@ fn handle_index(
     query: &QueryParams,
 ) -> Response<io::Cursor<Vec<u8>>> {
     let emails = core::list_emails(storage);
-    let script_nonce = query
-        .get("script_nonce")
-        .or(config.script_nonce.as_deref())
-        .map(String::from);
-    let style_nonce = query
-        .get("style_nonce")
-        .or(config.style_nonce.as_deref())
-        .map(String::from);
+    let script_nonce = query.get("script_nonce").or(config.script_nonce.as_deref());
+    let style_nonce = query.get("style_nonce").or(config.style_nonce.as_deref());
 
     let html = core::render_index(&emails, script_nonce, style_nonce);
     html_response(html)
