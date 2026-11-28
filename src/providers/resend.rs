@@ -445,12 +445,45 @@ struct ResendBatchResponse {
     data: Vec<ResendResponse>,
 }
 
+fn known_resend_error_code(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim() {
+        "missing_required_field" => Some("missing_required_field"),
+        "invalid_idempotency_key" => Some("invalid_idempotency_key"),
+        "invalid_idempotent_request" => Some("invalid_idempotent_request"),
+        "concurrent_idempotent_requests" => Some("concurrent_idempotent_requests"),
+        "invalid_access" => Some("invalid_access"),
+        "invalid_parameter" => Some("invalid_parameter"),
+        "invalid_region" => Some("invalid_region"),
+        "rate_limit_exceeded" => Some("rate_limit_exceeded"),
+        "missing_api_key" => Some("missing_api_key"),
+        "invalid_api_key" => Some("invalid_api_key"),
+        "invalid_from_address" => Some("invalid_from_address"),
+        "validation_error" => Some("validation_error"),
+        "not_found" => Some("not_found"),
+        "method_not_allowed" => Some("method_not_allowed"),
+        "application_error" => Some("application_error"),
+        "internal_server_error" => Some("internal_server_error"),
+        "restricted_api_key" => Some("restricted_api_key"),
+        "security_error" => Some("security_error"),
+        "invalid_attachment" => Some("invalid_attachment"),
+        "daily_quota_exceeded" => Some("daily_quota_exceeded"),
+        "monthly_quota_exceeded" => Some("monthly_quota_exceeded"),
+        "suspended_account" => Some("suspended_account"),
+        "invalid_domain" => Some("invalid_domain"),
+        "forbidden" => Some("forbidden"),
+        "unauthorized" => Some("unauthorized"),
+        "unprocessable_entity" => Some("unprocessable_entity"),
+        "bad_request" => Some("bad_request"),
+        _ => None,
+    }
+}
+
 fn parse_resend_error(bytes: &[u8], status_code: u16) -> MailError {
     let Ok(error) = serde_json::from_slice::<ResendError>(bytes) else {
         return super::unparseable_json_error("resend", status_code);
     };
 
-    match super::safe_code_token(error.name.as_deref()) {
+    match known_resend_error_code(error.name.as_deref()) {
         Some(code) => MailError::provider_with_code(
             "resend",
             code,

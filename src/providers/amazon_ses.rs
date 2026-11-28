@@ -717,19 +717,26 @@ impl Mailer for AmazonSesMailer {
                 }),
             ))
         } else {
-            Err(match xml.and_then(parse_ses_error_code) {
-                Some(code) => MailError::provider_with_code(
-                    "amazon_ses",
-                    code.clone(),
-                    format!("[{code}] SES request rejected (HTTP {status_code})"),
-                    Some(status_code),
-                ),
-                None => MailError::provider_with_status(
-                    "amazon_ses",
-                    format!("Invalid SES error response (HTTP {status_code})"),
-                    status_code,
-                ),
-            })
+            Err(
+                match xml.map(parse_ses_error).unwrap_or(SesErrorParse::Invalid) {
+                    SesErrorParse::KnownCode(code) => MailError::provider_with_code(
+                        "amazon_ses",
+                        code,
+                        format!("[{code}] SES request rejected (HTTP {status_code})"),
+                        Some(status_code),
+                    ),
+                    SesErrorParse::UnknownCode => MailError::provider_with_status(
+                        "amazon_ses",
+                        format!("SES request rejected (HTTP {status_code})"),
+                        status_code,
+                    ),
+                    SesErrorParse::Invalid => MailError::provider_with_status(
+                        "amazon_ses",
+                        format!("Invalid SES error response (HTTP {status_code})"),
+                        status_code,
+                    ),
+                },
+            )
         }
     }
 
@@ -752,40 +759,121 @@ fn parse_ses_success(xml: &str) -> Option<(String, String)> {
     Some((message_id, request_id))
 }
 
-fn parse_ses_error_code(xml: &str) -> Option<String> {
-    let response = xml_root(xml, "ErrorResponse")?;
-    let ("Error", fields, metadata) = take_xml_element(response)? else {
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+enum SesErrorParse {
+    KnownCode(&'static str),
+    UnknownCode,
+    Invalid,
+}
+
+fn known_ses_error_code(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "AccessDenied" => Some("AccessDenied"),
+        "AccessDeniedException" => Some("AccessDeniedException"),
+        "AccountSendingPaused" => Some("AccountSendingPaused"),
+        "AccountSendingPausedException" => Some("AccountSendingPausedException"),
+        "AlreadyExistsException" => Some("AlreadyExistsException"),
+        "AuthFailure" => Some("AuthFailure"),
+        "Blocked" => Some("Blocked"),
+        "CannotDeleteException" => Some("CannotDeleteException"),
+        "ConfigurationSetDoesNotExist" => Some("ConfigurationSetDoesNotExist"),
+        "ConfigurationSetDoesNotExistException" => Some("ConfigurationSetDoesNotExistException"),
+        "ConfigurationSetSendingPaused" => Some("ConfigurationSetSendingPaused"),
+        "ConfigurationSetSendingPausedException" => Some("ConfigurationSetSendingPausedException"),
+        "DryRunOperation" => Some("DryRunOperation"),
+        "ExpiredToken" => Some("ExpiredToken"),
+        "ExpiredTokenException" => Some("ExpiredTokenException"),
+        "IdempotentParameterMismatch" => Some("IdempotentParameterMismatch"),
+        "IncompleteSignature" => Some("IncompleteSignature"),
+        "InternalError" => Some("InternalError"),
+        "InternalFailure" => Some("InternalFailure"),
+        "InvalidAction" => Some("InvalidAction"),
+        "InvalidClientTokenId" => Some("InvalidClientTokenId"),
+        "InvalidConfigurationSetException" => Some("InvalidConfigurationSetException"),
+        "InvalidParameterCombination" => Some("InvalidParameterCombination"),
+        "InvalidParameterValue" => Some("InvalidParameterValue"),
+        "InvalidQueryParameter" => Some("InvalidQueryParameter"),
+        "InvalidRenderingParameterException" => Some("InvalidRenderingParameterException"),
+        "InvalidSignatureException" => Some("InvalidSignatureException"),
+        "InvalidTemplateException" => Some("InvalidTemplateException"),
+        "LimitExceeded" => Some("LimitExceeded"),
+        "LimitExceededException" => Some("LimitExceededException"),
+        "MailFromDomainNotVerified" => Some("MailFromDomainNotVerified"),
+        "MailFromDomainNotVerifiedException" => Some("MailFromDomainNotVerifiedException"),
+        "MalformedQueryString" => Some("MalformedQueryString"),
+        "MessageRejected" => Some("MessageRejected"),
+        "MissingAction" => Some("MissingAction"),
+        "MissingAuthenticationToken" => Some("MissingAuthenticationToken"),
+        "MissingParameter" => Some("MissingParameter"),
+        "NotAuthorized" => Some("NotAuthorized"),
+        "OptInRequired" => Some("OptInRequired"),
+        "RequestExpired" => Some("RequestExpired"),
+        "RequestThrottled" => Some("RequestThrottled"),
+        "RuleSetDoesNotExistException" => Some("RuleSetDoesNotExistException"),
+        "ServiceUnavailable" => Some("ServiceUnavailable"),
+        "SignatureDoesNotMatch" => Some("SignatureDoesNotMatch"),
+        "TemplateDoesNotExistException" => Some("TemplateDoesNotExistException"),
+        "Throttling" => Some("Throttling"),
+        "ThrottlingException" => Some("ThrottlingException"),
+        "UnrecognizedClientException" => Some("UnrecognizedClientException"),
+        "ValidationError" => Some("ValidationError"),
+        "ValidationException" => Some("ValidationException"),
+        _ => None,
+    }
+}
+
+fn parse_ses_error(xml: &str) -> SesErrorParse {
+    let Some(response) = xml_root(xml, "ErrorResponse") else {
+        return SesErrorParse::Invalid;
     };
-    let metadata = skip_xml_misc(metadata)?;
+    let Some(("Error", fields, metadata)) = take_xml_element(response) else {
+        return SesErrorParse::Invalid;
+    };
+    let Some(metadata) = skip_xml_misc(metadata) else {
+        return SesErrorParse::Invalid;
+    };
     if !metadata.is_empty() {
-        let ("RequestId", request_id, tail) = take_xml_element(metadata)? else {
-            return None;
+        let Some(("RequestId", request_id, tail)) = take_xml_element(metadata) else {
+            return SesErrorParse::Invalid;
         };
-        xml_text(request_id)?;
-        if !skip_xml_misc(tail)?.is_empty() {
-            return None;
+        if xml_text(request_id).is_none()
+            || !skip_xml_misc(tail).is_some_and(|rest| rest.is_empty())
+        {
+            return SesErrorParse::Invalid;
         }
     }
 
     let mut code = None;
     let mut has_message = false;
-    let mut fields = skip_xml_misc(fields)?;
+    let Some(mut fields) = skip_xml_misc(fields) else {
+        return SesErrorParse::Invalid;
+    };
     while !fields.is_empty() {
-        let (tag, value, tail) = take_xml_element(fields)?;
-        let value = xml_text(value)?;
+        let Some((tag, value, tail)) = take_xml_element(fields) else {
+            return SesErrorParse::Invalid;
+        };
+        let Some(value) = xml_text(value) else {
+            return SesErrorParse::Invalid;
+        };
         match tag {
             "Code" if code.is_none() && !value.trim().is_empty() => code = Some(value),
             "Message" if !has_message && !value.trim().is_empty() => has_message = true,
             "Type" | "Detail" => (),
-            _ => return None,
+            _ => return SesErrorParse::Invalid,
         }
-        fields = skip_xml_misc(tail)?;
+        let Some(next) = skip_xml_misc(tail) else {
+            return SesErrorParse::Invalid;
+        };
+        fields = next;
     }
-    if !has_message {
-        return None;
+    let (Some(code), true) = (code, has_message) else {
+        return SesErrorParse::Invalid;
+    };
+
+    match known_ses_error_code(&code) {
+        Some(known) => SesErrorParse::KnownCode(known),
+        None => SesErrorParse::UnknownCode,
     }
-    super::safe_code_token(code.as_deref()).map(str::to_owned)
 }
 
 fn xml_root<'xml>(xml: &'xml str, expected: &str) -> Option<&'xml str> {
@@ -1122,24 +1210,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_ses_error_code_extracts_only_safe_code_without_echoing_message() {
+    fn parse_ses_error_extracts_only_allowlisted_code_without_echoing_message() {
         let valid = "<ErrorResponse><Error><Code>MessageRejected</Code><Message>Unverified address: secret@example.com</Message></Error></ErrorResponse>";
-        assert_eq!(parse_ses_error_code(valid), Some("MessageRejected".into()));
-
-        let overlong_code = "A".repeat(200);
-        let overlong = format!(
-            "<ErrorResponse><Error><Code>{overlong_code}</Code><Message>Denied</Message></Error></ErrorResponse>"
+        assert_eq!(
+            parse_ses_error(valid),
+            SesErrorParse::KnownCode("MessageRejected")
         );
-        assert_eq!(parse_ses_error_code(&overlong), None);
+
+        let credential = "<ErrorResponse><Error><Code>re_live_secret_token_1234567890</Code><Message>Denied</Message></Error></ErrorResponse>";
+        assert_eq!(parse_ses_error(credential), SesErrorParse::UnknownCode);
 
         let pii_code = "<ErrorResponse><Error><Code>secret@example.com</Code><Message>Denied</Message></Error></ErrorResponse>";
-        assert_eq!(parse_ses_error_code(pii_code), None);
+        assert_eq!(parse_ses_error(pii_code), SesErrorParse::UnknownCode);
     }
 
     #[test]
     fn parse_ses_error_rejects_invalid_xml_declaration() {
-        let xml = "<?xml encoding='UTF-8'?><ErrorResponse><Error><Code>Denied</Code><Message>Denied</Message></Error></ErrorResponse>";
-        assert_eq!(parse_ses_error_code(xml), None);
+        let xml = "<?xml encoding='UTF-8'?><ErrorResponse><Error><Code>AccessDenied</Code><Message>Denied</Message></Error></ErrorResponse>";
+        assert_eq!(parse_ses_error(xml), SesErrorParse::Invalid);
     }
 
     #[tokio::test]

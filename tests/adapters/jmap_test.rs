@@ -732,6 +732,55 @@ async fn deliver_rejects_oversized_response_body() {
     assert!(err.to_string().contains("exceeded size limit"));
 }
 
+#[tokio::test]
+async fn deliver_never_leaks_credential_shaped_error_code() {
+    let server = MockServer::start().await;
+    let api_url = format!("{}/api", server.uri());
+    let credential = "re_live_secret_token_1234567890";
+
+    let mailer = JmapMailer::new(&server.uri())
+        .credentials("user", "pass")
+        .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
+        .build()
+        .unwrap();
+
+    // 1. HTTP Problem Details with credential-shaped URN suffix
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "type": format!("urn:ietf:params:jmap:error:{credential}"),
+            "status": 400
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let http_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(http_err.provider_status(), Some(400));
+    assert_eq!(http_err.provider_code(), None);
+    assert!(!format!("{http_err}").contains(credential));
+    assert!(!format!("{http_err:?}").contains(credential));
+
+    // 2. Method-level error with credential-shaped type
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "methodResponses": [
+                ["error", {"type": credential, "description": credential}, "e0"]
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let method_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(method_err.provider_status(), None);
+    assert_eq!(method_err.provider_code(), None);
+    assert!(!format!("{method_err}").contains(credential));
+    assert!(!format!("{method_err:?}").contains(credential));
+}
+
 // ============================================================================
 // Validation Tests
 // ============================================================================

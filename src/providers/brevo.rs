@@ -552,12 +552,39 @@ struct BrevoBatchResponse {
     message_ids: Vec<String>,
 }
 
+fn known_brevo_error_code(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim() {
+        "invalid_parameter" => Some("invalid_parameter"),
+        "missing_parameter" => Some("missing_parameter"),
+        "out_of_range" => Some("out_of_range"),
+        "campaign_processing" => Some("campaign_processing"),
+        "campaign_sent" => Some("campaign_sent"),
+        "document_not_found" => Some("document_not_found"),
+        "reseller_permission_denied" => Some("reseller_permission_denied"),
+        "not_enough_credits" => Some("not_enough_credits"),
+        "permission_denied" => Some("permission_denied"),
+        "duplicate_parameter" => Some("duplicate_parameter"),
+        "duplicate_request" => Some("duplicate_request"),
+        "method_not_allowed" => Some("method_not_allowed"),
+        "unauthorized" => Some("unauthorized"),
+        "account_under_validation" => Some("account_under_validation"),
+        "not_acceptable" => Some("not_acceptable"),
+        "bad_request" => Some("bad_request"),
+        "forbidden" => Some("forbidden"),
+        "not_found" => Some("not_found"),
+        "too_many_requests" => Some("too_many_requests"),
+        "internal_server_error" => Some("internal_server_error"),
+        "service_unavailable" => Some("service_unavailable"),
+        _ => None,
+    }
+}
+
 fn parse_brevo_error(bytes: &[u8], status_code: u16) -> MailError {
     let Ok(error) = serde_json::from_slice::<BrevoError>(bytes) else {
         return super::unparseable_json_error("brevo", status_code);
     };
 
-    match super::safe_code_token(error.code.as_deref()) {
+    match known_brevo_error_code(error.code.as_deref()) {
         Some(code) => MailError::provider_with_code(
             "brevo",
             code,

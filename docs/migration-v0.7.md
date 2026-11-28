@@ -208,7 +208,7 @@ Read failures now abort delivery instead of producing an empty attachment:
 ```rust
 match client.deliver(email).await {
     Ok(result) => tracing::info!(message_id = %result.message_id, "email sent"),
-    Err(missive::MailError::AttachmentReadError { path, source }) => {
+    Err(missive::MailError::AttachmentReadError { path, source, .. }) => {
         eprintln!("failed to read attachment {path}: {source}");
     }
     Err(error) => return Err(error),

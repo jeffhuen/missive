@@ -32,22 +32,6 @@ const USER_AGENT: &str = concat!("missive/", env!("CARGO_PKG_VERSION"));
 #[cfg(feature = "_http")]
 pub(super) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
-#[cfg(all(
-    feature = "_http",
-    any(
-        feature = "resend",
-        feature = "unsent",
-        feature = "brevo",
-        feature = "mailjet",
-        feature = "socketlabs",
-        feature = "amazon_ses",
-        feature = "gmail",
-        feature = "jmap",
-        test
-    )
-))]
-const MAX_ERROR_CODE_LEN: usize = 64;
-
 #[cfg(feature = "_http")]
 #[derive(Clone)]
 struct HttpClient {
@@ -116,6 +100,69 @@ fn response_content_length(response: &reqwest::Response) -> Option<u64> {
         .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
+#[cfg(feature = "_http")]
+fn initial_response_capacity(content_length: Option<u64>, max_bytes: usize) -> usize {
+    // Cap initial allocation so a lying Content-Length near max_bytes cannot
+    // pre-allocate a full MiB for a tiny or truncated body.
+    const MAX_INITIAL_CAPACITY: usize = 64 * 1024;
+    content_length
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(MAX_INITIAL_CAPACITY))
+}
+
+#[cfg(feature = "_http")]
+fn map_body_read_error(
+    provider: &'static str,
+    status: u16,
+    err: &reqwest::Error,
+) -> crate::MailError {
+    let message = if err.is_timeout() {
+        "response body read timed out"
+    } else {
+        "failed to read response body"
+    };
+    crate::MailError::provider_with_status(provider, message, status)
+}
+
+#[cfg(all(
+    feature = "_http",
+    any(all(target_family = "wasm", target_os = "unknown"), test)
+))]
+async fn read_bounded_stream<S, C, E>(
+    stream: S,
+    provider: &'static str,
+    status: u16,
+    content_length: Option<u64>,
+    max_bytes: usize,
+    map_err: impl FnOnce(E) -> crate::MailError,
+) -> Result<Vec<u8>, crate::MailError>
+where
+    S: futures_core::Stream<Item = Result<C, E>>,
+    C: AsRef<[u8]>,
+{
+    let mut stream = std::pin::pin!(stream);
+    let mut bytes = Vec::with_capacity(initial_response_capacity(content_length, max_bytes));
+
+    while let Some(next) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        let chunk = match next {
+            Ok(chunk) => chunk,
+            Err(err) => return Err(map_err(err)),
+        };
+        let chunk = chunk.as_ref();
+        let remaining = max_bytes.saturating_sub(bytes.len());
+        if chunk.len() > remaining {
+            return Err(crate::MailError::provider_with_status(
+                provider,
+                "response body exceeded size limit",
+                status,
+            ));
+        }
+        bytes.extend_from_slice(chunk);
+    }
+
+    Ok(bytes)
+}
+
 #[cfg(all(
     feature = "_http",
     not(all(target_family = "wasm", target_os = "unknown"))
@@ -127,15 +174,13 @@ async fn read_response_body_bounded(
     content_length: Option<u64>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, crate::MailError> {
-    // Cap initial allocation so a lying Content-Length near max_bytes cannot
-    // pre-allocate a full MiB for a tiny or truncated body.
-    const MAX_INITIAL_CAPACITY: usize = 64 * 1024;
-    let initial_capacity = content_length
-        .and_then(|len| usize::try_from(len).ok())
-        .map_or(0, |len| len.min(max_bytes).min(MAX_INITIAL_CAPACITY));
-    let mut bytes = Vec::with_capacity(initial_capacity);
+    let mut bytes = Vec::with_capacity(initial_response_capacity(content_length, max_bytes));
 
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| map_body_read_error(provider, status, &err))?
+    {
         let remaining = max_bytes.saturating_sub(bytes.len());
         if chunk.len() > remaining {
             return Err(crate::MailError::provider_with_status(
@@ -155,18 +200,18 @@ async fn read_response_body_bounded(
     response: reqwest::Response,
     provider: &'static str,
     status: u16,
-    _content_length: Option<u64>,
+    content_length: Option<u64>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, crate::MailError> {
-    let bytes = response.bytes().await?;
-    if bytes.len() > max_bytes {
-        return Err(crate::MailError::provider_with_status(
-            provider,
-            "response body exceeded size limit",
-            status,
-        ));
-    }
-    Ok(bytes.to_vec())
+    read_bounded_stream(
+        response.bytes_stream(),
+        provider,
+        status,
+        content_length,
+        max_bytes,
+        |err| map_body_read_error(provider, status, &err),
+    )
+    .await
 }
 
 #[cfg(feature = "_http")]
@@ -252,37 +297,10 @@ fn unparseable_json_error(provider: &'static str, status_code: u16) -> crate::Ma
     )
 }
 
-#[cfg(all(
-    feature = "_http",
-    any(
-        feature = "resend",
-        feature = "unsent",
-        feature = "brevo",
-        feature = "mailjet",
-        feature = "socketlabs",
-        feature = "amazon_ses",
-        feature = "gmail",
-        feature = "jmap",
-        test
-    )
-))]
-fn safe_code_token(raw: Option<&str>) -> Option<&str> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_ERROR_CODE_LEN
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return None;
-    }
-    Some(trimmed)
-}
-
 #[cfg(all(test, feature = "_http"))]
 mod tests {
     use super::{
-        default_http_client, read_bounded_bytes, read_bounded_json, safe_code_token,
+        default_http_client, read_bounded_bytes, read_bounded_json, read_bounded_stream,
         unparseable_json_error, HttpClient, DEFAULT_HTTP_TIMEOUT, MAX_RESPONSE_BYTES, USER_AGENT,
     };
 
@@ -329,23 +347,105 @@ mod tests {
         );
     }
 
-    #[test]
-    fn safe_code_token_accepts_identifiers_and_rejects_pii() {
+    #[tokio::test]
+    async fn read_bounded_stream_aborts_immediately_on_overflow_without_polling_further() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll};
+
+        struct InfiniteChunkStream {
+            polls: Arc<AtomicUsize>,
+            chunk_size: usize,
+        }
+
+        impl futures_core::Stream for InfiniteChunkStream {
+            type Item = Result<Vec<u8>, &'static str>;
+
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                Poll::Ready(Some(Ok(vec![b'x'; self.chunk_size])))
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let stream = InfiniteChunkStream {
+            polls: Arc::clone(&polls),
+            chunk_size: 64 * 1024,
+        };
+
+        // 1 MiB / 64 KiB = 16 full chunks fit; the 17th chunk overflows and must abort immediately.
+        let err = read_bounded_stream(
+            stream,
+            "test_provider",
+            502,
+            None,
+            MAX_RESPONSE_BYTES,
+            |_| {
+                crate::MailError::provider_with_status(
+                    "test_provider",
+                    "failed to read response body",
+                    502,
+                )
+            },
+        )
+        .await
+        .expect_err("infinite lengthless stream exceeding 1 MiB must fail");
+
+        assert_eq!(polls.load(Ordering::SeqCst), 17);
+        assert_eq!(err.kind(), "provider_error");
+        assert_eq!(err.provider_status(), Some(502));
+        assert!(err.to_string().contains("exceeded size limit"));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_stream_preserves_status_on_stream_read_error() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct FailingAfterOneChunk {
+            sent_first: bool,
+        }
+
+        impl futures_core::Stream for FailingAfterOneChunk {
+            type Item = Result<Vec<u8>, &'static str>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                if !self.sent_first {
+                    self.sent_first = true;
+                    Poll::Ready(Some(Ok(b"{\"partial\":".to_vec())))
+                } else {
+                    Poll::Ready(Some(Err("connection reset")))
+                }
+            }
+        }
+
+        let err = read_bounded_stream(
+            FailingAfterOneChunk { sent_first: false },
+            "test_provider",
+            429,
+            Some(100),
+            MAX_RESPONSE_BYTES,
+            |_| {
+                crate::MailError::provider_with_status(
+                    "test_provider",
+                    "failed to read response body",
+                    429,
+                )
+            },
+        )
+        .await
+        .expect_err("stream error after headers must preserve status");
+
+        assert_eq!(err.kind(), "provider_error");
+        assert_eq!(err.provider_status(), Some(429));
         assert_eq!(
-            safe_code_token(Some("rate_limit_exceeded")),
-            Some("rate_limit_exceeded")
+            err.to_string(),
+            "provider error (test_provider): failed to read response body"
         );
-        assert_eq!(safe_code_token(Some("mj-0013")), Some("mj-0013"));
-        assert_eq!(
-            safe_code_token(Some("  UNAUTHENTICATED  ")),
-            Some("UNAUTHENTICATED")
-        );
-        assert_eq!(safe_code_token(Some("")), None);
-        assert_eq!(safe_code_token(Some("   ")), None);
-        assert_eq!(safe_code_token(Some("secret@example.com")), None);
-        assert_eq!(safe_code_token(Some("invalid user@example.com")), None);
-        assert_eq!(safe_code_token(Some("a.b")), None);
-        assert_eq!(safe_code_token(Some(&"a".repeat(65))), None);
     }
 
     #[test]

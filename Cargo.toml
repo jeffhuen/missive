@@ -25,7 +25,7 @@ default = []
 wasm = []  # Explicit opt-in marker for wasm32 docs/CI; target-specific deps do the platform wiring
 
 # Internal features (not for direct use)
-_http = ["dep:reqwest", "_async_attachment_io"]  # Shared HTTP client for API-based providers
+_http = ["dep:reqwest", "dep:futures-core", "_async_attachment_io"]  # Shared HTTP client for API-based providers
 _aws_sig = ["dep:hmac", "dep:sha2", "dep:hex", "dep:urlencoding"]  # AWS Signature v4
 _async_attachment_io = ["dep:tokio"]  # Async lazy attachment file reads for async providers
 
@@ -105,11 +105,13 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 chrono = { version = "0.4", features = ["serde", "wasmbind"] }
-reqwest = { version = "0.12", default-features = false, features = ["json"], optional = true }
+futures-core = { version = "0.3", default-features = false, optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"], optional = true }
 uuid = { version = "1", features = ["v4", "js"] }
 web-time = "1"
 
 [dev-dependencies]
+futures-core = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["full", "test-util"] }
 wiremock = "0.6"
 serde_urlencoded = "0.7"

@@ -293,7 +293,7 @@ impl JmapMailer {
         let mut identity_id = None;
         for (method, result, _) in &jmap_response.method_responses {
             if method == "error" {
-                return Err(match safe_jmap_error_code(result["type"].as_str()) {
+                return Err(match known_jmap_method_error(result["type"].as_str()) {
                     Some(code) => MailError::provider_with_code(
                         "jmap",
                         code,
@@ -775,7 +775,7 @@ impl Mailer for JmapMailer {
             self.invalidate_session(&session)?;
         }
         if let Some((error, fallback_message)) = first_error {
-            return Err(match safe_jmap_error_code(error["type"].as_str()) {
+            return Err(match known_jmap_method_error(error["type"].as_str()) {
                 Some(code) => MailError::provider_with_code(
                     "jmap",
                     code,
@@ -815,12 +815,65 @@ impl Mailer for JmapMailer {
 // JMAP Protocol Types
 // ============================================================================
 
-fn safe_jmap_error_code(raw: Option<&str>) -> Option<&str> {
-    let trimmed = raw?.trim();
-    if let Some(suffix) = trimmed.strip_prefix("urn:ietf:params:jmap:error:") {
-        return super::safe_code_token(Some(suffix)).map(|_| trimmed);
+fn known_jmap_problem_type(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim() {
+        "urn:ietf:params:jmap:error:unknownCapability" => {
+            Some("urn:ietf:params:jmap:error:unknownCapability")
+        }
+        "urn:ietf:params:jmap:error:notJSON" => Some("urn:ietf:params:jmap:error:notJSON"),
+        "urn:ietf:params:jmap:error:notRequest" => Some("urn:ietf:params:jmap:error:notRequest"),
+        "urn:ietf:params:jmap:error:limit" => Some("urn:ietf:params:jmap:error:limit"),
+        _ => None,
     }
-    super::safe_code_token(Some(trimmed))
+}
+
+fn known_jmap_method_error(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim() {
+        // RFC 8620 Section 3.6.2 MethodError types
+        "serverUnavailable" => Some("serverUnavailable"),
+        "serverFail" => Some("serverFail"),
+        "serverPartialFail" => Some("serverPartialFail"),
+        "unknownMethod" => Some("unknownMethod"),
+        "invalidArguments" => Some("invalidArguments"),
+        "invalidResultReference" => Some("invalidResultReference"),
+        "forbidden" => Some("forbidden"),
+        "accountNotFound" => Some("accountNotFound"),
+        "accountNotSupportedByMethod" => Some("accountNotSupportedByMethod"),
+        "accountReadOnly" => Some("accountReadOnly"),
+        "requestTooLarge" => Some("requestTooLarge"),
+        "cannotCalculateChanges" => Some("cannotCalculateChanges"),
+        "stateMismatch" => Some("stateMismatch"),
+        "anchorNotFound" => Some("anchorNotFound"),
+        "unsupportedSort" => Some("unsupportedSort"),
+        "unsupportedFilter" => Some("unsupportedFilter"),
+        "tooManyChanges" => Some("tooManyChanges"),
+        "fromAccountNotFound" => Some("fromAccountNotFound"),
+        "fromAccountNotSupportedByMethod" => Some("fromAccountNotSupportedByMethod"),
+        // RFC 8620 Section 5.3 & RFC 8621 Section 4/7 SetError types
+        "overQuota" => Some("overQuota"),
+        "tooLarge" => Some("tooLarge"),
+        "rateLimit" => Some("rateLimit"),
+        "notFound" => Some("notFound"),
+        "invalidProperties" => Some("invalidProperties"),
+        "singleton" => Some("singleton"),
+        "alreadyExists" => Some("alreadyExists"),
+        "invalidPatch" => Some("invalidPatch"),
+        "willDestroy" => Some("willDestroy"),
+        "mailboxHasChild" => Some("mailboxHasChild"),
+        "mailboxHasEmail" => Some("mailboxHasEmail"),
+        "blobNotFound" => Some("blobNotFound"),
+        "tooManyKeywords" => Some("tooManyKeywords"),
+        "tooManyMailboxes" => Some("tooManyMailboxes"),
+        "invalidEmail" => Some("invalidEmail"),
+        "tooManyRecipients" => Some("tooManyRecipients"),
+        "noRecipients" => Some("noRecipients"),
+        "invalidRecipients" => Some("invalidRecipients"),
+        "forbiddenMailFrom" => Some("forbiddenMailFrom"),
+        "forbiddenFrom" => Some("forbiddenFrom"),
+        "forbiddenToSend" => Some("forbiddenToSend"),
+        "cannotUnsend" => Some("cannotUnsend"),
+        _ => None,
+    }
 }
 
 fn parse_jmap_http_error(bytes: &[u8], status_code: u16) -> MailError {
@@ -828,7 +881,7 @@ fn parse_jmap_http_error(bytes: &[u8], status_code: u16) -> MailError {
         return super::unparseable_json_error("jmap", status_code);
     };
 
-    match safe_jmap_error_code(problem.problem_type.as_deref()) {
+    match known_jmap_problem_type(problem.problem_type.as_deref()) {
         Some(code) => MailError::provider_with_code(
             "jmap",
             code,

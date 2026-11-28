@@ -547,12 +547,67 @@ fn batch_message_id(receipt: Option<&str>, index: usize) -> String {
     }
 }
 
-fn safe_error_code(raw: &str) -> &str {
-    super::safe_code_token(Some(raw)).unwrap_or("UnknownError")
+fn known_socketlabs_error_code(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim() {
+        "Warning" => Some("Warning"),
+        "InternalError" => Some("InternalError"),
+        "EmptyMessage" => Some("EmptyMessage"),
+        "EmptyMessages" => Some("EmptyMessages"),
+        "EmptySubject" => Some("EmptySubject"),
+        "EmptyToAddress" => Some("EmptyToAddress"),
+        "InvalidFrom" => Some("InvalidFrom"),
+        "InvalidFromAddress" => Some("InvalidFromAddress"),
+        "InvalidToAddress" => Some("InvalidToAddress"),
+        "InvalidRecipients" => Some("InvalidRecipients"),
+        "InvalidAddress" => Some("InvalidAddress"),
+        "InvalidAuthentication" => Some("InvalidAuthentication"),
+        "AuthenticationFailed" => Some("AuthenticationFailed"),
+        "AuthenticationValidationFailed" => Some("AuthenticationValidationFailed"),
+        "InvalidServerId" => Some("InvalidServerId"),
+        "AccountDisabled" => Some("AccountDisabled"),
+        "TooManyMessages" => Some("TooManyMessages"),
+        "InvalidJson" => Some("InvalidJson"),
+        "InvalidReplyTo" => Some("InvalidReplyTo"),
+        "InvalidReplyToAddress" => Some("InvalidReplyToAddress"),
+        "InvalidCcAddress" => Some("InvalidCcAddress"),
+        "InvalidBccAddress" => Some("InvalidBccAddress"),
+        "InvalidAttachment" => Some("InvalidAttachment"),
+        "InvalidCustomHeaders" => Some("InvalidCustomHeaders"),
+        "InvalidMetadata" => Some("InvalidMetadata"),
+        "InvalidTags" => Some("InvalidTags"),
+        "InvalidCharset" => Some("InvalidCharset"),
+        "InvalidMergeData" => Some("InvalidMergeData"),
+        "InvalidApiTemplate" => Some("InvalidApiTemplate"),
+        "MessageTooLarge" => Some("MessageTooLarge"),
+        "NoValidRecipients" => Some("NoValidRecipients"),
+        "InvalidMessage" => Some("InvalidMessage"),
+        "InvalidApiKey" => Some("InvalidApiKey"),
+        "ServerDisabled" => Some("ServerDisabled"),
+        "ServerNotFound" => Some("ServerNotFound"),
+        "TooManyRecipients" => Some("TooManyRecipients"),
+        "RecipientValidationMaxExceeded" => Some("RecipientValidationMaxExceeded"),
+        "RecipientValidationNoneAccepted" => Some("RecipientValidationNoneAccepted"),
+        "EmailAddressValidationMissingAt" => Some("EmailAddressValidationMissingAt"),
+        "EmailAddressValidationMissingDomain" => Some("EmailAddressValidationMissingDomain"),
+        "EmailAddressValidationInvalid" => Some("EmailAddressValidationInvalid"),
+        "EmailAddressValidationFailed" => Some("EmailAddressValidationFailed"),
+        "Rejected" => Some("Rejected"),
+        "SuppressionList" => Some("SuppressionList"),
+        "InvalidTemplateId" => Some("InvalidTemplateId"),
+        "TemplateNotFound" => Some("TemplateNotFound"),
+        "ApiKeyNotFound" => Some("ApiKeyNotFound"),
+        "Timeout" => Some("Timeout"),
+        "UnknownError" => Some("UnknownError"),
+        _ => None,
+    }
+}
+
+fn safe_error_code(raw: &str) -> &'static str {
+    known_socketlabs_error_code(Some(raw)).unwrap_or("UnknownError")
 }
 
 fn provider_error_from_code(raw_code: &str, message: String, status_code: u16) -> MailError {
-    match super::safe_code_token(Some(raw_code)) {
+    match known_socketlabs_error_code(Some(raw_code)) {
         Some(code) => MailError::provider_with_code("socketlabs", code, message, Some(status_code)),
         None => MailError::provider_with_status("socketlabs", message, status_code),
     }
@@ -560,7 +615,7 @@ fn provider_error_from_code(raw_code: &str, message: String, status_code: u16) -
 
 fn failed_address_error_codes(
     addresses: Option<&[SocketLabsAddressResult]>,
-) -> Vec<(&str, Option<&str>)> {
+) -> Vec<(&'static str, Option<&'static str>)> {
     let Some(addresses) = addresses else {
         return Vec::new();
     };
@@ -577,7 +632,7 @@ fn failed_address_error_codes(
             let bad_code = raw_code.is_some_and(|c| c != "Success");
             if rejected || bad_code {
                 let real_code = match raw_code {
-                    Some(c) if c != "Success" => super::safe_code_token(Some(c)),
+                    Some(c) if c != "Success" => known_socketlabs_error_code(Some(c)),
                     _ => None,
                 };
                 let label = real_code.unwrap_or("Rejected");
@@ -590,13 +645,10 @@ fn failed_address_error_codes(
         .collect()
 }
 
-fn message_failure_reason(mr: &SocketLabsMessageResult) -> Option<(Option<String>, String)> {
+fn message_failure_reason(mr: &SocketLabsMessageResult) -> Option<(Option<&'static str>, String)> {
     let failed_addrs = failed_address_error_codes(mr.address_result.as_deref());
-    let failed_labels: Vec<&str> = failed_addrs.iter().map(|(label, _)| *label).collect();
-    let first_addr_code = failed_addrs
-        .iter()
-        .find_map(|(_, code)| *code)
-        .map(str::to_owned);
+    let failed_labels: Vec<&'static str> = failed_addrs.iter().map(|(label, _)| *label).collect();
+    let first_addr_code = failed_addrs.iter().find_map(|(_, code)| *code);
     let raw_code = mr
         .error_code
         .as_deref()
@@ -610,16 +662,14 @@ fn message_failure_reason(mr: &SocketLabsMessageResult) -> Option<(Option<String
             format!("[Success] address errors: {}", failed_labels.join(", ")),
         )),
         Some(code) if failed_labels.is_empty() => {
-            let structured = super::safe_code_token(Some(code)).map(str::to_owned);
+            let structured = known_socketlabs_error_code(Some(code));
             Some((
                 structured,
                 format!("[{}] message delivery failed", safe_error_code(code)),
             ))
         }
         Some(code) => {
-            let structured = super::safe_code_token(Some(code))
-                .map(str::to_owned)
-                .or(first_addr_code);
+            let structured = known_socketlabs_error_code(Some(code)).or(first_addr_code);
             Some((
                 structured,
                 format!(

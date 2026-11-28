@@ -2,10 +2,32 @@
 
 ## Unreleased
 
+### Changed
+
+- **Breaking:** Marked `MailError::ProviderError` and
+  `MailError::AttachmentReadError` struct variants as `#[non_exhaustive]` so
+  downstream pattern matches require `..`.
+
+### Added
+
+- Added an optional structured `code: Option<String>` field to
+  `MailError::ProviderError`, along with `MailError::provider_with_code(...)`
+  and `MailError::provider_code()`.
+
 ### Fixed
 
 - Redacted provider credentials from configuration `Debug` output.
 - Added a 30-second timeout to HTTP requests made by default provider clients.
+- Bounded all HTTP provider response body reads to 1 MiB (including incremental
+  streaming on `wasm32-unknown-unknown`) and preserved known HTTP status codes
+  when post-header body reads fail.
+- Redacted provider error diagnostics across all HTTP adapters using
+  per-provider static error-code allowlists, avoiding echoing raw response
+  bodies, PII, or credential-shaped tokens.
+- Centralized `User-Agent` attachment and native `reqwest` auth/JSON helpers on
+  the shared HTTP client.
+- Fixed `MailtrapMailer` returning a fabricated UUID when a 2xx response omits
+  `message_ids`; it now returns `MailError::ProviderError`.
 
 ## [0.7.0] - 2026-05-28
 

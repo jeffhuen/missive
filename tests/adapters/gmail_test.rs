@@ -336,6 +336,33 @@ async fn deliver_rejects_oversized_response_body() {
     assert!(err.to_string().contains("exceeded size limit"));
 }
 
+#[tokio::test]
+async fn deliver_never_leaks_credential_shaped_error_code() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+    let credential = "re_live_secret_token_1234567890";
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {
+                "status": credential,
+                "errors": [{"reason": credential}],
+                "message": format!("Invalid token {credential}")
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(401));
+    assert_eq!(err.provider_code(), None);
+    assert!(!format!("{err}").contains(credential));
+    assert!(!format!("{err:?}").contains(credential));
+}
+
 // ============================================================================
 // Validation Tests
 // ============================================================================

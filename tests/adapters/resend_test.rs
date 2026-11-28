@@ -572,6 +572,68 @@ async fn deliver_rejects_oversized_response_body() {
     assert!(err.to_string().contains("exceeded size limit"));
 }
 
+#[tokio::test]
+async fn deliver_never_leaks_credential_shaped_error_code() {
+    let server = MockServer::start().await;
+    let mailer = ResendMailer::new("re_123456789").base_url(server.uri());
+    let credential = "re_live_secret_token_1234567890";
+
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "statusCode": 401,
+            "name": credential,
+            "message": format!("Invalid key {credential}")
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(401));
+    assert_eq!(err.provider_code(), None);
+    assert!(!format!("{err}").contains(credential));
+    assert!(!format!("{err:?}").contains(credential));
+}
+
+#[tokio::test]
+async fn deliver_preserves_http_status_when_error_body_is_truncated() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sensitive = "secret-recipient@example.com";
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 2048];
+        let _ = socket.read(&mut req_buf).await;
+        let truncated = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{\"name\":\"rate_limit_exceeded\",\"message\":\"{sensitive}"
+        );
+        socket.write_all(truncated.as_bytes()).await.unwrap();
+        let _ = socket.shutdown().await;
+    });
+
+    let mailer = ResendMailer::new("re_123456789").base_url(format!("http://{addr}"));
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    server.await.unwrap();
+
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(429));
+    assert_eq!(err.provider_code(), None);
+    assert_eq!(
+        err.to_string(),
+        "provider error (resend): failed to read response body"
+    );
+    assert!(!format!("{err}").contains(sensitive));
+    assert!(!format!("{err:?}").contains(sensitive));
+    assert!(!format!("{err}").contains("127.0.0.1"));
+    assert!(!format!("{err:?}").contains("127.0.0.1"));
+}
+
 // ============================================================================
 // Validation Tests
 // ============================================================================

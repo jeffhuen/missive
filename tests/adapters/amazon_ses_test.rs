@@ -44,8 +44,8 @@ fn error_response() -> ResponseTemplate {
         r#"<?xml version="1.0" encoding="UTF-8"?>
         <ErrorResponse xmlns="http://ses.amazonaws.com/doc/2010-12-01/">
             <Error>
-                <Type>ErrorType</Type>
-                <Code>ErrorCode</Code>
+                <Type>Receiver</Type>
+                <Code>InternalFailure</Code>
                 <Message xmlns="urn:example">Error Message &amp; &quot;details&quot;</Message>
             </Error>
             <RequestId>a97266f7-b062-11e7-b126-6b0f7a9b3379</RequestId>
@@ -261,8 +261,8 @@ async fn api_error_parses_correctly() {
 
     let err = mailer.deliver(&valid_email()).await.unwrap_err();
     assert_eq!(err.provider_status(), Some(500));
-    assert_eq!(err.provider_code(), Some("ErrorCode"));
-    assert!(err.to_string().contains("[ErrorCode]"));
+    assert_eq!(err.provider_code(), Some("InternalFailure"));
+    assert!(err.to_string().contains("[InternalFailure]"));
     assert!(err.to_string().contains("HTTP 500"));
     assert!(!err.to_string().contains("Error Message"));
 }
@@ -271,7 +271,7 @@ async fn api_error_parses_correctly() {
 async fn api_error_with_comments_preserves_the_ses_diagnostic() {
     let server = MockServer::start().await;
     let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
-    let body = "<ErrorResponse><Error><!-- note --><Code>Denied</Code><Message>Access denied</Message></Error></ErrorResponse>";
+    let body = "<ErrorResponse><Error><!-- note --><Code>AccessDenied</Code><Message>Access denied</Message></Error></ErrorResponse>";
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(ResponseTemplate::new(403).set_body_string(body))
@@ -281,10 +281,35 @@ async fn api_error_with_comments_preserves_the_ses_diagnostic() {
 
     let err = mailer.deliver(&valid_email()).await.unwrap_err();
     assert_eq!(err.provider_status(), Some(403));
-    assert_eq!(err.provider_code(), Some("Denied"));
-    assert!(err.to_string().contains("[Denied]"));
+    assert_eq!(err.provider_code(), Some("AccessDenied"));
+    assert!(err.to_string().contains("[AccessDenied]"));
     assert!(err.to_string().contains("HTTP 403"));
     assert!(!err.to_string().contains("Access denied"));
+}
+
+#[tokio::test]
+async fn ses_xml_error_never_leaks_credential_shaped_code() {
+    let server = MockServer::start().await;
+    let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+    let credential = "re_live_secret_token_1234567890";
+    let body = format!(
+        "<ErrorResponse><Error><Type>Sender</Type><Code>{credential}</Code><Message>Denied</Message></Error></ErrorResponse>"
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(403));
+    assert_eq!(err.provider_code(), None);
+    assert!(err.to_string().contains("HTTP 403"));
+    assert!(!format!("{err}").contains(credential));
+    assert!(!format!("{err:?}").contains(credential));
 }
 
 #[tokio::test]

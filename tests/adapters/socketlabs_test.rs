@@ -1200,6 +1200,42 @@ async fn deliver_with_502_html_and_oversized_response_is_bounded_and_redacted() 
     assert!(big_err.to_string().contains("exceeded size limit"));
 }
 
+#[tokio::test]
+async fn deliver_never_leaks_credential_shaped_error_code() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+    let credential = "re_live_secret_token_1234567890";
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "ErrorCode": credential,
+            "MessageResults": [
+                {
+                    "Index": 0,
+                    "ErrorCode": credential,
+                    "AddressResults": [
+                        {
+                            "EmailAddress": "tony.stark@example.com",
+                            "Accepted": false,
+                            "ErrorCode": credential
+                        }
+                    ]
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(400));
+    assert_eq!(err.provider_code(), None);
+    assert!(!format!("{err}").contains(credential));
+    assert!(!format!("{err:?}").contains(credential));
+}
+
 // ============================================================================
 // Provider Name Test
 // ============================================================================

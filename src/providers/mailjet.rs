@@ -309,7 +309,7 @@ impl MailjetMailer {
             None if msg.status.trim().is_empty() => {
                 (None, "missing message status in response".to_string())
             }
-            None => match super::safe_code_token(Some(&msg.status)) {
+            None => match known_mailjet_status(&msg.status) {
                 Some(status) => (None, format!("unexpected message status: {status}")),
                 None => (None, "unexpected message status".to_string()),
             },
@@ -359,22 +359,18 @@ impl MailjetMailer {
             }
         }
 
-        let code = super::safe_code_token(body.error_code.as_deref());
-        let id = super::safe_code_token(body.error_identifier.as_deref());
-        let error_msg = match (code, id) {
-            (Some(code), Some(id)) => {
-                format!("[{code}] request rejected (id: {id}, HTTP {status_code})")
-            }
-            (Some(code), None) => format!("[{code}] request rejected (HTTP {status_code})"),
-            (None, Some(id)) => format!("request rejected (id: {id}, HTTP {status_code})"),
-            (None, None) => format!("request rejected (HTTP {status_code})"),
-        };
-
-        match code {
-            Some(code) => {
-                MailError::provider_with_code("mailjet", code, error_msg, Some(status_code))
-            }
-            None => MailError::provider_with_status("mailjet", error_msg, status_code),
+        match known_mailjet_error_code(body.error_code.as_deref()) {
+            Some(code) => MailError::provider_with_code(
+                "mailjet",
+                code,
+                format!("[{code}] request rejected (HTTP {status_code})"),
+                Some(status_code),
+            ),
+            None => MailError::provider_with_status(
+                "mailjet",
+                format!("request rejected (HTTP {status_code})"),
+                status_code,
+            ),
         }
     }
 }
@@ -497,24 +493,75 @@ impl Mailer for MailjetMailer {
     }
 }
 
-fn first_mailjet_error_code(errors: &[MailjetError]) -> Option<&str> {
+fn known_mailjet_status(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "success" => Some("success"),
+        "error" => Some("error"),
+        _ => None,
+    }
+}
+
+fn known_mailjet_error_code(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim() {
+        "mj-0001" => Some("mj-0001"),
+        "mj-0002" => Some("mj-0002"),
+        "mj-0003" => Some("mj-0003"),
+        "mj-0004" => Some("mj-0004"),
+        "mj-0005" => Some("mj-0005"),
+        "mj-0006" => Some("mj-0006"),
+        "mj-0007" => Some("mj-0007"),
+        "mj-0008" => Some("mj-0008"),
+        "mj-0009" => Some("mj-0009"),
+        "mj-0010" => Some("mj-0010"),
+        "mj-0011" => Some("mj-0011"),
+        "mj-0012" => Some("mj-0012"),
+        "mj-0013" => Some("mj-0013"),
+        "mj-0014" => Some("mj-0014"),
+        "mj-0015" => Some("mj-0015"),
+        "mj-0016" => Some("mj-0016"),
+        "mj-0017" => Some("mj-0017"),
+        "mj-0018" => Some("mj-0018"),
+        "mj-0019" => Some("mj-0019"),
+        "mj-0020" => Some("mj-0020"),
+        "mj-0021" => Some("mj-0021"),
+        "mj-0022" => Some("mj-0022"),
+        "mj-0023" => Some("mj-0023"),
+        "mj-0024" => Some("mj-0024"),
+        "mj-0025" => Some("mj-0025"),
+        "mj-0026" => Some("mj-0026"),
+        "mj-0027" => Some("mj-0027"),
+        "mj-0028" => Some("mj-0028"),
+        "mj-0029" => Some("mj-0029"),
+        "mj-0030" => Some("mj-0030"),
+        "send-0001" => Some("send-0001"),
+        "send-0002" => Some("send-0002"),
+        "send-0003" => Some("send-0003"),
+        "send-0004" => Some("send-0004"),
+        "send-0005" => Some("send-0005"),
+        "send-0006" => Some("send-0006"),
+        "send-0007" => Some("send-0007"),
+        "send-0008" => Some("send-0008"),
+        "send-0009" => Some("send-0009"),
+        "send-0010" => Some("send-0010"),
+        _ => None,
+    }
+}
+
+fn first_mailjet_error_code(errors: &[MailjetError]) -> Option<&'static str> {
     errors
         .iter()
         .take(MAX_ERROR_ITEMS)
-        .find_map(|err| super::safe_code_token(err.error_code.as_deref()))
+        .find_map(|err| known_mailjet_error_code(err.error_code.as_deref()))
 }
 
 fn format_mailjet_errors(errors: &[MailjetError]) -> String {
     let mut parts = Vec::new();
     for err in errors.iter().take(MAX_ERROR_ITEMS) {
-        let code = super::safe_code_token(err.error_code.as_deref());
-        let id = super::safe_code_token(err.error_identifier.as_deref());
-        match (code, id, err.status_code) {
-            (Some(code), Some(id), _) => parts.push(format!("[{code}] (id: {id})")),
-            (Some(code), None, _) => parts.push(format!("[{code}]")),
-            (None, Some(id), _) => parts.push(format!("error_id={id}")),
-            (None, None, Some(status)) => parts.push(format!("status={status}")),
-            (None, None, None) => {}
+        let code = known_mailjet_error_code(err.error_code.as_deref());
+        match (code, err.status_code) {
+            (Some(code), _) => parts.push(format!("[{code}]")),
+            (None, Some(status)) => parts.push(format!("status={status}")),
+            (None, None) => {}
         }
     }
 
@@ -604,8 +651,6 @@ struct MailjetResponse {
     messages: Option<Vec<MailjetMessageResult>>,
     #[serde(default)]
     error_code: Option<String>,
-    #[serde(default)]
-    error_identifier: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -631,8 +676,6 @@ struct MailjetRecipientResult {
 struct MailjetError {
     #[serde(default)]
     error_code: Option<String>,
-    #[serde(default)]
-    error_identifier: Option<String>,
     #[serde(default)]
     status_code: Option<u16>,
 }

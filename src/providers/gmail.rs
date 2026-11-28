@@ -140,21 +140,62 @@ impl Mailer for GmailMailer {
 // Gmail API Types
 // ============================================================================
 
+fn known_gmail_status_code(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim() {
+        "CANCELLED" => Some("CANCELLED"),
+        "UNKNOWN" => Some("UNKNOWN"),
+        "INVALID_ARGUMENT" => Some("INVALID_ARGUMENT"),
+        "DEADLINE_EXCEEDED" => Some("DEADLINE_EXCEEDED"),
+        "NOT_FOUND" => Some("NOT_FOUND"),
+        "ALREADY_EXISTS" => Some("ALREADY_EXISTS"),
+        "PERMISSION_DENIED" => Some("PERMISSION_DENIED"),
+        "RESOURCE_EXHAUSTED" => Some("RESOURCE_EXHAUSTED"),
+        "FAILED_PRECONDITION" => Some("FAILED_PRECONDITION"),
+        "ABORTED" => Some("ABORTED"),
+        "OUT_OF_RANGE" => Some("OUT_OF_RANGE"),
+        "UNIMPLEMENTED" => Some("UNIMPLEMENTED"),
+        "INTERNAL" => Some("INTERNAL"),
+        "UNAVAILABLE" => Some("UNAVAILABLE"),
+        "DATA_LOSS" => Some("DATA_LOSS"),
+        "UNAUTHENTICATED" => Some("UNAUTHENTICATED"),
+        _ => None,
+    }
+}
+
+fn known_gmail_reason_code(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim() {
+        "authError" => Some("authError"),
+        "badRequest" => Some("badRequest"),
+        "backendError" => Some("backendError"),
+        "dailyLimitExceeded" => Some("dailyLimitExceeded"),
+        "failedPrecondition" => Some("failedPrecondition"),
+        "forbidden" => Some("forbidden"),
+        "invalid" => Some("invalid"),
+        "invalidArgument" => Some("invalidArgument"),
+        "mailServiceNotEnabled" => Some("mailServiceNotEnabled"),
+        "notFound" => Some("notFound"),
+        "quotaExceeded" => Some("quotaExceeded"),
+        "rateLimitExceeded" => Some("rateLimitExceeded"),
+        "required" => Some("required"),
+        "userRateLimitExceeded" => Some("userRateLimitExceeded"),
+        _ => None,
+    }
+}
+
 fn parse_gmail_error(bytes: &[u8], status_code: u16) -> MailError {
     let Ok(envelope) = serde_json::from_slice::<GmailErrorEnvelope>(bytes) else {
         return super::unparseable_json_error("gmail", status_code);
     };
 
-    let code = super::safe_code_token(envelope.error.status.as_deref())
-        .map(str::to_owned)
+    let code = known_gmail_status_code(envelope.error.status.as_deref())
         .or_else(|| {
             envelope
                 .error
                 .errors
                 .iter()
-                .find_map(|item| super::safe_code_token(item.reason.as_deref()))
-                .map(str::to_owned)
+                .find_map(|item| known_gmail_reason_code(item.reason.as_deref()))
         })
+        .map(str::to_owned)
         .or_else(|| envelope.error.code.map(|code| code.to_string()));
 
     match code {

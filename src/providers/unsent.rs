@@ -160,17 +160,46 @@ struct UnsentRequest {
     reply_to: Option<String>,
 }
 
+fn known_unsent_error_code(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim() {
+        "BAD_REQUEST" => Some("BAD_REQUEST"),
+        "UNAUTHORIZED" => Some("UNAUTHORIZED"),
+        "FORBIDDEN" => Some("FORBIDDEN"),
+        "NOT_FOUND" => Some("NOT_FOUND"),
+        "METHOD_NOT_ALLOWED" => Some("METHOD_NOT_ALLOWED"),
+        "CONFLICT" => Some("CONFLICT"),
+        "PAYLOAD_TOO_LARGE" => Some("PAYLOAD_TOO_LARGE"),
+        "UNPROCESSABLE_ENTITY" => Some("UNPROCESSABLE_ENTITY"),
+        "TOO_MANY_REQUESTS" => Some("TOO_MANY_REQUESTS"),
+        "RATE_LIMIT_EXCEEDED" => Some("RATE_LIMIT_EXCEEDED"),
+        "VALIDATION_ERROR" => Some("VALIDATION_ERROR"),
+        "INVALID_API_KEY" => Some("INVALID_API_KEY"),
+        "MISSING_API_KEY" => Some("MISSING_API_KEY"),
+        "INVALID_PARAMETER" => Some("INVALID_PARAMETER"),
+        "MISSING_REQUIRED_FIELD" => Some("MISSING_REQUIRED_FIELD"),
+        "INVALID_FROM_ADDRESS" => Some("INVALID_FROM_ADDRESS"),
+        "INVALID_RECIPIENT" => Some("INVALID_RECIPIENT"),
+        "DOMAIN_NOT_VERIFIED" => Some("DOMAIN_NOT_VERIFIED"),
+        "QUOTA_EXCEEDED" => Some("QUOTA_EXCEEDED"),
+        "DAILY_QUOTA_EXCEEDED" => Some("DAILY_QUOTA_EXCEEDED"),
+        "MONTHLY_QUOTA_EXCEEDED" => Some("MONTHLY_QUOTA_EXCEEDED"),
+        "INTERNAL_SERVER_ERROR" => Some("INTERNAL_SERVER_ERROR"),
+        "SERVICE_UNAVAILABLE" => Some("SERVICE_UNAVAILABLE"),
+        _ => None,
+    }
+}
+
 fn parse_unsent_error(bytes: &[u8], status_code: u16) -> MailError {
     let Ok(err) = serde_json::from_slice::<UnsentError>(bytes) else {
         return super::unparseable_json_error("unsent", status_code);
     };
 
-    let code = super::safe_code_token(err.code.as_deref())
-        .or_else(|| super::safe_code_token(err.name.as_deref()))
+    let code = known_unsent_error_code(err.code.as_deref())
+        .or_else(|| known_unsent_error_code(err.name.as_deref()))
         .or_else(|| {
             err.error.as_ref().and_then(|detail| {
-                super::safe_code_token(detail.code.as_deref())
-                    .or_else(|| super::safe_code_token(detail.name.as_deref()))
+                known_unsent_error_code(detail.code.as_deref())
+                    .or_else(|| known_unsent_error_code(detail.name.as_deref()))
             })
         });
 
