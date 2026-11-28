@@ -286,10 +286,10 @@ pub fn assert_email_html_contains(mailer: &LocalMailer, text: &str) {
 
     assert!(
         html.contains(text),
-        "Expected HTML body to contain '{}', but it didn't.\n\nLast email:\n{}\n\nHTML body (first 500 chars):\n{}",
+        "Expected HTML body to contain '{}', but it didn't.\n\nLast email:\n{}\n\nHTML body (up to 500 bytes):\n{}",
         text,
         format_email_summary(std::slice::from_ref(last)),
-        &html[..html.len().min(500)]
+        &html[..html.floor_char_boundary(500)]
     );
 }
 
@@ -307,10 +307,10 @@ pub fn assert_email_text_contains(mailer: &LocalMailer, text: &str) {
 
     assert!(
         body.contains(text),
-        "Expected text body to contain '{}', but it didn't.\n\nLast email:\n{}\n\nText body (first 500 chars):\n{}",
+        "Expected text body to contain '{}', but it didn't.\n\nLast email:\n{}\n\nText body (up to 500 bytes):\n{}",
         text,
         format_email_summary(std::slice::from_ref(last)),
-        &body[..body.len().min(500)]
+        &body[..body.floor_char_boundary(500)]
     );
 }
 
@@ -387,10 +387,10 @@ pub fn assert_email_html_matches(mailer: &LocalMailer, pattern: &str) {
 
     assert!(
         re.is_match(html),
-        "Expected HTML body to match pattern '{}', but it didn't.\n\nLast email:\n{}\n\nHTML body (first 500 chars):\n{}",
+        "Expected HTML body to match pattern '{}', but it didn't.\n\nLast email:\n{}\n\nHTML body (up to 500 bytes):\n{}",
         pattern,
         format_email_summary(std::slice::from_ref(last)),
-        &html[..html.len().min(500)]
+        &html[..html.floor_char_boundary(500)]
     );
 }
 
@@ -409,10 +409,10 @@ pub fn assert_email_text_matches(mailer: &LocalMailer, pattern: &str) {
 
     assert!(
         re.is_match(text),
-        "Expected text body to match pattern '{}', but it didn't.\n\nLast email:\n{}\n\nText body (first 500 chars):\n{}",
+        "Expected text body to match pattern '{}', but it didn't.\n\nLast email:\n{}\n\nText body (up to 500 bytes):\n{}",
         pattern,
         format_email_summary(std::slice::from_ref(last)),
-        &text[..text.len().min(500)]
+        &text[..text.floor_char_boundary(500)]
     );
 }
 
@@ -491,6 +491,7 @@ mod tests {
     use super::*;
     use crate::email::Email;
     use crate::mailer::Mailer;
+    use crate::storage::Storage;
 
     #[tokio::test]
     async fn test_assertions() {
@@ -517,6 +518,38 @@ mod tests {
         assert_email_html_contains(&mailer, "<h1>Hello</h1>");
         assert_email_text_contains(&mailer, "Hello");
         assert_no_emails_to(&mailer, "other@example.com");
+    }
+
+    #[test]
+    fn body_assertions_report_mismatches_at_utf8_boundary() {
+        let mailer = LocalMailer::new();
+        let prefix = "a".repeat(499);
+        let body = format!("{prefix}🦀 trailing");
+        mailer
+            .storage()
+            .push(Email::new().html_body(&body).text_body(&body));
+
+        let cases = [
+            (
+                assert_email_html_contains as fn(&LocalMailer, &str),
+                "Expected HTML body to contain",
+            ),
+            (assert_email_text_contains, "Expected text body to contain"),
+            (
+                assert_email_html_matches,
+                "Expected HTML body to match pattern",
+            ),
+            (
+                assert_email_text_matches,
+                "Expected text body to match pattern",
+            ),
+        ];
+        for (assert_body, expected) in cases {
+            let panic = std::panic::catch_unwind(|| assert_body(&mailer, "missing")).unwrap_err();
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(message.starts_with(expected), "{message}");
+            assert!(message.ends_with(&format!("\n{prefix}")), "{message}");
+        }
     }
 
     #[tokio::test]

@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use actix_web::{web, HttpResponse, Responder};
+use actix_web::{http::header, web, HttpResponse, Responder};
 use serde::Deserialize;
 
 use crate::storage::MemoryStorage;
 
-use super::core::{self, AttachmentData, EmailListResponse, PreviewConfig};
+use super::core::{self, AttachmentData, AttachmentError, EmailListResponse, PreviewConfig};
 
 /// Shared state for routes.
 #[derive(Clone)]
@@ -74,6 +74,7 @@ async fn email_html(state: web::Data<AppState>, path: web::Path<String>) -> impl
     let id = path.into_inner();
     match core::get_email_html(&state.storage, &id) {
         Some(html) => HttpResponse::Ok()
+            .insert_header((header::CONTENT_SECURITY_POLICY, "sandbox"))
             .content_type("text/html; charset=utf-8")
             .body(html),
         None => HttpResponse::NotFound().finish(),
@@ -86,19 +87,26 @@ async fn download_attachment(
     path: web::Path<(String, usize)>,
 ) -> impl Responder {
     let (id, idx) = path.into_inner();
-    match core::get_attachment(&state.storage, &id, idx) {
-        Some(AttachmentData {
+    match core::get_attachment_async(&state.storage, &id, idx).await {
+        Ok(AttachmentData {
             data,
             filename,
             content_type,
         }) => HttpResponse::Ok()
             .content_type(content_type)
             .insert_header((
-                "Content-Disposition",
-                format!("attachment; filename=\"{}\"", filename),
+                header::CONTENT_DISPOSITION,
+                core::content_disposition_attachment(&filename),
             ))
             .body(data),
-        None => HttpResponse::NotFound().finish(),
+        Err(AttachmentError::NotFound) => HttpResponse::NotFound().finish(),
+        Err(AttachmentError::Read(error)) => {
+            tracing::warn!(
+                error_kind = error.kind(),
+                "could not read preview attachment"
+            );
+            HttpResponse::InternalServerError().finish()
+        }
     }
 }
 

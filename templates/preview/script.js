@@ -234,7 +234,7 @@ function renderHtmlBody(emailId) {
                 </a>
             </div>
             <div class="html-body-content">
-                <iframe src="${basePath}/${emailId}/html" sandbox="allow-same-origin"></iframe>
+                <iframe src="${basePath}/${emailId}/html" sandbox=""></iframe>
             </div>
         </div>
     `;

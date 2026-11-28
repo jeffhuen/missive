@@ -1,8 +1,9 @@
 //! Storage trait and implementations for local/test mailers.
 
-use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use chrono::{DateTime, Utc};
 
 use crate::email::Email;
 
@@ -46,12 +47,23 @@ pub trait Storage: Send + Sync {
 
 /// Thread-safe in-memory storage for emails.
 ///
-/// Used by `LocalMailer` for development and testing.
-#[derive(Debug, Default)]
+/// Used by `LocalMailer` for development and testing. Clones share the mailbox.
+/// Access panics if the storage lock is poisoned.
+#[derive(Clone, Debug, Default)]
 pub struct MemoryStorage {
-    emails: RwLock<HashMap<String, StoredEmail>>,
-    /// Order of email IDs for maintaining insertion order.
-    order: RwLock<Vec<String>>,
+    state: Arc<RwLock<MemoryState>>,
+}
+
+#[derive(Debug, Default)]
+struct MemoryState {
+    emails: HashMap<String, Arc<StoredEmail>>,
+    order: Vec<String>,
+}
+
+impl MemoryState {
+    fn newest_first(&self) -> impl Iterator<Item = &Arc<StoredEmail>> {
+        self.order.iter().rev().filter_map(|id| self.emails.get(id))
+    }
 }
 
 impl MemoryStorage {
@@ -64,16 +76,42 @@ impl MemoryStorage {
     pub fn shared() -> Arc<Self> {
         Arc::new(Self::new())
     }
+
+    /// Get the most recently stored email without removing it.
+    pub fn last(&self) -> Option<StoredEmail> {
+        let state = read_lock(&self.state);
+        state
+            .order
+            .last()
+            .and_then(|id| state.emails.get(id))
+            .map(|stored| (**stored).clone())
+    }
+
+    // Snapshot references so callers can filter without holding the lock.
+    pub(crate) fn snapshot(&self) -> Vec<Arc<StoredEmail>> {
+        read_lock(&self.state).newest_first().cloned().collect()
+    }
+
+    // Only for internal predicates: they must not call back into storage.
+    pub(crate) fn any<F>(&self, predicate: F) -> bool
+    where
+        F: Fn(&Email) -> bool,
+    {
+        read_lock(&self.state)
+            .emails
+            .values()
+            .any(|stored| predicate(&stored.email))
+    }
 }
 
 fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(|_| panic!("memory storage lock poisoned"))
 }
 
 fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(|_| panic!("memory storage lock poisoned"))
 }
 
 impl Storage for MemoryStorage {
@@ -94,50 +132,41 @@ impl Storage for MemoryStorage {
             sent_at,
         };
 
-        {
-            let mut emails = write_lock(&self.emails);
-            let mut order = write_lock(&self.order);
-            emails.insert(id.clone(), stored);
-            order.push(id.clone());
-        }
+        let mut state = write_lock(&self.state);
+        state.emails.insert(id.clone(), Arc::new(stored));
+        state.order.push(id.clone());
 
         id
     }
 
     fn pop(&self) -> Option<StoredEmail> {
-        let mut emails = write_lock(&self.emails);
-        let mut order = write_lock(&self.order);
-
-        if let Some(id) = order.pop() {
-            emails.remove(&id)
-        } else {
-            None
-        }
+        let stored = {
+            let mut state = write_lock(&self.state);
+            let id = state.order.pop()?;
+            state.emails.remove(&id)
+        };
+        stored.map(Arc::unwrap_or_clone)
     }
 
     fn get(&self, id: &str) -> Option<StoredEmail> {
-        let emails = read_lock(&self.emails);
-        emails.get(id).cloned()
+        read_lock(&self.state)
+            .emails
+            .get(id)
+            .map(|stored| (**stored).clone())
     }
 
     fn all(&self) -> Vec<StoredEmail> {
-        let emails = read_lock(&self.emails);
-        let order = read_lock(&self.order);
-
-        // Return in reverse order (newest first)
-        order
-            .iter()
-            .rev()
-            .filter_map(|id| emails.get(id).cloned())
+        read_lock(&self.state)
+            .newest_first()
+            .map(|stored| (**stored).clone())
             .collect()
     }
 
     fn delete(&self, id: &str) -> bool {
-        let mut emails = write_lock(&self.emails);
-        let mut order = write_lock(&self.order);
+        let mut state = write_lock(&self.state);
 
-        if emails.remove(id).is_some() {
-            order.retain(|x| x != id);
+        if state.emails.remove(id).is_some() {
+            state.order.retain(|x| x != id);
             true
         } else {
             false
@@ -145,33 +174,23 @@ impl Storage for MemoryStorage {
     }
 
     fn clear(&self) {
-        let mut emails = write_lock(&self.emails);
-        let mut order = write_lock(&self.order);
-        emails.clear();
-        order.clear();
+        let mut state = write_lock(&self.state);
+        state.emails.clear();
+        state.order.clear();
     }
 
     fn count(&self) -> usize {
-        let emails = read_lock(&self.emails);
-        emails.len()
+        read_lock(&self.state).emails.len()
     }
 
     fn flush(&self) -> Vec<StoredEmail> {
-        let mut emails = write_lock(&self.emails);
-        let mut order = write_lock(&self.order);
-
-        // Get all in order (newest first)
-        let result: Vec<StoredEmail> = order
-            .iter()
+        let MemoryState { mut emails, order } = std::mem::take(&mut *write_lock(&self.state));
+        order
+            .into_iter()
             .rev()
-            .filter_map(|id| emails.get(id).cloned())
-            .collect();
-
-        // Clear storage
-        emails.clear();
-        order.clear();
-
-        result
+            .filter_map(|id| emails.remove(&id))
+            .map(Arc::unwrap_or_clone)
+            .collect()
     }
 }
 
@@ -244,6 +263,38 @@ mod tests {
 
         // Clear
         storage.clear();
+        assert_eq!(storage.count(), 0);
+    }
+
+    #[test]
+    fn concurrent_push_and_flush_through_clones_preserve_every_email_once() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let storage = MemoryStorage::new();
+        let writer = storage.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let thread_barrier = Arc::clone(&barrier);
+        let worker = thread::spawn(move || {
+            thread_barrier.wait();
+            (0..128)
+                .map(|_| writer.push(Email::new()))
+                .collect::<Vec<_>>()
+        });
+
+        barrier.wait();
+        let mut actual = Vec::new();
+        for _ in 0..128 {
+            actual.extend(storage.flush().into_iter().map(|stored| stored.id));
+            thread::yield_now();
+        }
+        let mut expected = worker.join().unwrap();
+        actual.extend(storage.flush().into_iter().map(|stored| stored.id));
+
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+        assert!(storage.last().is_none());
         assert_eq!(storage.count(), 0);
     }
 

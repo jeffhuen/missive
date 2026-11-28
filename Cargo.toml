@@ -48,8 +48,8 @@ jmap = ["_http"]  # JMAP protocol for Stalwart, Fastmail, etc.
 # Development & Testing
 local = ["dep:regex"]  # LocalMailer + test assertions (regex for matching)
 preview = ["local", "dep:tiny_http"]  # Standalone preview server (primary)
-preview-axum = ["local", "dep:axum", "dep:tower-http"]  # Embed in Axum app
-preview-actix = ["local", "dep:actix-web"]  # Embed in Actix app
+preview-axum = ["local", "dep:axum", "dep:tower-http", "_async_attachment_io"]  # Embed in Axum app
+preview-actix = ["local", "dep:actix-web", "_async_attachment_io"]  # Embed in Actix app
 
 # Observability
 metrics = ["dep:metrics"]  # Prometheus-style counters/histograms

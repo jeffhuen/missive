@@ -13,7 +13,9 @@ use serde::Deserialize;
 
 use crate::storage::MemoryStorage;
 
-use super::core::{self, AttachmentData, EmailListItem, EmailListResponse, PreviewConfig};
+use super::core::{
+    self, AttachmentData, AttachmentError, EmailListItem, EmailListResponse, PreviewConfig,
+};
 
 /// Shared state for routes.
 #[derive(Clone)]
@@ -76,9 +78,9 @@ async fn view_email(
 async fn email_html(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Html<String>, StatusCode> {
+) -> Result<impl IntoResponse, StatusCode> {
     core::get_email_html(&state.storage, &id)
-        .map(Html)
+        .map(|html| ([(header::CONTENT_SECURITY_POLICY, "sandbox")], Html(html)))
         .ok_or(StatusCode::NOT_FOUND)
 }
 
@@ -91,14 +93,25 @@ async fn download_attachment(
         data,
         filename,
         content_type,
-    } = core::get_attachment(&state.storage, &id, idx).ok_or(StatusCode::NOT_FOUND)?;
+    } = core::get_attachment_async(&state.storage, &id, idx)
+        .await
+        .map_err(|error| match error {
+            AttachmentError::NotFound => StatusCode::NOT_FOUND,
+            AttachmentError::Read(error) => {
+                tracing::warn!(
+                    error_kind = error.kind(),
+                    "could not read preview attachment"
+                );
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
 
     let response = (
         [
             (header::CONTENT_TYPE, content_type),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{}\"", filename),
+                core::content_disposition_attachment(&filename),
             ),
         ],
         data,

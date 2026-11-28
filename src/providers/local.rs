@@ -37,8 +37,9 @@
 //! }
 //! ```
 
-use async_trait::async_trait;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use async_trait::async_trait;
 
 use crate::email::{Email, PreparedEmail};
 use crate::error::MailError;
@@ -50,30 +51,28 @@ use crate::storage::{MemoryStorage, Storage, StoredEmail};
 /// Use for:
 /// - **Development**: View emails via the [preview UI](crate::preview)
 /// - **Testing**: Assert on sent emails with [testing helpers](crate::testing)
+#[derive(Clone)]
 #[must_use = "LocalMailer values should be delivered with or stored for later use"]
 pub struct LocalMailer {
     storage: Arc<MemoryStorage>,
     /// If set, deliver() will return this error (for testing error paths).
-    fail_with: RwLock<Option<String>>,
+    fail_with: Arc<RwLock<Option<String>>>,
 }
 
 fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(|_| panic!("local mailer lock poisoned"))
 }
 
 fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(|_| panic!("local mailer lock poisoned"))
 }
 
 impl LocalMailer {
     /// Create a new local mailer with fresh storage.
     pub fn new() -> Self {
-        Self {
-            storage: MemoryStorage::shared(),
-            fail_with: RwLock::new(None),
-        }
+        Self::with_storage(MemoryStorage::shared())
     }
 
     /// Create a local mailer with existing storage.
@@ -82,7 +81,7 @@ impl LocalMailer {
     pub fn with_storage(storage: Arc<MemoryStorage>) -> Self {
         Self {
             storage,
-            fail_with: RwLock::new(None),
+            fail_with: Arc::default(),
         }
     }
 
@@ -103,7 +102,7 @@ impl LocalMailer {
 
     /// Configure the mailer to fail with an error message.
     ///
-    /// Useful for testing error handling paths.
+    /// Useful for testing error handling paths. Clones share the failure state.
     ///
     /// ```rust,ignore
     /// let mailer = LocalMailer::new();
@@ -113,7 +112,8 @@ impl LocalMailer {
     /// assert!(result.is_err());
     /// ```
     pub fn set_failure(&self, message: impl Into<String>) {
-        *write_lock(&self.fail_with) = Some(message.into());
+        let message = message.into();
+        *write_lock(&self.fail_with) = Some(message);
     }
 
     /// Clear the failure state.
@@ -132,7 +132,7 @@ impl LocalMailer {
 
     /// Get the most recently sent email.
     pub fn last_email(&self) -> Option<StoredEmail> {
-        self.storage.all().into_iter().next()
+        self.storage.last()
     }
 
     /// Get the count of sent emails.
@@ -164,9 +164,8 @@ impl LocalMailer {
 
     /// Check if an email was sent to a specific address.
     pub fn sent_to(&self, email: &str) -> bool {
-        self.storage.all().iter().any(|stored| {
-            stored
-                .email
+        self.storage.any(|message| {
+            message
                 .to
                 .iter()
                 .any(|addr| addr.email.eq_ignore_ascii_case(email))
@@ -175,18 +174,12 @@ impl LocalMailer {
 
     /// Check if an email with matching subject was sent.
     pub fn sent_with_subject(&self, subject: &str) -> bool {
-        self.storage
-            .all()
-            .iter()
-            .any(|stored| stored.email.subject == subject)
+        self.storage.any(|message| message.subject == subject)
     }
 
     /// Check if an email with subject containing text was sent.
     pub fn sent_with_subject_containing(&self, text: &str) -> bool {
-        self.storage
-            .all()
-            .iter()
-            .any(|stored| stored.email.subject.contains(text))
+        self.storage.any(|message| message.subject.contains(text))
     }
 
     /// Find emails matching a predicate.
@@ -195,9 +188,10 @@ impl LocalMailer {
         F: Fn(&Email) -> bool,
     {
         self.storage
-            .all()
+            .snapshot()
             .into_iter()
             .filter(|stored| predicate(&stored.email))
+            .map(Arc::unwrap_or_clone)
             .collect()
     }
 }
@@ -205,15 +199,6 @@ impl LocalMailer {
 impl Default for LocalMailer {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Clone for LocalMailer {
-    fn clone(&self) -> Self {
-        Self {
-            storage: Arc::clone(&self.storage),
-            fail_with: RwLock::new(read_lock(&self.fail_with).clone()),
-        }
     }
 }
 
@@ -319,6 +304,35 @@ mod tests {
         mailer.clear_failure();
         let result = mailer.deliver(&email).await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn clone_shares_failure_state_with_client() {
+        let mailer = LocalMailer::new();
+        let client = crate::EmailClient::new(mailer.clone());
+
+        mailer.set_failure("Simulated failure");
+        let error = client.deliver(valid_email("Test")).await.unwrap_err();
+        assert!(matches!(error, MailError::SendError(message) if message == "Simulated failure"));
+        assert_eq!(mailer.email_count(), 0);
+
+        mailer.clone().clear_failure();
+        let result = client.deliver(valid_email("Test")).await.unwrap();
+        assert_eq!(mailer.last_email().unwrap().id, result.message_id);
+    }
+
+    #[test]
+    fn find_emails_allows_predicate_to_modify_storage() {
+        let mailer = LocalMailer::new();
+        mailer.storage().push(Email::new().subject("Test"));
+
+        let matches = mailer.find_emails(|_| {
+            mailer.clear();
+            true
+        });
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(mailer.email_count(), 0);
     }
 
     #[tokio::test]

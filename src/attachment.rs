@@ -314,7 +314,7 @@ impl Attachment {
     }
 
     /// Get the attachment data as base64 without blocking the async executor.
-    #[cfg(feature = "_async_attachment_io")]
+    #[cfg(all(feature = "_async_attachment_io", any(feature = "_http", test)))]
     pub(crate) async fn base64_data_async(&self) -> Result<String, MailError> {
         use base64::Engine;
         let data = self.get_data_async().await?;

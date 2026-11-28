@@ -16,14 +16,15 @@
 //! ```
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::storage::MemoryStorage;
 
-use super::core::{self, AttachmentData, EmailListResponse, PreviewConfig};
+use super::core::{self, AttachmentData, AttachmentError, EmailListResponse, PreviewConfig};
 
 // ============================================================================
 // Public API
@@ -66,10 +67,10 @@ pub fn serve(addr: &str, storage: Arc<MemoryStorage>) -> io::Result<()> {
 /// // ... do other work ...
 ///
 /// // Shutdown when done
-/// handle.shutdown();
+/// handle.shutdown()?;
 /// ```
 pub struct PreviewServer {
-    server: Server,
+    server: Arc<Server>,
     storage: Arc<MemoryStorage>,
     config: PreviewConfig,
 }
@@ -89,7 +90,7 @@ impl PreviewServer {
         let server = Server::http(addr).map_err(io::Error::other)?;
 
         Ok(Self {
-            server,
+            server: Arc::new(server),
             storage,
             config,
         })
@@ -99,18 +100,59 @@ impl PreviewServer {
     ///
     /// This method handles requests until an error occurs.
     pub fn run(self) -> io::Result<()> {
-        run_server(&self.server, &self.storage, &self.config)
+        run_server(
+            &self.server,
+            &self.storage,
+            &self.config,
+            &AtomicBool::new(false),
+        )
     }
 
     /// Spawn the server in a background thread.
     ///
-    /// The server runs until the process exits. This is fire-and-forget -
-    /// no handle is returned because dev preview servers typically run
-    /// for the lifetime of the application.
-    pub fn spawn(self) {
-        thread::spawn(move || {
-            let _ = run_server(&self.server, &self.storage, &self.config);
+    /// Use the returned handle to shut down the server. Dropping the handle
+    /// leaves the server running in the background.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the operating system cannot create the background thread.
+    pub fn spawn(self) -> PreviewServerHandle {
+        let server = Arc::clone(&self.server);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            run_server(&self.server, &self.storage, &self.config, &thread_stop)
         });
+
+        PreviewServerHandle {
+            server,
+            stop,
+            thread,
+        }
+    }
+}
+
+/// Handle for shutting down a background preview server.
+pub struct PreviewServerHandle {
+    server: Arc<Server>,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<io::Result<()>>,
+}
+
+impl PreviewServerHandle {
+    /// Stop the server and wait for its request-handling thread to finish.
+    ///
+    /// An in-progress request is allowed to finish before shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server thread failed or panicked.
+    pub fn shutdown(self) -> io::Result<()> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.server.unblock();
+        self.thread
+            .join()
+            .map_err(|_| io::Error::other("preview server thread panicked"))?
     }
 }
 
@@ -122,15 +164,16 @@ fn run_server(
     server: &Server,
     storage: &Arc<MemoryStorage>,
     config: &PreviewConfig,
+    stop: &AtomicBool,
 ) -> io::Result<()> {
-    loop {
-        let request = match server.recv() {
-            Ok(req) => req,
-            Err(e) => return Err(io::Error::other(e)),
-        };
-
-        handle_request(request, storage, config);
+    while !stop.load(Ordering::Relaxed) {
+        let request = server.recv();
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        handle_request(request?, storage, config);
     }
+    Ok(())
 }
 
 fn handle_request(request: Request, storage: &Arc<MemoryStorage>, config: &PreviewConfig) {
@@ -217,7 +260,10 @@ fn handle_view_email(id: &str, storage: &Arc<MemoryStorage>) -> Response<io::Cur
 
 fn handle_email_html(id: &str, storage: &Arc<MemoryStorage>) -> Response<io::Cursor<Vec<u8>>> {
     match core::get_email_html(storage, id) {
-        Some(html) => html_response(html),
+        Some(html) => match Header::from_bytes("Content-Security-Policy", "sandbox") {
+            Ok(header) => html_response(html).with_header(header),
+            Err(_) => internal_server_error(),
+        },
         None => not_found(),
     }
 }
@@ -228,28 +274,39 @@ fn handle_attachment(
     storage: &Arc<MemoryStorage>,
 ) -> Response<io::Cursor<Vec<u8>>> {
     match core::get_attachment(storage, id, idx) {
-        Some(AttachmentData {
+        Ok(AttachmentData {
             data,
             filename,
             content_type,
         }) => {
-            let content_type = Header::from_bytes("Content-Type", content_type.as_bytes())
-                .unwrap_or_else(|_| {
-                    Header::from_bytes("Content-Type", "application/octet-stream")
-                        .expect("static content-type header is valid")
-                });
+            let content_type = if content_type.chars().any(char::is_control) {
+                "application/octet-stream"
+            } else {
+                &content_type
+            };
+            let content_type = Header::from_bytes("Content-Type", content_type)
+                .or_else(|_| Header::from_bytes("Content-Type", "application/octet-stream"));
             let disposition = Header::from_bytes(
                 "Content-Disposition",
-                format!("attachment; filename=\"{}\"", filename).as_bytes(),
-            );
+                core::content_disposition_attachment(&filename).as_bytes(),
+            )
+            .or_else(|_| Header::from_bytes("Content-Disposition", "attachment"));
 
-            let response = Response::from_data(data).with_header(content_type);
-            match disposition {
-                Ok(disposition) => response.with_header(disposition),
-                Err(_) => response,
+            match (content_type, disposition) {
+                (Ok(content_type), Ok(disposition)) => Response::from_data(data)
+                    .with_header(content_type)
+                    .with_header(disposition),
+                _ => internal_server_error(),
             }
         }
-        None => not_found(),
+        Err(AttachmentError::NotFound) => not_found(),
+        Err(AttachmentError::Read(error)) => {
+            tracing::warn!(
+                error_kind = error.kind(),
+                "could not read preview attachment"
+            );
+            internal_server_error()
+        }
     }
 }
 
@@ -269,7 +326,10 @@ fn html_response(body: String) -> Response<io::Cursor<Vec<u8>>> {
 }
 
 fn json_response<T: serde::Serialize>(data: &T) -> Response<io::Cursor<Vec<u8>>> {
-    let body = serde_json::to_vec(data).unwrap_or_default();
+    let body = match serde_json::to_vec(data) {
+        Ok(body) => body,
+        Err(_) => return internal_server_error(),
+    };
     let header =
         Header::from_bytes("Content-Type", "application/json").expect("static header is valid");
     Response::from_data(body).with_header(header)
@@ -279,31 +339,17 @@ fn not_found() -> Response<io::Cursor<Vec<u8>>> {
     Response::from_data(Vec::new()).with_status_code(StatusCode(404))
 }
 
+fn internal_server_error() -> Response<io::Cursor<Vec<u8>>> {
+    Response::from_data(Vec::new()).with_status_code(StatusCode(500))
+}
+
 // ============================================================================
 // Utilities
 // ============================================================================
 
 /// Check if a string looks like a UUID (36 chars, correct format).
 fn is_uuid(s: &str) -> bool {
-    if s.len() != 36 {
-        return false;
-    }
-
-    let bytes = s.as_bytes();
-
-    // Check hyphens at positions 8, 13, 18, 23
-    if bytes[8] != b'-' || bytes[13] != b'-' || bytes[18] != b'-' || bytes[23] != b'-' {
-        return false;
-    }
-
-    // Check all other chars are hex
-    s.chars().enumerate().all(|(i, c)| {
-        if i == 8 || i == 13 || i == 18 || i == 23 {
-            true // Already checked hyphens
-        } else {
-            c.is_ascii_hexdigit()
-        }
-    })
+    s.len() == 36 && uuid::Uuid::try_parse(s).is_ok()
 }
 
 /// Simple query parameter storage.
@@ -347,10 +393,77 @@ mod tests {
         assert!(is_uuid("ffffffff-ffff-ffff-ffff-ffffffffffff"));
 
         assert!(!is_uuid("not-a-uuid"));
+        assert!(!is_uuid("550e8400e29b41d4a716446655440000"));
+        assert!(!is_uuid("{550e8400-e29b-41d4-a716-446655440000}"));
         assert!(!is_uuid("550e8400-e29b-41d4-a716-44665544000")); // Too short
         assert!(!is_uuid("550e8400-e29b-41d4-a716-4466554400000")); // Too long
         assert!(!is_uuid("550e8400xe29b-41d4-a716-446655440000")); // Wrong separator
         assert!(!is_uuid("550g8400-e29b-41d4-a716-446655440000")); // Invalid hex char
+    }
+
+    #[test]
+    fn json_serialization_failure_returns_500() {
+        let unsupported = std::collections::HashMap::from([([0], 1)]);
+        assert_eq!(json_response(&unsupported).status_code(), StatusCode(500));
+    }
+
+    #[test]
+    fn spawned_server_handles_requests_and_shuts_down() {
+        let storage = MemoryStorage::shared();
+        let server = PreviewServer::new("127.0.0.1:0", Arc::clone(&storage)).unwrap();
+        let address = server.server.server_addr();
+        let handle = server.spawn();
+
+        let response = ureq::get(&format!("http://{address}/json"))
+            .timeout(std::time::Duration::from_secs(5))
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        handle.shutdown().unwrap();
+        assert_eq!(Arc::strong_count(&storage), 1);
+    }
+
+    #[test]
+    fn standalone_attachment_headers_escape_filename_and_reject_controls_in_type() {
+        use crate::{Attachment, Email, Storage};
+
+        let storage = MemoryStorage::shared();
+        let attachment = Attachment::from_bytes("a\\b\"\r\n\0.txt", vec![1])
+            .content_type("text/plain\r\nX-Test: invalid");
+        let id = storage.push(Email::new().attachment(attachment));
+        let response = handle_attachment(&id, 0, &storage);
+
+        assert_eq!(response.status_code(), StatusCode(200));
+        assert!(response.headers().iter().any(|header| {
+            header.field.equiv("Content-Disposition")
+                && header.value.as_str() == r#"attachment; filename="a\\b\".txt""#
+        }));
+        assert!(response.headers().iter().any(|header| {
+            header.field.equiv("Content-Type")
+                && header.value.as_str() == "application/octet-stream"
+        }));
+    }
+
+    #[test]
+    fn attachment_file_read_failure_is_distinct_from_missing_email() {
+        use crate::{Attachment, Email, Storage};
+
+        let storage = MemoryStorage::shared();
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&path, b"attachment").unwrap();
+        let attachment = Attachment::from_path_lazy(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let id = storage.push(Email::new().attachment(attachment));
+
+        assert_eq!(
+            handle_attachment(&id, 0, &storage).status_code(),
+            StatusCode(500)
+        );
+        assert_eq!(
+            handle_attachment("not-a-stored-id", 0, &storage).status_code(),
+            StatusCode(404)
+        );
     }
 
     #[test]

@@ -3,11 +3,13 @@
 //! Framework-agnostic types and rendering functions used by both Axum and Actix adapters.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use regex::Regex;
 use serde::Serialize;
 
-use crate::attachment::AttachmentType;
+use crate::attachment::{Attachment, AttachmentType};
+use crate::error::MailError;
 use crate::storage::{MemoryStorage, Storage, StoredEmail};
 
 // ============================================================================
@@ -145,21 +147,69 @@ pub struct AttachmentData {
     pub content_type: String,
 }
 
-/// Get attachment by email ID and index.
-pub fn get_attachment(
-    storage: &Arc<MemoryStorage>,
+impl AttachmentData {
+    fn new(attachment: Attachment, data: Vec<u8>) -> Self {
+        Self {
+            data,
+            filename: attachment.filename,
+            content_type: attachment.content_type,
+        }
+    }
+}
+
+pub(crate) enum AttachmentError {
+    NotFound,
+    Read(MailError),
+}
+
+fn find_attachment(
+    storage: &MemoryStorage,
     id: &str,
     idx: usize,
-) -> Option<AttachmentData> {
-    let stored = storage.get(id)?;
-    let attachment = stored.email.attachments.get(idx)?;
-    let data = attachment.get_data().ok()?;
+) -> Result<Attachment, AttachmentError> {
+    storage
+        .get(id)
+        .and_then(|stored| stored.email.attachments.into_iter().nth(idx))
+        .ok_or(AttachmentError::NotFound)
+}
 
-    Some(AttachmentData {
-        data,
-        filename: attachment.filename.clone(),
-        content_type: attachment.content_type.clone(),
-    })
+/// Get attachment by email ID and index.
+#[cfg(feature = "preview")]
+pub(crate) fn get_attachment(
+    storage: &MemoryStorage,
+    id: &str,
+    idx: usize,
+) -> Result<AttachmentData, AttachmentError> {
+    let attachment = find_attachment(storage, id, idx)?;
+    let data = attachment.get_data().map_err(AttachmentError::Read)?;
+    Ok(AttachmentData::new(attachment, data))
+}
+
+/// Get attachment without blocking the async executor on file I/O.
+#[cfg(any(feature = "preview-axum", feature = "preview-actix"))]
+pub(crate) async fn get_attachment_async(
+    storage: &MemoryStorage,
+    id: &str,
+    idx: usize,
+) -> Result<AttachmentData, AttachmentError> {
+    let attachment = find_attachment(storage, id, idx)?;
+    let data = attachment
+        .get_data_async()
+        .await
+        .map_err(AttachmentError::Read)?;
+    Ok(AttachmentData::new(attachment, data))
+}
+
+pub(crate) fn content_disposition_attachment(filename: &str) -> String {
+    let mut value = String::from("attachment; filename=\"");
+    for c in filename.chars().filter(|c| !c.is_control()) {
+        if matches!(c, '\\' | '"') {
+            value.push('\\');
+        }
+        value.push(c);
+    }
+    value.push('"');
+    value
 }
 
 /// Clear all emails from storage.
@@ -172,16 +222,11 @@ pub fn clear_emails(storage: &Arc<MemoryStorage>) {
 // ============================================================================
 
 /// Replace inline image CID references with attachment URLs.
-fn replace_cid_references(
-    html: &str,
-    email_id: &str,
-    attachments: &[crate::attachment::Attachment],
-) -> String {
-    use regex::Regex;
+fn replace_cid_references(html: &str, email_id: &str, attachments: &[Attachment]) -> String {
+    static CID: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""cid:([^"]*)""#).expect("static CID pattern is valid"));
 
-    let re = Regex::new(r#""cid:([^"]*)""#).unwrap();
-
-    re.replace_all(html, |caps: &regex::Captures| {
+    CID.replace_all(html, |caps: &regex::Captures| {
         let cid = &caps[1];
 
         if let Some((idx, _)) = attachments
@@ -317,4 +362,17 @@ fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#x27;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_disposition_escapes_quoted_string_and_removes_controls() {
+        assert_eq!(
+            content_disposition_attachment("a\\b\"c\r\n\0\t\u{0085}.txt"),
+            r#"attachment; filename="a\\b\"c.txt""#
+        );
+    }
 }

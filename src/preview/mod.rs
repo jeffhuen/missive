@@ -33,7 +33,7 @@
 //!
 //! // ... your app runs ...
 //!
-//! handle.shutdown();
+//! handle.shutdown()?;
 //! ```
 //!
 //! # Axum Integration
@@ -94,7 +94,7 @@ pub use core::PreviewConfig;
 // ============================================================================
 
 #[cfg(feature = "preview")]
-pub use standalone::{serve, PreviewServer};
+pub use standalone::{serve, PreviewServer, PreviewServerHandle};
 
 // ============================================================================
 // Axum Support

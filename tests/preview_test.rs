@@ -183,6 +183,9 @@ async fn test_index_renders_html() {
     assert!(html.contains("Peace, love, not war"));
     assert!(html.contains("Avengers Assemble!"));
     assert!(html.contains("2 messages"));
+    assert!(html.contains(r#"<iframe src="${basePath}/${emailId}/html" sandbox=""></iframe>"#));
+    assert!(!html.contains("allow-same-origin"));
+    assert!(!html.contains("allow-scripts"));
 }
 
 #[tokio::test]
@@ -292,6 +295,7 @@ async fn test_email_html_body() {
         .to_str()
         .unwrap();
     assert!(content_type.contains("text/html"));
+    assert_eq!(response.headers()["content-security-policy"], "sandbox");
 
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let html = String::from_utf8(body.to_vec()).unwrap();
@@ -372,6 +376,89 @@ async fn test_download_attachment_not_found() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+const ESCAPED_DISPOSITION: &str = r#"attachment; filename="draft\\report\".txt""#;
+
+fn attachment_error_fixture() -> (Arc<MemoryStorage>, String) {
+    let storage = create_empty_storage();
+    let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::write(&path, b"lazy attachment").unwrap();
+    let lazy = Attachment::from_path_lazy(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let id = storage.push(
+        Email::new()
+            .attachment(Attachment::from_bytes("draft\\report\"\r\n\0.txt", vec![1]))
+            .attachment(lazy),
+    );
+    (storage, id)
+}
+
+#[tokio::test]
+async fn axum_escapes_download_filename_and_distinguishes_read_errors() {
+    let (storage, id) = attachment_error_fixture();
+    let app = missive::preview::mailbox_router(storage);
+
+    for (uri, expected) in [
+        (format!("/{id}/attachments/0"), StatusCode::OK),
+        (
+            format!("/{id}/attachments/1"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "/missing-email/attachments/0".to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            assert_eq!(
+                response.headers()["content-disposition"],
+                ESCAPED_DISPOSITION
+            );
+        }
+    }
+}
+
+#[cfg(feature = "preview-actix")]
+#[actix_web::test]
+async fn actix_escapes_download_filename_and_distinguishes_read_errors() {
+    use actix_web::{http::StatusCode, test, App};
+    use missive::preview::{actix_configure, ActixAppState, PreviewConfig};
+
+    let (storage, id) = attachment_error_fixture();
+    let state = ActixAppState {
+        storage,
+        config: PreviewConfig::default(),
+    };
+    let app = test::init_service(App::new().configure(|cfg| actix_configure(cfg, state))).await;
+
+    for (uri, expected) in [
+        (format!("/{id}/attachments/0"), StatusCode::OK),
+        (
+            format!("/{id}/attachments/1"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "/missing-email/attachments/0".to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let response =
+            test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            assert_eq!(
+                response.headers().get("content-disposition").unwrap(),
+                ESCAPED_DISPOSITION,
+            );
+        }
+    }
 }
 
 // ============================================================================
