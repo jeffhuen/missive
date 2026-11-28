@@ -784,7 +784,7 @@ fn parse_ses_error(xml: &str) -> Option<String> {
 }
 
 fn xml_root<'xml>(xml: &'xml str, expected: &str) -> Option<&'xml str> {
-    let xml = strip_xml_declaration(xml.strip_prefix('\u{feff}').unwrap_or(xml))?;
+    let xml = strip_xml_declaration(xml)?;
     let (tag, content, tail) = take_xml_element(xml)?;
     (tag == expected && skip_xml_misc(tail)?.is_empty()).then_some(content)
 }
@@ -799,7 +799,8 @@ fn xml_child<'xml>(mut xml: &'xml str, expected: &str) -> Option<&'xml str> {
     }
 }
 
-fn strip_xml_declaration(xml: &str) -> Option<&str> {
+fn strip_xml_declaration(document: &str) -> Option<&str> {
+    let xml = document.strip_prefix('\u{feff}').unwrap_or(document);
     let Some(declaration) = xml
         .strip_prefix("<?xml")
         .filter(|tail| tail.starts_with(xml_space))
@@ -810,7 +811,9 @@ fn strip_xml_declaration(xml: &str) -> Option<&str> {
         return None;
     };
     if let Some(("encoding", encoding, tail)) = take_xml_attribute(rest) {
-        if !encoding.eq_ignore_ascii_case("UTF-8") && !encoding.eq_ignore_ascii_case("US-ASCII") {
+        let supported = encoding.eq_ignore_ascii_case("UTF-8")
+            || (encoding.eq_ignore_ascii_case("US-ASCII") && document.is_ascii());
+        if !supported {
             return None;
         }
         rest = tail;

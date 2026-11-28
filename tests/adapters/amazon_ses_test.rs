@@ -322,6 +322,7 @@ async fn invalid_error_bodies_report_status_without_echoing_response_text() {
         b"<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com & malformed</Message></Error></ErrorResponse>",
         b"<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com \xFF</Message></Error></ErrorResponse>",
         br#"<?xml version="1.0" encoding="UTF-16"?><ErrorResponse><Error><Code>Failed</Code><Message>private@example.com</Message></Error></ErrorResponse>"#,
+        r#"<?xml version="1.0" encoding="US-ASCII"?><ErrorResponse><Error><Code>Failed</Code><Message>privé@example.test</Message></Error></ErrorResponse>"#.as_bytes(),
     ] {
         let server = MockServer::start().await;
         let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
@@ -336,6 +337,7 @@ async fn invalid_error_bodies_report_status_without_echoing_response_text() {
         assert_eq!(err.provider_status(), Some(502));
         assert!(err.to_string().ends_with("Invalid SES error response (HTTP 502)"));
         assert!(!err.to_string().contains("private@example.com"));
+        assert!(!err.to_string().contains("privé@example.test"));
     }
 }
 
