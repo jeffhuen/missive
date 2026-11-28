@@ -848,6 +848,284 @@ async fn deliver_many_with_out_of_bounds_index_returns_provider_error() {
     assert!(err.to_string().contains("invalid message result index"));
 }
 
+#[tokio::test]
+async fn deliver_many_with_http_400_camel_case_warning_returns_batch_failure() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony.stark@example.com")
+        .subject("Hello 1")
+        .text_body("Hi 1");
+
+    let email2 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("bad@example.com")
+        .subject("Hello 2")
+        .text_body("Hi 2");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "errorCode": "Warning",
+            "messageResults": [
+                {
+                    "index": 1,
+                    "errorCode": "InvalidRecipients",
+                    "addressResults": [
+                        {
+                            "emailAddress": "bad@example.com",
+                            "accepted": false,
+                            "errorCode": "InvalidAddress"
+                        }
+                    ]
+                },
+                {
+                    "index": 0,
+                    "errorCode": "Success",
+                    "addressResults": [
+                        {
+                            "emailAddress": "tony.stark@example.com",
+                            "accepted": true,
+                            "errorCode": "Success"
+                        }
+                    ]
+                }
+            ],
+            "transactionReceipt": "camel-receipt-400"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("HTTP 400 Warning with camelCase messageResults must return BatchFailure");
+    assert_eq!(err.kind(), "batch_failure");
+    let display_top = format!("{err}");
+    let debug_top = format!("{err:?}");
+    assert!(!display_top.contains("bad@example.com"));
+    assert!(!debug_top.contains("bad@example.com"));
+
+    match err {
+        MailError::BatchFailure {
+            provider,
+            failed,
+            total,
+            results,
+            ..
+        } => {
+            assert_eq!(provider, "socketlabs");
+            assert_eq!(failed, 1);
+            assert_eq!(total, 2);
+            assert_eq!(results.len(), 2);
+
+            let first = results[0].as_ref().expect("index 0 should succeed");
+            assert_eq!(first.message_id, "camel-receipt-400-0");
+
+            let second_err = results[1].as_ref().expect_err("index 1 should fail");
+            assert_eq!(second_err.provider_status(), Some(400));
+            let display = second_err.to_string();
+            assert!(display.contains("InvalidRecipients"), "display: {display}");
+            assert!(display.contains("InvalidAddress"), "display: {display}");
+        }
+        other => panic!("expected MailError::BatchFailure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deliver_many_with_http_400_request_failure_without_results_returns_provider_error() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "errorCode": "EmptyToAddress",
+            "messageResults": [],
+            "transactionReceipt": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[valid_email(), valid_email()])
+        .await
+        .expect_err("HTTP 400 without messageResults must return ProviderError");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(400));
+    assert!(err.to_string().contains("EmptyToAddress"));
+}
+
+#[tokio::test]
+async fn deliver_with_null_and_absent_transaction_receipt_returns_ok() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": "Success",
+            "MessageResults": [],
+            "TransactionReceipt": null
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let delivery = mailer
+        .deliver(&valid_email())
+        .await
+        .expect("Success with null TransactionReceipt must succeed");
+    assert_eq!(delivery.message_id, "");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "errorCode": "Success",
+            "messageResults": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let delivery = mailer
+        .deliver(&valid_email())
+        .await
+        .expect("Success with absent transactionReceipt must succeed");
+    assert_eq!(delivery.message_id, "");
+}
+
+#[tokio::test]
+async fn deliver_many_with_null_transaction_receipt_preserves_successes() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": "Success",
+            "MessageResults": [],
+            "TransactionReceipt": null
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let all_ok = mailer
+        .deliver_many(&[valid_email(), valid_email()])
+        .await
+        .expect("Success batch with null TransactionReceipt must succeed");
+    assert_eq!(all_ok.len(), 2);
+    assert_eq!(all_ok[0].message_id, "");
+    assert_eq!(all_ok[1].message_id, "");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "errorCode": "Warning",
+            "messageResults": [
+                {
+                    "index": 0,
+                    "errorCode": "Success"
+                },
+                {
+                    "index": 1,
+                    "errorCode": "InvalidRecipients"
+                }
+            ],
+            "transactionReceipt": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[valid_email(), valid_email()])
+        .await
+        .expect_err("mixed batch with null transactionReceipt must return BatchFailure");
+    assert_eq!(err.kind(), "batch_failure");
+    match err {
+        MailError::BatchFailure {
+            failed,
+            total,
+            results,
+            ..
+        } => {
+            assert_eq!(failed, 1);
+            assert_eq!(total, 2);
+            let ok = results[0]
+                .as_ref()
+                .expect("confirmed success without receipt must be preserved");
+            assert_eq!(ok.message_id, "");
+            assert_eq!(
+                results[1]
+                    .as_ref()
+                    .expect_err("second failed")
+                    .provider_status(),
+                Some(400)
+            );
+        }
+        other => panic!("expected MailError::BatchFailure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deliver_errors_do_not_leak_brace_local_part_email() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+    let sensitive = "alex{team}@example.com";
+
+    let email_with_braces = Email::new()
+        .from("steve.rogers@example.com")
+        .to(sensitive)
+        .subject("Hello")
+        .text_body("Hi");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "errorCode": "Warning",
+            "messageResults": [
+                {
+                    "index": 0,
+                    "errorCode": format!("Rejected {sensitive}"),
+                    "addressResults": [
+                        {
+                            "emailAddress": sensitive,
+                            "accepted": false,
+                            "errorCode": format!("Invalid address {sensitive}")
+                        }
+                    ]
+                }
+            ],
+            "transactionReceipt": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver(&email_with_braces)
+        .await
+        .expect_err("400 error must fail");
+    let display = format!("{err}");
+    let debug = format!("{err:?}");
+    assert!(
+        !display.contains(sensitive),
+        "Display leaked brace-local-part email: {display}"
+    );
+    assert!(
+        !debug.contains(sensitive),
+        "Debug leaked brace-local-part email: {debug}"
+    );
+}
+
 // ============================================================================
 // Provider Name Test
 // ============================================================================

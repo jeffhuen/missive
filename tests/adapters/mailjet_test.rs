@@ -278,7 +278,8 @@ async fn deliver_with_400_response() {
     let result = mailer.deliver(&valid_email().text_body("Hello")).await;
     assert!(result.is_err());
     let err = result.unwrap_err();
-    assert!(err.to_string().contains("Type mismatch"));
+    assert_eq!(err.provider_status(), Some(400));
+    assert!(err.to_string().contains("mj-0004"));
 }
 
 #[tokio::test]
@@ -302,7 +303,8 @@ async fn deliver_with_global_400_error() {
     let result = mailer.deliver(&valid_email().text_body("Hello")).await;
     assert!(result.is_err());
     let err = result.unwrap_err();
-    assert!(err.to_string().contains("Malformed JSON"));
+    assert_eq!(err.provider_status(), Some(400));
+    assert!(err.to_string().contains("mj-0002"));
 }
 
 // ============================================================================
@@ -472,12 +474,16 @@ async fn deliver_many_with_partial_failure_returns_batch_failure() {
                 .as_ref()
                 .expect_err("second message should fail without fabricating a UUID");
             assert_eq!(second_err.provider_status(), Some(200));
-            let display = second_err.to_string();
+            let display = format!("{second_err}");
+            let debug = format!("{second_err:?}");
             assert!(display.contains("mj-0013"), "display was: {display}");
-            assert!(display.contains("[redacted]"), "display was: {display}");
             assert!(
                 !display.contains("bad@example.com"),
                 "error message leaked recipient PII: {display}"
+            );
+            assert!(
+                !debug.contains("bad@example.com"),
+                "error debug leaked recipient PII: {debug}"
             );
         }
         other => panic!("expected MailError::BatchFailure, got {other:?}"),
@@ -723,6 +729,126 @@ async fn deliver_with_200_error_status_and_no_errors_array_returns_error() {
         .expect_err("non-success status without Errors array must fail");
     assert_eq!(err.kind(), "provider_error");
     assert_eq!(err.provider_status(), Some(200));
+}
+
+#[tokio::test]
+async fn deliver_with_overlong_messages_array_returns_error() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Messages": [
+                {
+                    "Status": "success",
+                    "To": [{"MessageID": 123456789}]
+                },
+                {
+                    "Status": "error",
+                    "Errors": [
+                        {
+                            "ErrorCode": "mj-0013",
+                            "ErrorMessage": "Extra rejected item"
+                        }
+                    ]
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver(&valid_email().text_body("Hello"))
+        .await
+        .expect_err("overlong Messages array on single send must return error");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("expected 1, got 2"));
+}
+
+#[tokio::test]
+async fn deliver_errors_do_not_leak_brace_local_part_email() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+    let sensitive = "alex{team}@example.com";
+
+    let email = Email::new()
+        .from("sender@example.com")
+        .to(sensitive)
+        .subject("Hello")
+        .text_body("Hi");
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "Messages": [
+                {
+                    "Status": "error",
+                    "Errors": [
+                        {
+                            "ErrorCode": "mj-0013",
+                            "ErrorMessage": format!("\"{sensitive}\" is an invalid email address.")
+                        }
+                    ]
+                }
+            ]
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err_400 = mailer
+        .deliver(&email)
+        .await
+        .expect_err("400 response must fail");
+    assert!(format!("{err_400}").contains("mj-0013"));
+    assert!(
+        !format!("{err_400}").contains(sensitive),
+        "400 Display leaked brace-local-part email: {err_400}"
+    );
+    assert!(
+        !format!("{err_400:?}").contains(sensitive),
+        "400 Debug leaked brace-local-part email: {err_400:?}"
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Messages": [
+                {
+                    "Status": "success",
+                    "To": [{"MessageID": 123456789}]
+                },
+                {
+                    "Status": "error",
+                    "Errors": [
+                        {
+                            "ErrorCode": "mj-0013",
+                            "ErrorMessage": format!("\"{sensitive}\" is an invalid email address.")
+                        }
+                    ]
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err_batch = mailer
+        .deliver_many(&[valid_email().text_body("Hi"), email])
+        .await
+        .expect_err("partial batch failure must fail");
+    assert!(
+        !format!("{err_batch}").contains(sensitive),
+        "Batch Display leaked brace-local-part email: {err_batch}"
+    );
+    assert!(
+        !format!("{err_batch:?}").contains(sensitive),
+        "Batch Debug leaked brace-local-part email: {err_batch:?}"
+    );
 }
 
 // ============================================================================

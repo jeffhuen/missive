@@ -596,12 +596,16 @@ async fn deliver_with_200_nonzero_error_code_returns_error() {
         .expect_err("non-zero Postmark ErrorCode on 200 OK must fail");
     assert_eq!(err.kind(), "provider_error");
     assert_eq!(err.provider_status(), Some(200));
-    let display = err.to_string();
+    let display = format!("{err}");
+    let debug = format!("{err:?}");
     assert!(display.contains("[406]"), "display was: {display}");
-    assert!(display.contains("[redacted]"), "display was: {display}");
     assert!(
         !display.contains("tony.stark@example.com"),
         "error message leaked recipient PII: {display}"
+    );
+    assert!(
+        !debug.contains("tony.stark@example.com"),
+        "error debug leaked recipient PII: {debug}"
     );
 }
 
@@ -698,15 +702,16 @@ async fn deliver_many_with_partial_failure_returns_batch_failure() {
 
             let second_err = results[1].as_ref().expect_err("second message should fail");
             assert_eq!(second_err.provider_status(), Some(200));
-            let display = second_err.to_string();
+            let display = format!("{second_err}");
+            let debug = format!("{second_err:?}");
             assert!(display.contains("[406]"), "display was: {display}");
-            assert!(
-                display.contains("Inactive recipient"),
-                "display was: {display}"
-            );
             assert!(
                 !display.contains("invalid@example.com"),
                 "error message leaked recipient PII: {display}"
+            );
+            assert!(
+                !debug.contains("invalid@example.com"),
+                "error debug leaked recipient PII: {debug}"
             );
         }
         other => panic!("expected MailError::BatchFailure, got {other:?}"),
@@ -814,6 +819,175 @@ async fn deliver_many_with_length_mismatch_returns_provider_error() {
     assert_eq!(err.kind(), "provider_error");
     assert_eq!(err.provider_status(), Some(200));
     assert!(err.to_string().contains("length mismatch"));
+}
+
+#[tokio::test]
+async fn deliver_many_with_null_message_id_and_missing_error_code_preserves_sibling_success() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+
+    let email1 = valid_email();
+    let email2 = valid_email();
+    let email3 = valid_email();
+
+    Mock::given(method("POST"))
+        .and(path("/email/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "ErrorCode": 0,
+                "Message": "OK",
+                "MessageID": "msg-id-1",
+                "SubmittedAt": "2010-11-26T12:01:05Z",
+                "To": "tony.stark@example.com"
+            },
+            {
+                "ErrorCode": 406,
+                "Message": "Inactive recipient",
+                "MessageID": null,
+                "SubmittedAt": null,
+                "To": "inactive@example.com"
+            },
+            {
+                "Message": "OK",
+                "MessageID": "msg-id-3",
+                "SubmittedAt": "2010-11-26T12:01:05Z",
+                "To": "missing-code@example.com"
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2, email3])
+        .await
+        .expect_err(
+            "batch with null MessageID error and missing ErrorCode must return BatchFailure",
+        );
+    assert_eq!(err.kind(), "batch_failure");
+
+    match err {
+        MailError::BatchFailure {
+            provider,
+            failed,
+            total,
+            results,
+            ..
+        } => {
+            assert_eq!(provider, "postmark");
+            assert_eq!(failed, 2);
+            assert_eq!(total, 3);
+            assert_eq!(results.len(), 3);
+
+            assert_eq!(
+                results[0]
+                    .as_ref()
+                    .expect("item 0 should succeed")
+                    .message_id,
+                "msg-id-1"
+            );
+
+            let item1_err = results[1]
+                .as_ref()
+                .expect_err("item 1 with ErrorCode 406 and null MessageID must fail");
+            assert_eq!(item1_err.provider_status(), Some(200));
+            assert!(item1_err.to_string().contains("[406]"));
+
+            let item2_err = results[2]
+                .as_ref()
+                .expect_err("item 2 with missing ErrorCode must NOT be accepted as success");
+            assert_eq!(item2_err.provider_status(), Some(200));
+            assert!(item2_err.to_string().contains("missing error code"));
+        }
+        other => panic!("expected MailError::BatchFailure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deliver_with_200_missing_error_code_returns_error() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Message": "OK",
+            "MessageID": "b7bc2f4a-e38e-4336-af7d-e6c392c2f817",
+            "SubmittedAt": "2010-11-26T12:01:05Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver(&valid_email())
+        .await
+        .expect_err("missing ErrorCode with non-empty MessageID must not be accepted as success");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+}
+
+#[tokio::test]
+async fn deliver_errors_do_not_leak_brace_local_part_email() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+    let sensitive = "alex{team}@example.com";
+
+    let email = Email::new()
+        .from("steve.rogers@example.com")
+        .to(sensitive)
+        .subject("Hello")
+        .text_body("Hi");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "ErrorCode": 406,
+            "Message": format!("You tried to send to inactive recipient {sensitive}.")
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err_422 = mailer
+        .deliver(&email)
+        .await
+        .expect_err("422 response must fail");
+    assert!(format!("{err_422}").contains("[406]"));
+    assert!(
+        !format!("{err_422}").contains(sensitive),
+        "422 Display leaked brace-local-part email: {err_422}"
+    );
+    assert!(
+        !format!("{err_422:?}").contains(sensitive),
+        "422 Debug leaked brace-local-part email: {err_422:?}"
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": 406,
+            "Message": format!("Found inactive address: {sensitive}."),
+            "MessageID": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err_200 = mailer
+        .deliver(&email)
+        .await
+        .expect_err("200 non-zero ErrorCode must fail");
+    assert!(format!("{err_200}").contains("[406]"));
+    assert!(
+        !format!("{err_200}").contains(sensitive),
+        "200 Display leaked brace-local-part email: {err_200}"
+    );
+    assert!(
+        !format!("{err_200:?}").contains(sensitive),
+        "200 Debug leaked brace-local-part email: {err_200:?}"
+    );
 }
 
 // ============================================================================

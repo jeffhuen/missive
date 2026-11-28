@@ -90,8 +90,28 @@ impl<M: Mailer> EmailClient<M> {
 
         #[cfg(feature = "metrics")]
         {
-            metrics::counter!("missive_emails_total", "provider" => provider, "status" => status)
-                .increment(count as u64);
+            match &result {
+                Ok(_) => {
+                    metrics::counter!("missive_emails_total", "provider" => provider, "status" => "success")
+                        .increment(count as u64);
+                }
+                Err(MailError::BatchFailure { results, .. }) => {
+                    let succeeded = results.iter().filter(|outcome| outcome.is_ok()).count() as u64;
+                    let failed = results.iter().filter(|outcome| outcome.is_err()).count() as u64;
+                    if succeeded > 0 {
+                        metrics::counter!("missive_emails_total", "provider" => provider, "status" => "success")
+                            .increment(succeeded);
+                    }
+                    if failed > 0 {
+                        metrics::counter!("missive_emails_total", "provider" => provider, "status" => "error")
+                            .increment(failed);
+                    }
+                }
+                Err(_) => {
+                    metrics::counter!("missive_emails_total", "provider" => provider, "status" => "error")
+                        .increment(count as u64);
+                }
+            }
             metrics::counter!("missive_batch_total", "provider" => provider, "status" => status)
                 .increment(1);
             metrics::histogram!("missive_delivery_duration_seconds", "provider" => provider, "batch" => "true")

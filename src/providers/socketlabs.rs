@@ -54,7 +54,8 @@ use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
 const SOCKETLABS_API_URL: &str = "https://inject-cx.socketlabs.com/api/v1";
-const MAX_ERROR_MESSAGE_CHARS: usize = 256;
+const MAX_ERROR_CODE_LEN: usize = 64;
+const MAX_ADDRESS_ERROR_CODES: usize = 8;
 
 /// SocketLabs Injection API email provider.
 #[must_use = "SocketLabsMailer configuration methods return a modified mailer; chain or assign the returned value"]
@@ -224,6 +225,149 @@ impl SocketLabsMailer {
             messages,
         })
     }
+
+    fn map_batch_response(
+        result: SocketLabsResponse,
+        batch_len: usize,
+        status_code: u16,
+        http_success: bool,
+    ) -> Result<Vec<DeliveryResult>, MailError> {
+        let receipt = result
+            .transaction_receipt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message_results = result.message_results.unwrap_or_default();
+
+        if message_results.is_empty() {
+            if http_success && result.error_code == "Success" {
+                return Ok((0..batch_len)
+                    .map(|idx| {
+                        DeliveryResult::with_response(
+                            batch_message_id(receipt, idx),
+                            serde_json::json!({
+                                "provider": "socketlabs",
+                                "error_code": "Success",
+                            }),
+                        )
+                    })
+                    .collect());
+            }
+
+            return Err(MailError::provider_with_status(
+                "socketlabs",
+                format!(
+                    "[{}] Batch request failed",
+                    safe_error_code(&result.error_code)
+                ),
+                status_code,
+            ));
+        }
+
+        let mut slots: Vec<Option<SocketLabsMessageResult>> =
+            (0..batch_len).map(|_| None).collect();
+
+        for (pos, mr) in message_results.into_iter().enumerate() {
+            let slot_idx = match mr.index {
+                Some(raw_idx) => {
+                    let Ok(idx) = usize::try_from(raw_idx) else {
+                        return Err(MailError::provider_with_status(
+                            "socketlabs",
+                            format!(
+                                "invalid message result index {} for batch of size {}",
+                                raw_idx, batch_len
+                            ),
+                            status_code,
+                        ));
+                    };
+                    if idx >= batch_len {
+                        return Err(MailError::provider_with_status(
+                            "socketlabs",
+                            format!(
+                                "invalid message result index {} for batch of size {}",
+                                idx, batch_len
+                            ),
+                            status_code,
+                        ));
+                    }
+                    idx
+                }
+                None => {
+                    if pos >= batch_len {
+                        return Err(MailError::provider_with_status(
+                            "socketlabs",
+                            format!(
+                                "batch response length mismatch: expected {}, got more results",
+                                batch_len
+                            ),
+                            status_code,
+                        ));
+                    }
+                    pos
+                }
+            };
+
+            if slots[slot_idx].is_some() {
+                return Err(MailError::provider_with_status(
+                    "socketlabs",
+                    format!("duplicate message result index {}", slot_idx),
+                    status_code,
+                ));
+            }
+            slots[slot_idx] = Some(mr);
+        }
+
+        let mut outcomes = Vec::with_capacity(batch_len);
+        let mut has_failure = false;
+
+        for (idx, slot) in slots.into_iter().enumerate() {
+            let outcome = match slot {
+                Some(mr) => match message_failure_reason(&mr) {
+                    None => Ok(DeliveryResult::with_response(
+                        batch_message_id(receipt, idx),
+                        serde_json::json!({
+                            "provider": "socketlabs",
+                            "error_code": "Success",
+                        }),
+                    )),
+                    Some(reason) => Err(MailError::provider_with_status(
+                        "socketlabs",
+                        reason,
+                        status_code,
+                    )),
+                },
+                None => Err(MailError::provider_with_status(
+                    "socketlabs",
+                    format!(
+                        "[{}] missing message result for index {}",
+                        safe_error_code(&result.error_code),
+                        idx
+                    ),
+                    status_code,
+                )),
+            };
+
+            if outcome.is_err() {
+                has_failure = true;
+            }
+            outcomes.push(outcome);
+        }
+
+        if has_failure {
+            Err(MailError::batch_failure("socketlabs", outcomes))
+        } else if !http_success || result.error_code != "Success" {
+            Err(MailError::provider_with_status(
+                "socketlabs",
+                format!(
+                    "[{}] Batch request failed",
+                    safe_error_code(&result.error_code)
+                ),
+                status_code,
+            ))
+        } else {
+            outcomes.into_iter().collect()
+        }
+    }
 }
 
 #[cfg_attr(
@@ -270,18 +414,12 @@ impl Mailer for SocketLabsMailer {
                     ));
                 }
 
-                let Some(receipt) = result
+                let receipt = result
                     .transaction_receipt
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                else {
-                    return Err(MailError::provider_with_status(
-                        "socketlabs",
-                        "[Success] missing transaction receipt in response",
-                        status_code,
-                    ));
-                };
+                    .unwrap_or_default();
 
                 Ok(DeliveryResult::with_response(
                     receipt.to_string(),
@@ -296,15 +434,17 @@ impl Mailer for SocketLabsMailer {
                     .message_results
                     .as_deref()
                     .and_then(|r| r.first())
-                    .and_then(message_failure_reason)
-                    .unwrap_or_else(|| "Unknown error".to_string());
+                    .and_then(message_failure_reason);
+                let message = match detail {
+                    Some(detail) => format!("[{}] {}", safe_error_code(&result.error_code), detail),
+                    None => format!(
+                        "[{}] delivery rejected",
+                        safe_error_code(&result.error_code)
+                    ),
+                };
                 Err(MailError::provider_with_status(
                     "socketlabs",
-                    format!(
-                        "[{}] {}",
-                        sanitize_provider_message(&result.error_code),
-                        detail
-                    ),
+                    message,
                     status_code,
                 ))
             }
@@ -318,12 +458,18 @@ impl Mailer for SocketLabsMailer {
                         message_results: None,
                         transaction_receipt: None,
                     });
+            let detail = error
+                .message_results
+                .as_deref()
+                .and_then(|r| r.first())
+                .and_then(message_failure_reason);
+            let message = match detail {
+                Some(detail) => format!("[{}] {}", safe_error_code(&error.error_code), detail),
+                None => format!("[{}] Request failed", safe_error_code(&error.error_code)),
+            };
             Err(MailError::provider_with_status(
                 "socketlabs",
-                format!(
-                    "[{}] Request failed",
-                    sanitize_provider_message(&error.error_code)
-                ),
+                message,
                 status_code,
             ))
         }
@@ -363,154 +509,29 @@ impl Mailer for SocketLabsMailer {
 
         if status.is_success() {
             let result: SocketLabsResponse = response.json().await?;
-            let receipt = result
-                .transaction_receipt
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let message_results = result.message_results.unwrap_or_default();
-
-            if message_results.is_empty() {
-                if result.error_code == "Success" {
-                    let Some(receipt) = receipt else {
-                        return Err(MailError::provider_with_status(
-                            "socketlabs",
-                            "[Success] missing transaction receipt in response",
-                            status_code,
-                        ));
-                    };
-
-                    return Ok((0..emails.len())
-                        .map(|i| {
-                            DeliveryResult::with_response(
-                                format!("{}-{}", receipt, i),
-                                serde_json::json!({
-                                    "provider": "socketlabs",
-                                    "error_code": "Success",
-                                }),
-                            )
-                        })
-                        .collect());
+            Self::map_batch_response(result, emails.len(), status_code, true)
+        } else if status == reqwest::StatusCode::BAD_REQUEST {
+            let parsed: Option<SocketLabsResponse> = response.json().await.ok();
+            match parsed {
+                Some(result)
+                    if result.error_code == "Warning"
+                        && result
+                            .message_results
+                            .as_deref()
+                            .is_some_and(|r| !r.is_empty()) =>
+                {
+                    Self::map_batch_response(result, emails.len(), status_code, false)
                 }
-
-                return Err(MailError::provider_with_status(
+                Some(error) => Err(MailError::provider_with_status(
                     "socketlabs",
-                    format!(
-                        "[{}] Batch request failed",
-                        sanitize_provider_message(&result.error_code)
-                    ),
+                    format!("[{}] Request failed", safe_error_code(&error.error_code)),
                     status_code,
-                ));
-            }
-
-            let batch_len = emails.len();
-            let mut slots: Vec<Option<SocketLabsMessageResult>> =
-                (0..batch_len).map(|_| None).collect();
-
-            for (pos, mr) in message_results.into_iter().enumerate() {
-                let slot_idx = match mr.index {
-                    Some(raw_idx) => {
-                        let Ok(idx) = usize::try_from(raw_idx) else {
-                            return Err(MailError::provider_with_status(
-                                "socketlabs",
-                                format!(
-                                    "invalid message result index {} for batch of size {}",
-                                    raw_idx, batch_len
-                                ),
-                                status_code,
-                            ));
-                        };
-                        if idx >= batch_len {
-                            return Err(MailError::provider_with_status(
-                                "socketlabs",
-                                format!(
-                                    "invalid message result index {} for batch of size {}",
-                                    idx, batch_len
-                                ),
-                                status_code,
-                            ));
-                        }
-                        idx
-                    }
-                    None => {
-                        if pos >= batch_len {
-                            return Err(MailError::provider_with_status(
-                                "socketlabs",
-                                format!(
-                                    "batch response length mismatch: expected {}, got more results",
-                                    batch_len
-                                ),
-                                status_code,
-                            ));
-                        }
-                        pos
-                    }
-                };
-
-                if slots[slot_idx].is_some() {
-                    return Err(MailError::provider_with_status(
-                        "socketlabs",
-                        format!("duplicate message result index {}", slot_idx),
-                        status_code,
-                    ));
-                }
-                slots[slot_idx] = Some(mr);
-            }
-
-            let mut outcomes = Vec::with_capacity(batch_len);
-            let mut has_failure = false;
-
-            for (idx, slot) in slots.into_iter().enumerate() {
-                let outcome = match slot {
-                    Some(mr) => match (message_failure_reason(&mr), receipt) {
-                        (None, Some(receipt)) => Ok(DeliveryResult::with_response(
-                            format!("{}-{}", receipt, idx),
-                            serde_json::json!({
-                                "provider": "socketlabs",
-                                "error_code": mr.error_code,
-                            }),
-                        )),
-                        (Some(reason), _) => Err(MailError::provider_with_status(
-                            "socketlabs",
-                            reason,
-                            status_code,
-                        )),
-                        (None, None) => Err(MailError::provider_with_status(
-                            "socketlabs",
-                            "[Success] missing transaction receipt in response",
-                            status_code,
-                        )),
-                    },
-                    None => Err(MailError::provider_with_status(
-                        "socketlabs",
-                        format!(
-                            "[{}] missing message result for index {}",
-                            sanitize_provider_message(&result.error_code),
-                            idx
-                        ),
-                        status_code,
-                    )),
-                };
-
-                if outcome.is_err() {
-                    has_failure = true;
-                }
-                outcomes.push(outcome);
-            }
-
-            if has_failure {
-                Err(MailError::batch_failure("socketlabs", outcomes))
-            } else if result.error_code != "Success" {
-                Err(MailError::provider_with_status(
+                )),
+                None => Err(MailError::provider_with_status(
                     "socketlabs",
-                    format!(
-                        "[{}] Batch request failed",
-                        sanitize_provider_message(&result.error_code)
-                    ),
+                    "[UnknownError] Request failed",
                     status_code,
-                ))
-            } else {
-                outcomes.into_iter().collect()
+                )),
             }
         } else {
             let error: SocketLabsResponse =
@@ -524,10 +545,7 @@ impl Mailer for SocketLabsMailer {
                     });
             Err(MailError::provider_with_status(
                 "socketlabs",
-                format!(
-                    "[{}] Request failed",
-                    sanitize_provider_message(&error.error_code)
-                ),
+                format!("[{}] Request failed", safe_error_code(&error.error_code)),
                 status_code,
             ))
         }
@@ -538,7 +556,31 @@ impl Mailer for SocketLabsMailer {
     }
 }
 
-fn failed_address_error_codes(addresses: Option<&[SocketLabsAddressResult]>) -> Vec<String> {
+fn batch_message_id(receipt: Option<&str>, index: usize) -> String {
+    match receipt {
+        Some(receipt) => format!("{receipt}-{index}"),
+        None => String::new(),
+    }
+}
+
+fn safe_code_token(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ERROR_CODE_LEN
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn safe_error_code(raw: &str) -> &str {
+    safe_code_token(Some(raw)).unwrap_or("UnknownError")
+}
+
+fn failed_address_error_codes(addresses: Option<&[SocketLabsAddressResult]>) -> Vec<&str> {
     let Some(addresses) = addresses else {
         return Vec::new();
     };
@@ -546,46 +588,44 @@ fn failed_address_error_codes(addresses: Option<&[SocketLabsAddressResult]>) -> 
     addresses
         .iter()
         .filter_map(|addr| {
-            let code = addr
+            let raw_code = addr
                 .error_code
                 .as_deref()
                 .map(str::trim)
                 .filter(|c| !c.is_empty());
             let rejected = addr.accepted == Some(false);
-            let bad_code = code.is_some_and(|c| c != "Success");
+            let bad_code = raw_code.is_some_and(|c| c != "Success");
             if rejected || bad_code {
-                let label = match code {
-                    Some(c) if c != "Success" => sanitize_provider_message(c),
-                    _ => "Rejected".to_string(),
+                let label = match raw_code {
+                    Some(c) if c != "Success" => safe_code_token(Some(c)).unwrap_or("Rejected"),
+                    _ => "Rejected",
                 };
                 Some(label)
             } else {
                 None
             }
         })
+        .take(MAX_ADDRESS_ERROR_CODES)
         .collect()
 }
 
 fn message_failure_reason(mr: &SocketLabsMessageResult) -> Option<String> {
     let failed_addrs = failed_address_error_codes(mr.address_result.as_deref());
-    let msg_code = mr
+    let raw_code = mr
         .error_code
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let reason = match msg_code {
+    let reason = match raw_code {
         Some("Success") if failed_addrs.is_empty() => return None,
         Some("Success") => format!("[Success] address errors: {}", failed_addrs.join(", ")),
         Some(code) if failed_addrs.is_empty() => {
-            format!(
-                "[{}] message delivery failed",
-                sanitize_provider_message(code)
-            )
+            format!("[{}] message delivery failed", safe_error_code(code))
         }
         Some(code) => format!(
             "[{}] address errors: {}",
-            sanitize_provider_message(code),
+            safe_error_code(code),
             failed_addrs.join(", ")
         ),
         None if failed_addrs.is_empty() => {
@@ -594,103 +634,7 @@ fn message_failure_reason(mr: &SocketLabsMessageResult) -> Option<String> {
         None => format!("[UnknownError] address errors: {}", failed_addrs.join(", ")),
     };
 
-    Some(sanitize_provider_message(&reason))
-}
-
-fn is_token_delimiter(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            '"' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'
-        )
-}
-
-fn looks_like_email(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '.' | '!' | '?' | '\''));
-    let Some((local, domain)) = trimmed.split_once('@') else {
-        return false;
-    };
-    !local.is_empty() && !domain.is_empty()
-}
-
-fn sanitize_provider_message(raw: &str) -> String {
-    fn push_bounded(out: &mut String, count: &mut usize, text: &str) -> bool {
-        for ch in text.chars() {
-            if *count >= MAX_ERROR_MESSAGE_CHARS {
-                return true;
-            }
-            out.push(ch);
-            *count += 1;
-        }
-        false
-    }
-
-    let mut out = String::with_capacity(raw.len().min(MAX_ERROR_MESSAGE_CHARS));
-    let mut count = 0usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-    let mut chars = raw.char_indices().peekable();
-
-    while let Some((start, ch)) = chars.next() {
-        if ch.is_control() || ch.is_whitespace() {
-            if count > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-
-        if pending_space {
-            if push_bounded(&mut out, &mut count, " ") {
-                truncated = true;
-                break;
-            }
-            pending_space = false;
-        }
-
-        if is_token_delimiter(ch) {
-            let mut buf = [0u8; 4];
-            if push_bounded(&mut out, &mut count, ch.encode_utf8(&mut buf)) {
-                truncated = true;
-                break;
-            }
-            continue;
-        }
-
-        let mut end = start + ch.len_utf8();
-        while let Some(&(next_idx, next_ch)) = chars.peek() {
-            if next_ch.is_control() || is_token_delimiter(next_ch) {
-                break;
-            }
-            end = next_idx + next_ch.len_utf8();
-            chars.next();
-        }
-
-        let token = &raw[start..end];
-        if looks_like_email(token) {
-            let lead_trimmed = token.trim_start_matches(['.', '!', '?', '\'']);
-            let lead_len = token.len() - lead_trimmed.len();
-            let core = lead_trimmed.trim_end_matches(['.', '!', '?', '\'']);
-            let trail_start = lead_len + core.len();
-            if push_bounded(&mut out, &mut count, &token[..lead_len])
-                || push_bounded(&mut out, &mut count, "[redacted]")
-                || push_bounded(&mut out, &mut count, &token[trail_start..])
-            {
-                truncated = true;
-                break;
-            }
-        } else if push_bounded(&mut out, &mut count, token) {
-            truncated = true;
-            break;
-        }
-    }
-
-    if out.is_empty() {
-        "Unknown error".to_string()
-    } else if truncated {
-        format!("{}...", out.trim_end())
-    } else {
-        out
-    }
+    Some(reason)
 }
 
 // ============================================================================
@@ -778,29 +722,35 @@ struct SocketLabsCustomHeader {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct SocketLabsResponse {
+    #[serde(alias = "errorCode")]
     error_code: String,
-    #[serde(default)]
+    #[serde(default, alias = "messageResults")]
     message_results: Option<Vec<SocketLabsMessageResult>>,
-    #[serde(default)]
+    #[serde(default, alias = "transactionReceipt")]
     transaction_receipt: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct SocketLabsMessageResult {
-    #[serde(default)]
+    #[serde(default, alias = "index")]
     index: Option<i32>,
-    #[serde(default)]
+    #[serde(default, alias = "errorCode")]
     error_code: Option<String>,
-    #[serde(default, alias = "AddressResults")]
+    #[serde(
+        default,
+        alias = "AddressResults",
+        alias = "addressResult",
+        alias = "addressResults"
+    )]
     address_result: Option<Vec<SocketLabsAddressResult>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct SocketLabsAddressResult {
-    #[serde(default)]
+    #[serde(default, alias = "accepted")]
     accepted: Option<bool>,
-    #[serde(default)]
+    #[serde(default, alias = "errorCode")]
     error_code: Option<String>,
 }
