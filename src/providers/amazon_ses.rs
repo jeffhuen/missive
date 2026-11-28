@@ -695,19 +695,17 @@ impl Mailer for AmazonSesMailer {
 
         let response = request.send().await?;
         let status = response.status();
-        let body = response.text().await?;
+        let bytes = response.bytes().await?;
+        let xml = std::str::from_utf8(&bytes).ok();
 
         if status.is_success() {
-            let message_id = extract_xml_value(&body, "MessageId")
-                .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| {
-                    MailError::provider_with_status(
-                        "amazon_ses",
-                        "SES response missing MessageId",
-                        status.as_u16(),
-                    )
-                })?;
-            let request_id = extract_xml_value(&body, "RequestId").unwrap_or_default();
+            let (message_id, request_id) = xml.and_then(parse_ses_success).ok_or_else(|| {
+                MailError::provider_with_status(
+                    "amazon_ses",
+                    format!("SES response missing MessageId (HTTP {})", status.as_u16()),
+                    status.as_u16(),
+                )
+            })?;
 
             Ok(DeliveryResult::with_response(
                 message_id,
@@ -717,7 +715,7 @@ impl Mailer for AmazonSesMailer {
                 }),
             ))
         } else {
-            let error = parse_ses_error(&body).unwrap_or_else(|| {
+            let error = xml.and_then(parse_ses_error).unwrap_or_else(|| {
                 format!("Invalid SES error response (HTTP {})", status.as_u16())
             });
 
@@ -734,48 +732,49 @@ impl Mailer for AmazonSesMailer {
     }
 }
 
-fn extract_xml_value(xml: &str, tag: &str) -> Option<String> {
-    let prefix = format!("<{tag}");
-    let (start, _) = xml.match_indices(&prefix).find(|(pos, _)| {
-        xml[pos + prefix.len()..].starts_with(|ch| xml_space(ch) || ch == '>' || ch == '/')
-    })?;
-    let (_, value, _) = take_xml_element(&xml[start..])?;
-    decode_xml_text(value)
+fn parse_ses_success(xml: &str) -> Option<(String, String)> {
+    let response = xml_root(xml, "SendRawEmailResponse")?;
+    let result = xml_child(response, "SendRawEmailResult")?;
+    let message_id = xml_text(xml_child(result, "MessageId")?)?;
+    if message_id.trim().is_empty() {
+        return None;
+    }
+    let request_id = xml_child(response, "ResponseMetadata")
+        .and_then(|metadata| xml_child(metadata, "RequestId"))
+        .and_then(xml_text)
+        .unwrap_or_default();
+    Some((message_id, request_id))
 }
 
 fn parse_ses_error(xml: &str) -> Option<String> {
-    let xml = strip_xml_declaration(xml.strip_prefix('\u{feff}').unwrap_or(xml))?;
-    let ("ErrorResponse", response, tail) = take_xml_element(xml)? else {
+    let response = xml_root(xml, "ErrorResponse")?;
+    let ("Error", fields, metadata) = take_xml_element(response)? else {
         return None;
     };
-    if !tail.trim_matches(xml_space).is_empty() {
-        return None;
-    }
-    let ("Error", mut fields, metadata) = take_xml_element(response)? else {
-        return None;
-    };
-    if !metadata.trim_matches(xml_space).is_empty() {
+    let metadata = skip_xml_misc(metadata)?;
+    if !metadata.is_empty() {
         let ("RequestId", request_id, tail) = take_xml_element(metadata)? else {
             return None;
         };
-        decode_xml_text(request_id)?;
-        if !tail.trim_matches(xml_space).is_empty() {
+        xml_text(request_id)?;
+        if !skip_xml_misc(tail)?.is_empty() {
             return None;
         }
     }
 
     let mut code = None;
     let mut message = None;
-    while !fields.trim_matches(xml_space).is_empty() {
+    let mut fields = skip_xml_misc(fields)?;
+    while !fields.is_empty() {
         let (tag, value, tail) = take_xml_element(fields)?;
-        let value = decode_xml_text(value)?;
+        let value = xml_text(value)?;
         match tag {
             "Code" if code.is_none() && !value.trim().is_empty() => code = Some(value),
             "Message" if message.is_none() && !value.trim().is_empty() => message = Some(value),
             "Type" | "Detail" => (),
             _ => return None,
         }
-        fields = tail;
+        fields = skip_xml_misc(tail)?;
     }
     Some(format!(
         "[{}] {}",
@@ -784,8 +783,27 @@ fn parse_ses_error(xml: &str) -> Option<String> {
     ))
 }
 
+fn xml_root<'xml>(xml: &'xml str, expected: &str) -> Option<&'xml str> {
+    let xml = strip_xml_declaration(xml.strip_prefix('\u{feff}').unwrap_or(xml))?;
+    let (tag, content, tail) = take_xml_element(xml)?;
+    (tag == expected && skip_xml_misc(tail)?.is_empty()).then_some(content)
+}
+
+fn xml_child<'xml>(mut xml: &'xml str, expected: &str) -> Option<&'xml str> {
+    loop {
+        let (tag, content, tail) = take_xml_element(xml)?;
+        if tag == expected {
+            return Some(content);
+        }
+        xml = tail;
+    }
+}
+
 fn strip_xml_declaration(xml: &str) -> Option<&str> {
-    let Some(declaration) = xml.strip_prefix("<?xml") else {
+    let Some(declaration) = xml
+        .strip_prefix("<?xml")
+        .filter(|tail| tail.starts_with(xml_space))
+    else {
         return Some(xml);
     };
     let ("version", "1.0", mut rest) = take_xml_attribute(declaration)? else {
@@ -806,9 +824,37 @@ fn strip_xml_declaration(xml: &str) -> Option<&str> {
     rest.trim_start_matches(xml_space).strip_prefix("?>")
 }
 
-// shortcut: SES uses unprefixed tags and plain text fields, use an XML parser if it adds mixed content.
+fn skip_xml_misc(mut xml: &str) -> Option<&str> {
+    loop {
+        xml = xml.trim_start_matches(xml_space);
+        if !xml.starts_with("<!--") && !xml.starts_with("<?") {
+            return Some(xml);
+        }
+        xml = skip_xml_markup(xml)?;
+    }
+}
+
+fn skip_xml_markup(xml: &str) -> Option<&str> {
+    if let Some(comment) = xml.strip_prefix("<!--") {
+        let (content, tail) = comment.split_once("-->")?;
+        return (!content.contains("--")
+            && !content.ends_with('-')
+            && content.chars().all(xml_char))
+        .then_some(tail);
+    }
+    let (instruction, tail) = xml.strip_prefix("<?")?.split_once("?>")?;
+    let target = instruction.split(xml_space).next()?;
+    (xml_name(target) && !target.eq_ignore_ascii_case("xml") && instruction.chars().all(xml_char))
+        .then_some(tail)
+}
+
+// shortcut: SES responses use shallow, unprefixed elements without CDATA or DTDs.
 fn take_xml_element(xml: &str) -> Option<(&str, &str, &str)> {
-    let xml = xml.trim_start_matches(xml_space).strip_prefix('<')?;
+    xml_element(skip_xml_misc(xml)?, 4)
+}
+
+fn xml_element(xml: &str, depth: usize) -> Option<(&str, &str, &str)> {
+    let xml = xml.strip_prefix('<')?;
     let (tag, mut rest) = xml.split_at(xml.find(|ch| xml_space(ch) || ch == '>' || ch == '/')?);
     if !xml_name(tag) {
         return None;
@@ -825,12 +871,24 @@ fn take_xml_element(xml: &str) -> Option<(&str, &str, &str)> {
     if let Some(tail) = rest.strip_prefix("/>") {
         return Some((tag, "", tail));
     }
-    let (value, tail) = rest.strip_prefix('>')?.split_once(&format!("</{tag}"))?;
-    Some((
-        tag,
-        value,
-        tail.trim_start_matches(xml_space).strip_prefix('>')?,
-    ))
+    let content = rest.strip_prefix('>')?;
+    let mut rest = content;
+    loop {
+        let (text, markup) = rest.split_at(rest.find('<')?);
+        decode_xml_text(text)?;
+        if let Some(close) = markup.strip_prefix("</") {
+            let tail = close
+                .strip_prefix(tag)?
+                .trim_start_matches(xml_space)
+                .strip_prefix('>')?;
+            return Some((tag, &content[..content.len() - markup.len()], tail));
+        }
+        rest = if markup.starts_with("<!--") || markup.starts_with("<?") {
+            skip_xml_markup(markup)?
+        } else {
+            xml_element(markup, depth.checked_sub(1)?)?.2
+        };
+    }
 }
 
 fn take_xml_attribute(rest: &str) -> Option<(&str, &str, &str)> {
@@ -863,9 +921,22 @@ fn xml_name(name: &str) -> bool {
         && bytes.all(|byte| start(byte) || byte.is_ascii_digit() || matches!(byte, b'-' | b'.'))
 }
 
+fn xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+}
+
+fn xml_text(mut xml: &str) -> Option<String> {
+    let mut text = String::new();
+    while let Some(pos) = xml.find('<') {
+        text.push_str(&decode_xml_text(&xml[..pos])?);
+        xml = skip_xml_markup(&xml[pos..])?;
+    }
+    text.push_str(&decode_xml_text(xml)?);
+    Some(text)
+}
+
 fn decode_xml_text(mut value: &str) -> Option<String> {
-    let valid_char = |ch| matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}');
-    if value.contains('<') || value.contains("]]>") || !value.chars().all(valid_char) {
+    if value.contains('<') || value.contains("]]>") || !value.chars().all(xml_char) {
         return None;
     }
     let mut decoded = String::new();
@@ -887,7 +958,7 @@ fn decode_xml_text(mut value: &str) -> Option<String> {
                     return None;
                 }
                 let number = u32::from_str_radix(digits, radix).ok()?;
-                char::from_u32(number).filter(|&ch| valid_char(ch))?
+                char::from_u32(number).filter(|&ch| xml_char(ch))?
             }
         };
         decoded.push(ch);
@@ -1014,26 +1085,21 @@ mod tests {
     }
 
     #[test]
-    fn extract_xml_value_decodes_entities_once_and_skips_tag_prefixes() {
-        let xml = r#"<MessageIdOther>not an ID</MessageIdOther>
-            <MessageId attr="x > y">a&amp;&lt;&gt;&quot;&apos;&#233;&#x1f600;&amp;lt;</MessageId>"#;
+    fn parse_ses_success_decodes_the_real_message_id_once() {
+        let xml = r#"<?xml-stylesheet href="example"?>
+            <SendRawEmailResponse><SendRawEmailResult>
+                <MessageIdOther>not an ID</MessageIdOther>
+                <!-- </SendRawEmailResult> <MessageId>not an ID</MessageId> -->
+                <?note <MessageId>not an ID</MessageId>?>
+                <MessageId attr="x > y">a&amp;&lt;&gt;&quot;&apos;&#233;&#x1f600;&amp;lt;</MessageId>
+            </SendRawEmailResult></SendRawEmailResponse>"#;
 
         assert_eq!(
-            extract_xml_value(xml, "MessageId").as_deref(),
-            Some("a&<>\"'é😀&lt;")
+            parse_ses_success(xml),
+            Some(("a&<>\"'é😀&lt;".into(), String::new()))
         );
-        assert_eq!(
-            extract_xml_value("<MessageId attr='x'/>", "MessageId").as_deref(),
-            Some("")
-        );
-        assert_eq!(
-            extract_xml_value("<MessageId>&bogus;</MessageId>", "MessageId"),
-            None
-        );
-        assert_eq!(
-            extract_xml_value("<MessageId>&#0;</MessageId>", "MessageId"),
-            None
-        );
+        assert_eq!(xml_text("&bogus;"), None);
+        assert_eq!(xml_text("&#0;"), None);
     }
 
     #[test]

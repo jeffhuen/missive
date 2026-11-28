@@ -269,12 +269,31 @@ async fn api_error_parses_correctly() {
 }
 
 #[tokio::test]
+async fn api_error_with_comments_preserves_the_ses_diagnostic() {
+    let server = MockServer::start().await;
+    let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+    let body = "<ErrorResponse><Error><!-- note --><Code>Denied</Code><Message>Access denied</Message></Error></ErrorResponse>";
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.provider_status(), Some(403));
+    assert!(err.to_string().ends_with("[Denied] Access denied"));
+}
+
+#[tokio::test]
 async fn success_without_a_nonempty_message_id_returns_a_provider_error() {
     for message_id in [
         "",
         "<MessageId></MessageId>",
         "<MessageId attr=\"x\"/>",
         "<MessageId> &#32; </MessageId>",
+        r#"<!-- <MessageId attr="x">fake-id</MessageId> -->"#,
+        "<Unexpected><MessageId>wrong-parent</MessageId></Unexpected>",
     ] {
         let server = MockServer::start().await;
         let mailer =
@@ -297,16 +316,17 @@ async fn success_without_a_nonempty_message_id_returns_a_provider_error() {
 #[tokio::test]
 async fn invalid_error_bodies_report_status_without_echoing_response_text() {
     for body in [
-        "<html><p>Proxy error for private@example.com</p></html>",
-        "<html><ErrorResponse><Error><Code>Failed</Code><Message>private@example.com</Message></Error></ErrorResponse></html>",
-        "<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com</Message></ErrorResponse>",
-        "<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com & malformed</Message></Error></ErrorResponse>",
+        b"<html><p>Proxy error for private@example.com</p></html>".as_slice(),
+        b"<html><ErrorResponse><Error><Code>Failed</Code><Message>private@example.com</Message></Error></ErrorResponse></html>",
+        b"<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com</Message></ErrorResponse>",
+        b"<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com & malformed</Message></Error></ErrorResponse>",
+        b"<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com \xFF</Message></Error></ErrorResponse>",
     ] {
         let server = MockServer::start().await;
         let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
         Mock::given(method("POST"))
             .and(path("/"))
-            .respond_with(ResponseTemplate::new(502).set_body_string(body))
+            .respond_with(ResponseTemplate::new(502).set_body_bytes(body))
             .expect(1)
             .mount(&server)
             .await;
