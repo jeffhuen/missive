@@ -3,7 +3,7 @@
 //! Ported from Swoosh's socket_labs_test.exs
 
 use missive::providers::SocketLabsMailer;
-use missive::{Email, Mailer};
+use missive::{Email, MailError, Mailer};
 use serde_json::json;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -471,6 +471,381 @@ async fn deliver_many_with_multiple_emails_returns_ok() {
     assert!(result.is_ok());
     let results = result.unwrap();
     assert_eq!(results.len(), 2);
+    assert_eq!(results[0].message_id, "batch-receipt-123-0");
+    assert_eq!(results[1].message_id, "batch-receipt-123-1");
+}
+
+#[tokio::test]
+async fn deliver_many_with_omitted_message_results_on_success_returns_ok() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony.stark@example.com")
+        .subject("Hello Tony!")
+        .text_body("Hi Tony");
+
+    let email2 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("natasha.romanova@example.com")
+        .subject("Hello Natasha!")
+        .text_body("Hi Natasha");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": "Success",
+            "MessageResults": [],
+            "TransactionReceipt": "batch-receipt-456"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let results = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect("Success with transaction receipt and empty MessageResults should succeed");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].message_id, "batch-receipt-456-0");
+    assert_eq!(results[1].message_id, "batch-receipt-456-1");
+}
+
+#[tokio::test]
+async fn deliver_many_with_warning_partial_failure_returns_batch_failure() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony.stark@example.com")
+        .subject("Hello Tony!")
+        .text_body("Hi Tony");
+
+    let email2 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("bad@example.com")
+        .subject("Hello Bad!")
+        .text_body("Hi Bad");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": "Warning",
+            "MessageResults": [
+                {
+                    "Index": 1,
+                    "ErrorCode": "InvalidRecipients",
+                    "AddressResult": [
+                        {
+                            "EmailAddress": "bad@example.com",
+                            "Accepted": false,
+                            "ErrorCode": "InvalidAddress"
+                        }
+                    ]
+                },
+                {
+                    "Index": 0,
+                    "ErrorCode": "Success",
+                    "AddressResult": [
+                        {
+                            "EmailAddress": "tony.stark@example.com",
+                            "Accepted": true,
+                            "ErrorCode": "Success"
+                        }
+                    ]
+                }
+            ],
+            "TransactionReceipt": "batch-receipt-123"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("Warning partial batch failure must return BatchFailure");
+    assert_eq!(err.kind(), "batch_failure");
+    assert_eq!(
+        err.to_string(),
+        "batch delivery failed (socketlabs): 1 of 2 messages failed"
+    );
+    let debug_repr = format!("{err:?}");
+    assert!(
+        !debug_repr.contains("bad@example.com"),
+        "BatchFailure debug leaked failed recipient PII: {debug_repr}"
+    );
+    assert!(
+        !debug_repr.contains("tony.stark@example.com"),
+        "BatchFailure debug leaked recipient PII: {debug_repr}"
+    );
+
+    match err {
+        MailError::BatchFailure {
+            provider,
+            failed,
+            total,
+            results,
+            ..
+        } => {
+            assert_eq!(provider, "socketlabs");
+            assert_eq!(failed, 1);
+            assert_eq!(total, 2);
+            assert_eq!(results.len(), 2);
+
+            let first = results[0].as_ref().expect("index 0 should succeed");
+            assert_eq!(first.message_id, "batch-receipt-123-0");
+
+            let second_err = results[1].as_ref().expect_err("index 1 should fail");
+            assert_eq!(second_err.provider_status(), Some(200));
+            let display = second_err.to_string();
+            assert!(
+                display.contains("InvalidRecipients"),
+                "display was: {display}"
+            );
+            assert!(display.contains("InvalidAddress"), "display was: {display}");
+            assert!(
+                !display.contains("bad@example.com"),
+                "error display leaked recipient PII: {display}"
+            );
+        }
+        other => panic!("expected MailError::BatchFailure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deliver_many_with_success_root_and_failed_address_results_returns_batch_failure() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony.stark@example.com")
+        .subject("Hello 1")
+        .text_body("Hi 1");
+
+    let email2 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("secret@example.com")
+        .subject("Hello 2")
+        .text_body("Hi 2");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": "Success",
+            "MessageResults": [
+                {
+                    "Index": 0,
+                    "ErrorCode": "Success",
+                    "AddressResults": [
+                        {
+                            "EmailAddress": "tony.stark@example.com",
+                            "Accepted": true,
+                            "ErrorCode": "Success"
+                        }
+                    ]
+                },
+                {
+                    "Index": 1,
+                    "ErrorCode": "Success",
+                    "AddressResults": [
+                        {
+                            "EmailAddress": "secret@example.com",
+                            "Accepted": false,
+                            "ErrorCode": "InvalidAddress"
+                        }
+                    ]
+                }
+            ],
+            "TransactionReceipt": "batch-receipt-789"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("failed AddressResults under Success root must return BatchFailure");
+    assert_eq!(err.kind(), "batch_failure");
+    match err {
+        MailError::BatchFailure {
+            failed,
+            total,
+            results,
+            ..
+        } => {
+            assert_eq!(failed, 1);
+            assert_eq!(total, 2);
+            assert_eq!(
+                results[0].as_ref().expect("index 0 succeeded").message_id,
+                "batch-receipt-789-0"
+            );
+            let second_err = results[1]
+                .as_ref()
+                .expect_err("index 1 should fail on rejected AddressResults");
+            let display = second_err.to_string();
+            assert!(display.contains("InvalidAddress"), "display was: {display}");
+            assert!(
+                !display.contains("secret@example.com"),
+                "error display leaked recipient PII: {display}"
+            );
+        }
+        other => panic!("expected MailError::BatchFailure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deliver_many_with_all_failures_returns_batch_failure() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("bad1@example.com")
+        .subject("Hello 1")
+        .text_body("Hi 1");
+
+    let email2 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("bad2@example.com")
+        .subject("Hello 2")
+        .text_body("Hi 2");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": "Warning",
+            "MessageResults": [
+                {
+                    "Index": 0,
+                    "ErrorCode": "InvalidRecipients"
+                },
+                {
+                    "Index": 1,
+                    "ErrorCode": "EmptySubject"
+                }
+            ],
+            "TransactionReceipt": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("all-failure batch with MessageResults must return BatchFailure");
+    assert_eq!(err.kind(), "batch_failure");
+    match err {
+        MailError::BatchFailure {
+            provider,
+            failed,
+            total,
+            results,
+            ..
+        } => {
+            assert_eq!(provider, "socketlabs");
+            assert_eq!(failed, 2);
+            assert_eq!(total, 2);
+            assert!(results[0].is_err());
+            assert!(results[1].is_err());
+        }
+        other => panic!("expected MailError::BatchFailure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deliver_many_with_top_level_failure_and_empty_results_returns_provider_error() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email1 = valid_email();
+    let email2 = valid_email();
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": "AuthenticationFailed",
+            "MessageResults": [],
+            "TransactionReceipt": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("top-level batch error must return ProviderError");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("AuthenticationFailed"));
+}
+
+#[tokio::test]
+async fn deliver_many_with_duplicate_index_returns_provider_error() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email1 = valid_email();
+    let email2 = valid_email();
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": "Success",
+            "MessageResults": [
+                {"Index": 0, "ErrorCode": "Success"},
+                {"Index": 0, "ErrorCode": "Success"}
+            ],
+            "TransactionReceipt": "batch-receipt-dup"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("duplicate MessageResults index must return ProviderError");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("duplicate"));
+}
+
+#[tokio::test]
+async fn deliver_many_with_out_of_bounds_index_returns_provider_error() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email1 = valid_email();
+    let email2 = valid_email();
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": "Warning",
+            "MessageResults": [
+                {"Index": 0, "ErrorCode": "Success"},
+                {"Index": 5, "ErrorCode": "InvalidRecipients"}
+            ],
+            "TransactionReceipt": "batch-receipt-oob"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("out-of-bounds MessageResults index must return ProviderError");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("invalid message result index"));
 }
 
 // ============================================================================

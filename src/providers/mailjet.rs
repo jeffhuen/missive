@@ -53,6 +53,7 @@ use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
 const MAILJET_API_URL: &str = "https://api.mailjet.com/v3.1";
+const MAX_ERROR_MESSAGE_CHARS: usize = 256;
 
 /// Mailjet API email provider.
 #[must_use = "MailjetMailer configuration methods return a modified mailer; chain or assign the returned value"]
@@ -267,6 +268,95 @@ impl MailjetMailer {
 
         Ok(message)
     }
+
+    fn parse_message_result(
+        msg: &MailjetMessageResult,
+        status_code: u16,
+        include_status: bool,
+    ) -> Result<DeliveryResult, MailError> {
+        if msg.status == "success" && msg.errors.is_none() {
+            if let Some(message_id) = msg
+                .to
+                .as_ref()
+                .and_then(|to| to.first())
+                .and_then(|t| t.message_id)
+                .filter(|&id| id > 0)
+            {
+                let provider_response = if include_status {
+                    serde_json::json!({
+                        "provider": "mailjet",
+                        "status": msg.status,
+                    })
+                } else {
+                    serde_json::json!({ "provider": "mailjet" })
+                };
+                return Ok(DeliveryResult::with_response(
+                    message_id.to_string(),
+                    provider_response,
+                ));
+            }
+
+            return Err(MailError::provider_with_status(
+                "mailjet",
+                "missing MessageID in response",
+                status_code,
+            ));
+        }
+
+        let error_msg = match msg.errors.as_deref() {
+            Some(errors) if !errors.is_empty() => format_mailjet_errors(errors),
+            Some(_) => "provider returned error details on message".to_string(),
+            None if msg.status.trim().is_empty() => {
+                "missing message status in response".to_string()
+            }
+            None => format!(
+                "unexpected message status: {}",
+                sanitize_provider_message(&msg.status)
+            ),
+        };
+
+        Err(MailError::provider_with_status(
+            "mailjet",
+            error_msg,
+            status_code,
+        ))
+    }
+
+    fn parse_error_response(body: &MailjetResponse, status_code: u16) -> MailError {
+        for msg in &body.messages {
+            if let Some(errors) = msg.errors.as_deref() {
+                if !errors.is_empty() {
+                    return MailError::provider_with_status(
+                        "mailjet",
+                        format_mailjet_errors(errors),
+                        status_code,
+                    );
+                }
+            }
+        }
+
+        let error_msg = match (
+            body.error_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty()),
+            body.error_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty()),
+        ) {
+            (Some(code), Some(msg)) => format!(
+                "[{}] {}",
+                sanitize_provider_message(code),
+                sanitize_provider_message(msg)
+            ),
+            (None, Some(msg)) => sanitize_provider_message(msg),
+            (Some(code), None) => format!("[{}] Request failed", sanitize_provider_message(code)),
+            (None, None) => "Unknown error".to_string(),
+        };
+
+        MailError::provider_with_status("mailjet", error_msg, status_code)
+    }
 }
 
 #[cfg_attr(
@@ -294,66 +384,21 @@ impl Mailer for MailjetMailer {
             .await?;
 
         let status = response.status();
-        let body: MailjetResponse = response.json().await?;
+        let status_code = status.as_u16();
 
         if status.is_success() {
-            if let Some(msg) = body.messages.first() {
-                if msg.status == "success" {
-                    let message_id = msg
-                        .to
-                        .as_ref()
-                        .and_then(|to| to.first())
-                        .and_then(|t| t.message_id)
-                        .map(|id| id.to_string())
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
-                    return Ok(DeliveryResult::with_response(
-                        message_id,
-                        serde_json::json!({ "provider": "mailjet" }),
-                    ));
-                } else if let Some(errors) = &msg.errors {
-                    let error_msg = errors
-                        .iter()
-                        .map(|e| e.error_message.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    return Err(MailError::provider_with_status(
-                        "mailjet",
-                        error_msg,
-                        status.as_u16(),
-                    ));
-                }
-            }
-            // Fallback success
-            Ok(DeliveryResult::with_response(
-                uuid::Uuid::new_v4().to_string(),
-                serde_json::json!({ "provider": "mailjet" }),
-            ))
+            let body: MailjetResponse = response.json().await?;
+            let Some(msg) = body.messages.first() else {
+                return Err(MailError::provider_with_status(
+                    "mailjet",
+                    "empty messages array in response",
+                    status_code,
+                ));
+            };
+            Self::parse_message_result(msg, status_code, false)
         } else {
-            // Check for per-message errors
-            if let Some(msg) = body.messages.first() {
-                if let Some(errors) = &msg.errors {
-                    let error_msg = errors
-                        .iter()
-                        .map(|e| e.error_message.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    return Err(MailError::provider_with_status(
-                        "mailjet",
-                        error_msg,
-                        status.as_u16(),
-                    ));
-                }
-            }
-            // Global error
-            let error_msg = body
-                .error_message
-                .unwrap_or_else(|| "Unknown error".to_string());
-            Err(MailError::provider_with_status(
-                "mailjet",
-                error_msg,
-                status.as_u16(),
-            ))
+            let body: MailjetResponse = response.json().await.unwrap_or_default();
+            Err(Self::parse_error_response(&body, status_code))
         }
     }
 
@@ -385,44 +430,167 @@ impl Mailer for MailjetMailer {
             .await?;
 
         let status = response.status();
-        let body: MailjetResponse = response.json().await?;
+        let status_code = status.as_u16();
 
         if status.is_success() {
-            Ok(body
-                .messages
-                .iter()
-                .map(|msg| {
-                    let message_id = msg
-                        .to
-                        .as_ref()
-                        .and_then(|to| to.first())
-                        .and_then(|t| t.message_id)
-                        .map(|id| id.to_string())
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let body: MailjetResponse = response.json().await?;
+            if body.messages.len() != emails.len() {
+                return Err(MailError::provider_with_status(
+                    "mailjet",
+                    format!(
+                        "batch response length mismatch: expected {}, got {}",
+                        emails.len(),
+                        body.messages.len()
+                    ),
+                    status_code,
+                ));
+            }
 
-                    DeliveryResult::with_response(
-                        message_id,
-                        serde_json::json!({
-                            "provider": "mailjet",
-                            "status": msg.status
-                        }),
-                    )
-                })
-                .collect())
+            let mut outcomes = Vec::with_capacity(body.messages.len());
+            let mut has_failure = false;
+
+            for msg in &body.messages {
+                let outcome = Self::parse_message_result(msg, status_code, true);
+                if outcome.is_err() {
+                    has_failure = true;
+                }
+                outcomes.push(outcome);
+            }
+
+            if has_failure {
+                Err(MailError::batch_failure("mailjet", outcomes))
+            } else {
+                outcomes.into_iter().collect()
+            }
         } else {
-            let error_msg = body
-                .error_message
-                .unwrap_or_else(|| "Unknown error".to_string());
-            Err(MailError::provider_with_status(
-                "mailjet",
-                error_msg,
-                status.as_u16(),
-            ))
+            let body: MailjetResponse = response.json().await.unwrap_or_default();
+            Err(Self::parse_error_response(&body, status_code))
         }
     }
 
     fn provider_name(&self) -> &'static str {
         "mailjet"
+    }
+}
+
+fn format_mailjet_errors(errors: &[MailjetError]) -> String {
+    let parts: Vec<String> = errors
+        .iter()
+        .filter_map(|e| {
+            let msg = sanitize_provider_message(&e.error_message);
+            match e
+                .error_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                Some(code) => Some(format!("[{}] {}", sanitize_provider_message(code), msg)),
+                None if !e.error_message.trim().is_empty() => Some(msg),
+                None => None,
+            }
+        })
+        .collect();
+
+    if parts.is_empty() {
+        "Unknown error".to_string()
+    } else {
+        sanitize_provider_message(&parts.join("; "))
+    }
+}
+
+fn is_token_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'
+        )
+}
+
+fn looks_like_email(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| matches!(c, '.' | '!' | '?' | '\''));
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty()
+}
+
+fn sanitize_provider_message(raw: &str) -> String {
+    fn push_bounded(out: &mut String, count: &mut usize, text: &str) -> bool {
+        for ch in text.chars() {
+            if *count >= MAX_ERROR_MESSAGE_CHARS {
+                return true;
+            }
+            out.push(ch);
+            *count += 1;
+        }
+        false
+    }
+
+    let mut out = String::with_capacity(raw.len().min(MAX_ERROR_MESSAGE_CHARS));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    let mut chars = raw.char_indices().peekable();
+
+    while let Some((start, ch)) = chars.next() {
+        if ch.is_control() || ch.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+
+        if pending_space {
+            if push_bounded(&mut out, &mut count, " ") {
+                truncated = true;
+                break;
+            }
+            pending_space = false;
+        }
+
+        if is_token_delimiter(ch) {
+            let mut buf = [0u8; 4];
+            if push_bounded(&mut out, &mut count, ch.encode_utf8(&mut buf)) {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
+
+        let mut end = start + ch.len_utf8();
+        while let Some(&(next_idx, next_ch)) = chars.peek() {
+            if next_ch.is_control() || is_token_delimiter(next_ch) {
+                break;
+            }
+            end = next_idx + next_ch.len_utf8();
+            chars.next();
+        }
+
+        let token = &raw[start..end];
+        if looks_like_email(token) {
+            let lead_trimmed = token.trim_start_matches(['.', '!', '?', '\'']);
+            let lead_len = token.len() - lead_trimmed.len();
+            let core = lead_trimmed.trim_end_matches(['.', '!', '?', '\'']);
+            let trail_start = lead_len + core.len();
+            if push_bounded(&mut out, &mut count, &token[..lead_len])
+                || push_bounded(&mut out, &mut count, "[redacted]")
+                || push_bounded(&mut out, &mut count, &token[trail_start..])
+            {
+                truncated = true;
+                break;
+            }
+        } else if push_bounded(&mut out, &mut count, token) {
+            truncated = true;
+            break;
+        }
+    }
+
+    if out.is_empty() {
+        "Unknown error".to_string()
+    } else if truncated {
+        format!("{}...", out.trim_end())
+    } else {
+        out
     }
 }
 
@@ -498,13 +666,15 @@ struct MailjetAttachment {
     content_id: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct MailjetResponse {
     #[serde(default)]
     messages: Vec<MailjetMessageResult>,
     #[serde(default)]
     error_message: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -521,12 +691,15 @@ struct MailjetMessageResult {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct MailjetRecipientResult {
-    #[serde(rename = "MessageID")]
+    #[serde(default, rename = "MessageID")]
     message_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct MailjetError {
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
     error_message: String,
 }

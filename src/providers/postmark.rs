@@ -69,6 +69,7 @@ use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
 const POSTMARK_API_URL: &str = "https://api.postmarkapp.com";
+const MAX_ERROR_MESSAGE_CHARS: usize = 256;
 
 /// Postmark API email provider.
 #[must_use = "PostmarkMailer configuration methods return a modified mailer; chain or assign the returned value"]
@@ -271,8 +272,25 @@ impl PostmarkMailer {
     fn parse_error(status: reqwest::StatusCode, error: PostmarkError) -> MailError {
         MailError::provider_with_status(
             "postmark",
-            format!("[{}] {}", error.error_code, error.message),
+            format!(
+                "[{}] {}",
+                error.error_code,
+                sanitize_provider_message(&error.message)
+            ),
             status.as_u16(),
+        )
+    }
+
+    fn item_failure(status_code: u16, error_code: i32, message: &str) -> MailError {
+        let detail = if error_code != 0 {
+            sanitize_provider_message(message)
+        } else {
+            "Missing message ID in response".to_string()
+        };
+        MailError::provider_with_status(
+            "postmark",
+            format!("[{}] {}", error_code, detail),
+            status_code,
         )
     }
 }
@@ -299,6 +317,13 @@ impl Mailer for PostmarkMailer {
 
         if status.is_success() {
             let result: PostmarkResponse = response.json().await?;
+            if result.error_code != 0 || result.message_id.trim().is_empty() {
+                return Err(Self::item_failure(
+                    status.as_u16(),
+                    result.error_code,
+                    &result.message,
+                ));
+            }
             Ok(Self::parse_response(status, result))
         } else {
             let error: PostmarkError = response.json().await.unwrap_or_else(|_| PostmarkError {
@@ -348,22 +373,49 @@ impl Mailer for PostmarkMailer {
         let status = response.status();
 
         if status.is_success() {
+            let status_code = status.as_u16();
             let results: Vec<PostmarkBatchResponse> = response.json().await?;
-            Ok(results
-                .into_iter()
-                .map(|r| {
-                    DeliveryResult::with_response(
+            if results.len() != emails.len() {
+                return Err(MailError::provider_with_status(
+                    "postmark",
+                    format!(
+                        "batch response length mismatch: expected {}, got {}",
+                        emails.len(),
+                        results.len()
+                    ),
+                    status_code,
+                ));
+            }
+
+            let mut outcomes = Vec::with_capacity(results.len());
+            let mut has_failure = false;
+
+            for r in results {
+                if r.error_code == 0 && !r.message_id.trim().is_empty() {
+                    outcomes.push(Ok(DeliveryResult::with_response(
                         r.message_id,
                         serde_json::json!({
                             "provider": "postmark",
                             "error_code": r.error_code,
                             "message": r.message,
-                            "to": r.to,
                             "submitted_at": r.submitted_at,
                         }),
-                    )
-                })
-                .collect())
+                    )));
+                } else {
+                    has_failure = true;
+                    outcomes.push(Err(Self::item_failure(
+                        status_code,
+                        r.error_code,
+                        &r.message,
+                    )));
+                }
+            }
+
+            if has_failure {
+                Err(MailError::batch_failure("postmark", outcomes))
+            } else {
+                outcomes.into_iter().collect()
+            }
         } else {
             let error: PostmarkError = response.json().await.unwrap_or_else(|_| PostmarkError {
                 error_code: 0,
@@ -375,6 +427,102 @@ impl Mailer for PostmarkMailer {
 
     fn provider_name(&self) -> &'static str {
         "postmark"
+    }
+}
+
+fn is_token_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'
+        )
+}
+
+fn looks_like_email(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| matches!(c, '.' | '!' | '?' | '\''));
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty()
+}
+
+fn sanitize_provider_message(raw: &str) -> String {
+    fn push_bounded(out: &mut String, count: &mut usize, text: &str) -> bool {
+        for ch in text.chars() {
+            if *count >= MAX_ERROR_MESSAGE_CHARS {
+                return true;
+            }
+            out.push(ch);
+            *count += 1;
+        }
+        false
+    }
+
+    let mut out = String::with_capacity(raw.len().min(MAX_ERROR_MESSAGE_CHARS));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    let mut chars = raw.char_indices().peekable();
+
+    while let Some((start, ch)) = chars.next() {
+        if ch.is_control() || ch.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+
+        if pending_space {
+            if push_bounded(&mut out, &mut count, " ") {
+                truncated = true;
+                break;
+            }
+            pending_space = false;
+        }
+
+        if is_token_delimiter(ch) {
+            let mut buf = [0u8; 4];
+            if push_bounded(&mut out, &mut count, ch.encode_utf8(&mut buf)) {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
+
+        let mut end = start + ch.len_utf8();
+        while let Some(&(next_idx, next_ch)) = chars.peek() {
+            if next_ch.is_control() || is_token_delimiter(next_ch) {
+                break;
+            }
+            end = next_idx + next_ch.len_utf8();
+            chars.next();
+        }
+
+        let token = &raw[start..end];
+        if looks_like_email(token) {
+            let lead_trimmed = token.trim_start_matches(['.', '!', '?', '\'']);
+            let lead_len = token.len() - lead_trimmed.len();
+            let core = lead_trimmed.trim_end_matches(['.', '!', '?', '\'']);
+            let trail_start = lead_len + core.len();
+            if push_bounded(&mut out, &mut count, &token[..lead_len])
+                || push_bounded(&mut out, &mut count, "[redacted]")
+                || push_bounded(&mut out, &mut count, &token[trail_start..])
+            {
+                truncated = true;
+                break;
+            }
+        } else if push_bounded(&mut out, &mut count, token) {
+            truncated = true;
+            break;
+        }
+    }
+
+    if out.is_empty() {
+        "Unknown error".to_string()
+    } else if truncated {
+        format!("{}...", out.trim_end())
+    } else {
+        out
     }
 }
 
@@ -449,20 +597,25 @@ struct PostmarkTemplateBatchRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct PostmarkResponse {
-    #[serde(rename = "MessageID")]
+    #[serde(default, rename = "MessageID")]
     message_id: String,
+    #[serde(default)]
+    error_code: i32,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
     submitted_at: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct PostmarkBatchResponse {
-    #[serde(rename = "MessageID")]
+    #[serde(default, rename = "MessageID")]
     message_id: String,
-    error_code: i32,
-    message: String,
     #[serde(default)]
-    to: String,
+    error_code: i32,
+    #[serde(default)]
+    message: String,
     #[serde(default)]
     submitted_at: String,
 }
@@ -470,6 +623,8 @@ struct PostmarkBatchResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct PostmarkError {
+    #[serde(default)]
     error_code: i32,
+    #[serde(default)]
     message: String,
 }

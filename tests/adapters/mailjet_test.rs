@@ -4,7 +4,7 @@
 
 use base64::Engine;
 use missive::providers::MailjetMailer;
-use missive::{Email, Mailer};
+use missive::{Email, MailError, Mailer};
 use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -400,6 +400,329 @@ async fn deliver_many_with_two_emails_returns_ok() {
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].message_id, "123456789");
     assert_eq!(results[1].message_id, "23456789");
+}
+
+#[tokio::test]
+async fn deliver_many_with_partial_failure_returns_batch_failure() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("sender@example.com")
+        .to("receiver1@example.com")
+        .subject("Hello 1")
+        .text_body("Hi 1");
+
+    let email2 = Email::new()
+        .from("sender@example.com")
+        .to("bad@example.com")
+        .subject("Hello 2")
+        .text_body("Hi 2");
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Messages": [
+                {
+                    "Status": "success",
+                    "To": [{"MessageID": 123456789}]
+                },
+                {
+                    "Status": "error",
+                    "Errors": [
+                        {
+                            "ErrorCode": "mj-0013",
+                            "ErrorMessage": "\"bad@example.com\" is an invalid email address."
+                        }
+                    ]
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("partial batch failure must return BatchFailure");
+    assert_eq!(err.kind(), "batch_failure");
+    assert_eq!(
+        err.to_string(),
+        "batch delivery failed (mailjet): 1 of 2 messages failed"
+    );
+
+    match err {
+        MailError::BatchFailure {
+            provider,
+            failed,
+            total,
+            results,
+            ..
+        } => {
+            assert_eq!(provider, "mailjet");
+            assert_eq!(failed, 1);
+            assert_eq!(total, 2);
+            assert_eq!(results.len(), 2);
+
+            let first = results[0].as_ref().expect("first message should succeed");
+            assert_eq!(first.message_id, "123456789");
+
+            let second_err = results[1]
+                .as_ref()
+                .expect_err("second message should fail without fabricating a UUID");
+            assert_eq!(second_err.provider_status(), Some(200));
+            let display = second_err.to_string();
+            assert!(display.contains("mj-0013"), "display was: {display}");
+            assert!(display.contains("[redacted]"), "display was: {display}");
+            assert!(
+                !display.contains("bad@example.com"),
+                "error message leaked recipient PII: {display}"
+            );
+        }
+        other => panic!("expected MailError::BatchFailure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deliver_many_with_all_failures_on_200_returns_batch_failure() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("sender@example.com")
+        .to("bad1@example.com")
+        .subject("Hello 1");
+
+    let email2 = Email::new()
+        .from("sender@example.com")
+        .to("bad2@example.com")
+        .subject("Hello 2");
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Messages": [
+                {
+                    "Status": "error",
+                    "Errors": [
+                        {
+                            "ErrorCode": "mj-0013",
+                            "ErrorMessage": "Recipient rejected"
+                        }
+                    ]
+                },
+                {
+                    "Status": "error",
+                    "Errors": [
+                        {
+                            "ErrorCode": "mj-0014",
+                            "ErrorMessage": "Sender blocked"
+                        }
+                    ]
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("all-failure 200 OK batch must return BatchFailure");
+    assert_eq!(err.kind(), "batch_failure");
+    match err {
+        MailError::BatchFailure {
+            provider,
+            failed,
+            total,
+            results,
+            ..
+        } => {
+            assert_eq!(provider, "mailjet");
+            assert_eq!(failed, 2);
+            assert_eq!(total, 2);
+            assert!(results[0].is_err());
+            assert!(results[1].is_err());
+        }
+        other => panic!("expected MailError::BatchFailure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deliver_many_with_missing_message_id_returns_batch_failure() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("sender@example.com")
+        .to("receiver1@example.com")
+        .subject("Hello 1");
+
+    let email2 = Email::new()
+        .from("sender@example.com")
+        .to("receiver2@example.com")
+        .subject("Hello 2");
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Messages": [
+                {
+                    "Status": "success",
+                    "To": [{"MessageID": 123456789}]
+                },
+                {
+                    "Status": "success",
+                    "To": [{}]
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("missing MessageID must fail instead of fabricating a UUID");
+    assert_eq!(err.kind(), "batch_failure");
+    match err {
+        MailError::BatchFailure {
+            failed,
+            total,
+            results,
+            ..
+        } => {
+            assert_eq!(failed, 1);
+            assert_eq!(total, 2);
+            assert_eq!(
+                results[0].as_ref().expect("first succeeded").message_id,
+                "123456789"
+            );
+            let second_err = results[1]
+                .as_ref()
+                .expect_err("second must fail on missing MessageID");
+            assert_eq!(second_err.provider_status(), Some(200));
+            assert!(second_err.to_string().contains("MessageID"));
+        }
+        other => panic!("expected MailError::BatchFailure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deliver_many_with_length_mismatch_returns_provider_error() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("sender@example.com")
+        .to("receiver1@example.com")
+        .subject("Hello 1");
+
+    let email2 = Email::new()
+        .from("sender@example.com")
+        .to("receiver2@example.com")
+        .subject("Hello 2");
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Messages": [
+                {
+                    "Status": "success",
+                    "To": [{"MessageID": 123456789}]
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("batch response length mismatch must fail");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("length mismatch"));
+}
+
+#[tokio::test]
+async fn deliver_with_missing_message_id_returns_error() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Messages": [
+                {
+                    "Status": "success",
+                    "To": [{}]
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver(&valid_email().text_body("Hello"))
+        .await
+        .expect_err("missing MessageID must return error instead of fabricating UUID");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("MessageID"));
+}
+
+#[tokio::test]
+async fn deliver_with_empty_messages_returns_error() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Messages": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver(&valid_email().text_body("Hello"))
+        .await
+        .expect_err("empty Messages array on 200 OK must return error");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+}
+
+#[tokio::test]
+async fn deliver_with_200_error_status_and_no_errors_array_returns_error() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Messages": [
+                {
+                    "Status": "error"
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver(&valid_email().text_body("Hello"))
+        .await
+        .expect_err("non-success status without Errors array must fail");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
 }
 
 // ============================================================================

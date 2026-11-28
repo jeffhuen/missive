@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::mailer::DeliveryResult;
+
 /// Errors that can occur when sending emails.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -63,6 +65,20 @@ pub enum MailError {
         message: String,
         /// Optional HTTP status code
         status: Option<u16>,
+    },
+
+    /// One or more messages in a batch failed to deliver while others may have succeeded.
+    #[error("batch delivery failed ({provider}): {failed} of {total} messages failed")]
+    #[non_exhaustive]
+    BatchFailure {
+        /// Provider name.
+        provider: &'static str,
+        /// Number of messages that failed.
+        failed: usize,
+        /// Total number of messages in the batch response.
+        total: usize,
+        /// Per-message outcomes in input batch order.
+        results: Vec<Result<DeliveryResult, MailError>>,
     },
 
     /// HTTP request failed.
@@ -135,6 +151,25 @@ impl MailError {
         }
     }
 
+    /// Create a batch delivery failure error from per-message outcomes.
+    ///
+    /// Computes `failed` and `total` from `results`, which should preserve
+    /// input batch order so callers can avoid re-sending already delivered
+    /// messages.
+    pub fn batch_failure(
+        provider: &'static str,
+        results: Vec<Result<DeliveryResult, MailError>>,
+    ) -> Self {
+        let total = results.len();
+        let failed = results.iter().filter(|result| result.is_err()).count();
+        Self::BatchFailure {
+            provider,
+            failed,
+            total,
+            results,
+        }
+    }
+
     /// Stable classification string for logs, metrics, and retry policies.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -150,6 +185,7 @@ impl MailError {
             MailError::SendError(_) => "send_error",
             MailError::UnsupportedFeature(_) => "unsupported_feature",
             MailError::ProviderError { .. } => "provider_error",
+            MailError::BatchFailure { .. } => "batch_failure",
             #[cfg(feature = "_http")]
             MailError::HttpError(_) => "http_error",
             MailError::JsonError(_) => "json_error",
@@ -179,6 +215,14 @@ impl MailError {
     pub fn provider_status(&self) -> Option<u16> {
         match self {
             MailError::ProviderError { status, .. } => *status,
+            _ => None,
+        }
+    }
+
+    /// Per-message outcomes for a batch delivery failure, in input batch order.
+    pub fn batch_results(&self) -> Option<&[Result<DeliveryResult, MailError>]> {
+        match self {
+            MailError::BatchFailure { results, .. } => Some(results.as_slice()),
             _ => None,
         }
     }

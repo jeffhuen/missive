@@ -3,7 +3,7 @@
 //! Ported from Swoosh's postmark_test.exs
 
 use missive::providers::PostmarkMailer;
-use missive::{Email, Mailer};
+use missive::{Email, MailError, Mailer};
 use serde_json::json;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -573,7 +573,66 @@ async fn deliver_many_with_template_emails_returns_ok() {
 }
 
 #[tokio::test]
-async fn deliver_many_with_partial_failure_returns_ok() {
+async fn deliver_with_200_nonzero_error_code_returns_error() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": 406,
+            "Message": "Found inactive address: tony.stark@example.com.",
+            "MessageID": "",
+            "SubmittedAt": "",
+            "To": "tony.stark@example.com"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver(&valid_email())
+        .await
+        .expect_err("non-zero Postmark ErrorCode on 200 OK must fail");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    let display = err.to_string();
+    assert!(display.contains("[406]"), "display was: {display}");
+    assert!(display.contains("[redacted]"), "display was: {display}");
+    assert!(
+        !display.contains("tony.stark@example.com"),
+        "error message leaked recipient PII: {display}"
+    );
+}
+
+#[tokio::test]
+async fn deliver_with_200_empty_message_id_returns_error() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": 0,
+            "Message": "OK",
+            "MessageID": "   ",
+            "SubmittedAt": "2010-11-26T12:01:05Z",
+            "To": "tony.stark@example.com"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver(&valid_email())
+        .await
+        .expect_err("empty Postmark MessageID on 200 OK must fail");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+}
+
+#[tokio::test]
+async fn deliver_many_with_partial_failure_returns_batch_failure() {
     let server = MockServer::start().await;
     let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
 
@@ -601,7 +660,7 @@ async fn deliver_many_with_partial_failure_returns_ok() {
             },
             {
                 "ErrorCode": 406,
-                "Message": "Inactive recipient",
+                "Message": "Inactive recipient: invalid@example.com.",
                 "MessageID": "",
                 "SubmittedAt": "",
                 "To": "invalid@example.com"
@@ -611,12 +670,150 @@ async fn deliver_many_with_partial_failure_returns_ok() {
         .mount(&server)
         .await;
 
-    let result = mailer.deliver_many(&[email1, email2]).await;
-    assert!(result.is_ok());
-    let results = result.unwrap();
-    assert_eq!(results.len(), 2);
-    assert_eq!(results[0].message_id, "msg-id-1");
-    // The second result should still be returned (with empty message_id)
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("partial batch failure must return Err(BatchFailure)");
+    assert_eq!(err.kind(), "batch_failure");
+    assert_eq!(
+        err.to_string(),
+        "batch delivery failed (postmark): 1 of 2 messages failed"
+    );
+
+    match err {
+        MailError::BatchFailure {
+            provider,
+            failed,
+            total,
+            results,
+            ..
+        } => {
+            assert_eq!(provider, "postmark");
+            assert_eq!(failed, 1);
+            assert_eq!(total, 2);
+            assert_eq!(results.len(), 2);
+
+            let first = results[0].as_ref().expect("first message should succeed");
+            assert_eq!(first.message_id, "msg-id-1");
+
+            let second_err = results[1].as_ref().expect_err("second message should fail");
+            assert_eq!(second_err.provider_status(), Some(200));
+            let display = second_err.to_string();
+            assert!(display.contains("[406]"), "display was: {display}");
+            assert!(
+                display.contains("Inactive recipient"),
+                "display was: {display}"
+            );
+            assert!(
+                !display.contains("invalid@example.com"),
+                "error message leaked recipient PII: {display}"
+            );
+        }
+        other => panic!("expected MailError::BatchFailure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deliver_many_with_all_failures_on_200_returns_batch_failure() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("bad1@example.com")
+        .subject("Hello!")
+        .text_body("Hi");
+
+    let email2 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("bad2@example.com")
+        .subject("Hello!")
+        .text_body("Hi");
+
+    Mock::given(method("POST"))
+        .and(path("/email/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "ErrorCode": 406,
+                "Message": "Inactive recipient",
+                "MessageID": "",
+                "SubmittedAt": "",
+                "To": "bad1@example.com"
+            },
+            {
+                "ErrorCode": 0,
+                "Message": "OK",
+                "MessageID": "",
+                "SubmittedAt": "",
+                "To": "bad2@example.com"
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("all-failure 200 OK batch must return BatchFailure");
+    assert_eq!(err.kind(), "batch_failure");
+    match err {
+        MailError::BatchFailure {
+            provider,
+            failed,
+            total,
+            results,
+            ..
+        } => {
+            assert_eq!(provider, "postmark");
+            assert_eq!(failed, 2);
+            assert_eq!(total, 2);
+            assert!(results[0].is_err());
+            assert!(results[1].is_err());
+        }
+        other => panic!("expected MailError::BatchFailure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn deliver_many_with_length_mismatch_returns_provider_error() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony.stark@example.com")
+        .subject("Hello!")
+        .text_body("Hi");
+
+    let email2 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("natasha.romanova@example.com")
+        .subject("Hello!")
+        .text_body("Hi");
+
+    Mock::given(method("POST"))
+        .and(path("/email/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "ErrorCode": 0,
+                "Message": "OK",
+                "MessageID": "msg-id-1",
+                "SubmittedAt": "2010-11-26T12:01:05Z",
+                "To": "tony.stark@example.com"
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("response length mismatch must return error");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("length mismatch"));
 }
 
 // ============================================================================
