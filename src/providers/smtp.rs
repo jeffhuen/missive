@@ -72,7 +72,7 @@ impl std::fmt::Debug for SmtpMailer {
             _ => "other",
         };
         f.debug_struct("SmtpMailer")
-            .field("host", &self.host)
+            .field("host", &super::REDACTED)
             .field("port", &self.port)
             .field("credentials", &super::RedactedOptional(&self.credentials))
             .field("tls", &tls)
@@ -235,7 +235,7 @@ pub struct SmtpBuilder {
 impl std::fmt::Debug for SmtpBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SmtpBuilder")
-            .field("host", &self.host)
+            .field("host", &super::REDACTED)
             .field("port", &self.port)
             .field("credentials", &super::RedactedOptional(&self.credentials))
             .field("tls", &self.tls)

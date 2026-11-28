@@ -121,7 +121,7 @@ pub struct ProtonBridgeBuilder {
 impl std::fmt::Debug for ProtonBridgeBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProtonBridgeBuilder")
-            .field("host", &self.host)
+            .field("host", &super::REDACTED)
             .field("port", &self.port)
             .field("username", &super::REDACTED)
             .field("password", &super::REDACTED)

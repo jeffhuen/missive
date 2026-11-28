@@ -22,12 +22,12 @@ pub struct EmailClient<M> {
     default_from: Option<Address>,
 }
 
-impl<M: std::fmt::Debug> std::fmt::Debug for EmailClient<M> {
+impl<M> std::fmt::Debug for EmailClient<M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EmailClient")
-            .field("mailer", &self.mailer)
+            .field("mailer_type", &std::any::type_name::<M>())
             .field("has_default_from", &self.default_from.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

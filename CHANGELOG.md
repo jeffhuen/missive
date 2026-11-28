@@ -4,7 +4,7 @@
 
 ### Added
 
-- Implemented `Debug` for `EmailClient`, all provider mailers and builders, `PreviewServer`, `PreviewServerHandle`, and `missive::preview::core` response types (`EmailListItem`, `ProviderOption`, `EmailListResponse`, and `AttachmentData`), redacting credentials, custom endpoint URLs, sender defaults, CSP nonces, and raw attachment payloads.
+- Implemented `Debug` for `EmailClient` (including `EmailClient<Arc<dyn Mailer>>`), all provider mailers and builders, `PreviewServer`, `PreviewServerHandle`, and `missive::preview::core` response types (`EmailListItem`, `ProviderOption`, `EmailListResponse`, and `AttachmentData`), redacting credentials, hosts and custom endpoint URLs, sender and recipient PII, CSP nonces, and raw attachment payloads.
 - Enabled `missing_debug_implementations` and `clippy::redundant_clone` lints in `Cargo.toml`.
 - Added a `cargo-semver-checks` job to CI.
 
