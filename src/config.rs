@@ -518,8 +518,8 @@ impl SmtpConfig {
         let host = required_var(get, "SMTP_HOST")?;
         let port = optional_port(get, "SMTP_PORT", DEFAULT_SMTP_PORT)?;
         let mut config = Self::new(host, port)?;
-        let username = optional_var(get, "SMTP_USERNAME");
-        let password = optional_var(get, "SMTP_PASSWORD");
+        let username = get("SMTP_USERNAME");
+        let password = get("SMTP_PASSWORD");
         validate_smtp_credentials(username.as_deref(), password.as_deref())?;
         config.username = username;
         config.password = password;
@@ -996,11 +996,7 @@ fn validate_smtp_credentials<'a>(
     username: Option<&'a str>,
     password: Option<&'a str>,
 ) -> Result<Option<(&'a str, &'a str)>, MailError> {
-    match (
-        username.filter(|value| !value.is_empty()),
-        password.filter(|value| !value.is_empty()),
-    ) {
-        (Some(username), Some(password)) => Ok(Some((username, password))),
+    match (username, password) {
         (None, None) => Ok(None),
         (Some(_), None) => Err(MailError::Configuration(
             "SMTP_USERNAME is set without SMTP_PASSWORD; set both SMTP_USERNAME and SMTP_PASSWORD or omit both"
@@ -1010,6 +1006,26 @@ fn validate_smtp_credentials<'a>(
             "SMTP_PASSWORD is set without SMTP_USERNAME; set both SMTP_USERNAME and SMTP_PASSWORD or omit both"
                 .into(),
         )),
+        (Some(username), Some(password)) => {
+            if username.is_empty() && password.is_empty() {
+                Err(MailError::Configuration(
+                    "SMTP_USERNAME and SMTP_PASSWORD are empty; set non-empty values for both SMTP_USERNAME and SMTP_PASSWORD or omit both"
+                        .into(),
+                ))
+            } else if username.is_empty() {
+                Err(MailError::Configuration(
+                    "SMTP_USERNAME is empty while SMTP_PASSWORD is set; set non-empty values for both SMTP_USERNAME and SMTP_PASSWORD or omit both"
+                        .into(),
+                ))
+            } else if password.is_empty() {
+                Err(MailError::Configuration(
+                    "SMTP_PASSWORD is empty while SMTP_USERNAME is set; set non-empty values for both SMTP_USERNAME and SMTP_PASSWORD or omit both"
+                        .into(),
+                ))
+            } else {
+                Ok(Some((username, password)))
+            }
+        }
     }
 }
 

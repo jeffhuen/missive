@@ -44,6 +44,7 @@ const SMTP_IMPLICIT_TLS_PORT: u16 = 465;
 #[must_use = "SmtpMailer values should be delivered with or stored for later use"]
 pub struct SmtpMailer {
     transport: AsyncSmtpTransport<Tokio1Executor>,
+    timeout: Option<Duration>,
 }
 
 impl SmtpMailer {
@@ -70,7 +71,10 @@ impl SmtpMailer {
             .timeout(Some(DEFAULT_SMTP_TIMEOUT))
             .build();
 
-        Self { transport }
+        Self {
+            transport,
+            timeout: Some(DEFAULT_SMTP_TIMEOUT),
+        }
     }
 }
 
@@ -83,7 +87,14 @@ impl Mailer for SmtpMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         let message = build_message(email).await?;
 
-        let response = self.transport.send(message).await?;
+        let response = match self.timeout {
+            Some(timeout) => tokio::time::timeout(timeout, self.transport.send(message))
+                .await
+                .map_err(|_| {
+                    MailError::SendError(format!("SMTP delivery timed out after {timeout:?}"))
+                })??,
+            None => self.transport.send(message).await?,
+        };
 
         // Extract message ID from SMTP response, or generate one
         let message_id = response
@@ -187,6 +198,7 @@ impl SmtpBuilder {
 
         Ok(SmtpMailer {
             transport: transport.build(),
+            timeout: self.timeout,
         })
     }
 }
@@ -460,6 +472,7 @@ mod tests {
             assert_eq!(builder.timeout, Some(DEFAULT_SMTP_TIMEOUT));
 
             let mailer = builder.build().unwrap();
+            assert_eq!(mailer.timeout, Some(DEFAULT_SMTP_TIMEOUT));
             let transport = format!("{:?}", mailer.transport);
             assert!(transport.contains("timeout: Some(30s)"), "{transport}");
         }
@@ -468,6 +481,7 @@ mod tests {
     #[test]
     fn smtp_localhost_sets_default_timeout() {
         let mailer = SmtpMailer::localhost();
+        assert_eq!(mailer.timeout, Some(DEFAULT_SMTP_TIMEOUT));
         let transport = format!("{:?}", mailer.transport);
 
         assert!(transport.contains("port: 25"), "{transport}");
@@ -481,6 +495,7 @@ mod tests {
         assert_eq!(builder.timeout, Some(custom));
 
         let mailer = builder.build().unwrap();
+        assert_eq!(mailer.timeout, Some(custom));
         let transport = format!("{:?}", mailer.transport);
         assert!(transport.contains("timeout: Some(7s)"), "{transport}");
     }
@@ -491,7 +506,51 @@ mod tests {
         assert_eq!(builder.timeout, None);
 
         let mailer = builder.build().unwrap();
+        assert_eq!(mailer.timeout, None);
         let transport = format!("{:?}", mailer.transport);
         assert!(transport.contains("timeout: None"), "{transport}");
+    }
+
+    #[tokio::test]
+    async fn smtp_deliver_times_out_when_server_withholds_greeting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (_socket, _peer) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+        });
+
+        let mailer = SmtpMailer::new("127.0.0.1", port)
+            .no_tls()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let prepared =
+            PreparedEmail::new(message_email().subject("Timeout test").text_body("Hello")).unwrap();
+
+        let started = std::time::Instant::now();
+        let err = mailer.deliver_prepared(&prepared).await.unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            accepted_rx.await.is_ok(),
+            "server should have accepted TCP before SMTP greeting timed out"
+        );
+        drop(release_tx);
+        server.await.unwrap();
+
+        assert!(
+            matches!(err, MailError::SendError(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "delivery should time out promptly, took {elapsed:?}"
+        );
     }
 }

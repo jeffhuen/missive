@@ -271,6 +271,11 @@ fn smtp_config_from_env_rejects_username_without_password() {
         &[
             ("EMAIL_PROVIDER", "smtp"),
             ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_USERNAME", ""),
+        ][..],
+        &[
+            ("EMAIL_PROVIDER", "smtp"),
+            ("SMTP_HOST", "smtp.example.com"),
             ("SMTP_USERNAME", "alice"),
             ("SMTP_PASSWORD", ""),
         ][..],
@@ -296,6 +301,11 @@ fn smtp_config_from_env_rejects_password_without_username() {
         &[
             ("EMAIL_PROVIDER", "smtp"),
             ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_PASSWORD", ""),
+        ][..],
+        &[
+            ("EMAIL_PROVIDER", "smtp"),
+            ("SMTP_HOST", "smtp.example.com"),
             ("SMTP_USERNAME", ""),
             ("SMTP_PASSWORD", "fake-smtp-secret"),
         ][..],
@@ -308,6 +318,22 @@ fn smtp_config_from_env_rejects_password_without_username() {
         assert!(message.contains("SMTP_PASSWORD"), "{message}");
         assert!(!message.contains("fake-smtp-secret"), "{message}");
     }
+}
+
+#[test]
+fn smtp_config_from_env_rejects_both_blank_credentials() {
+    let error = MailerConfig::from_env_with(env(&[
+        ("EMAIL_PROVIDER", "smtp"),
+        ("SMTP_HOST", "smtp.example.com"),
+        ("SMTP_USERNAME", ""),
+        ("SMTP_PASSWORD", ""),
+    ]))
+    .unwrap_err();
+
+    assert!(matches!(error, MailError::Configuration(_)));
+    let message = error.to_string();
+    assert!(message.contains("SMTP_USERNAME"), "{message}");
+    assert!(message.contains("SMTP_PASSWORD"), "{message}");
 }
 
 #[test]
@@ -331,9 +357,13 @@ fn smtp_config_from_env_accepts_complete_credentials_and_redacts_password() {
 
 #[test]
 fn smtp_config_into_mailer_rejects_username_without_password() {
-    for password in [None, Some(String::new())] {
+    for (username, password) in [
+        (Some("alice".into()), None),
+        (Some(String::new()), None),
+        (Some("alice".into()), Some(String::new())),
+    ] {
         let mut config = SmtpConfig::new("smtp.example.com", 587).unwrap();
-        config.username = Some("alice".into());
+        config.username = username;
         config.password = password;
 
         let error = MailerConfig::Smtp(config).into_mailer().err().unwrap();
@@ -347,10 +377,14 @@ fn smtp_config_into_mailer_rejects_username_without_password() {
 
 #[test]
 fn smtp_config_into_mailer_rejects_password_without_username() {
-    for username in [None, Some(String::new())] {
+    for (username, password) in [
+        (None, Some("fake-smtp-secret".into())),
+        (None, Some(String::new())),
+        (Some(String::new()), Some("fake-smtp-secret".into())),
+    ] {
         let mut config = SmtpConfig::new("smtp.example.com", 587).unwrap();
         config.username = username;
-        config.password = Some("fake-smtp-secret".into());
+        config.password = password;
 
         let error = MailerConfig::Smtp(config).into_mailer().err().unwrap();
         assert!(matches!(error, MailError::Configuration(_)));
@@ -359,6 +393,19 @@ fn smtp_config_into_mailer_rejects_password_without_username() {
         assert!(message.contains("SMTP_PASSWORD"), "{message}");
         assert!(!message.contains("fake-smtp-secret"), "{message}");
     }
+}
+
+#[test]
+fn smtp_config_into_mailer_rejects_both_blank_credentials() {
+    let mut config = SmtpConfig::new("smtp.example.com", 587).unwrap();
+    config.username = Some(String::new());
+    config.password = Some(String::new());
+
+    let error = MailerConfig::Smtp(config).into_mailer().err().unwrap();
+    assert!(matches!(error, MailError::Configuration(_)));
+    let message = error.to_string();
+    assert!(message.contains("SMTP_USERNAME"), "{message}");
+    assert!(message.contains("SMTP_PASSWORD"), "{message}");
 }
 
 #[test]
