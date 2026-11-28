@@ -1,7 +1,7 @@
 //! Shared MIME assembly for SMTP and Gmail.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use lettre::{
     message::{
@@ -35,6 +35,19 @@ pub(super) enum BccHeader {
     Keep,
 }
 
+impl BccHeader {
+    const fn provider_label(self) -> &'static str {
+        match self {
+            Self::Strip => "SMTP",
+            Self::Keep => "Gmail",
+        }
+    }
+}
+
+pub(super) fn validate_headers(email: &Email, bcc_header: BccHeader) -> Result<(), MailError> {
+    super::ensure_unique_header_names(&email.headers, bcc_header.provider_label())
+}
+
 pub(super) async fn build_message(
     email: &Email,
     bcc_header: BccHeader,
@@ -43,6 +56,7 @@ pub(super) async fn build_message(
     if email.to.is_empty() {
         return Err(MailError::MissingField("to"));
     }
+    validate_headers(email, bcc_header)?;
 
     // Raw To/Cc/Bcc headers in `email.headers` override the corresponding
     // structured fields. Parse them into effective recipient lists before
@@ -227,13 +241,12 @@ fn is_recipient_header(name: &str) -> bool {
 
 fn resolve_recipient_field<'a>(
     structured: &'a [Address],
-    headers: &'a HashMap<String, String>,
+    headers: &'a [(String, String)],
     header_name: &str,
 ) -> EffectiveRecipients<'a> {
     let raw = headers
         .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case(header_name))
-        .max_by(|(a, _), (b, _)| a.cmp(b));
+        .find(|(name, _)| name.eq_ignore_ascii_case(header_name));
 
     let Some((name, value)) = raw else {
         return EffectiveRecipients::Structured(structured);
@@ -1312,5 +1325,82 @@ mod tests {
             "=?UTF-8?B?a?b?==?UTF-8?B?YQ==?="
         ));
         assert!(contains_rfc2047_encoded_word("=?utf-8?q?Jos=C3=A9?="));
+    }
+
+    #[tokio::test]
+    async fn build_message_emits_unique_custom_headers_in_deterministic_insertion_order() {
+        let email = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .subject("Ordered headers")
+            .text_body("Hello")
+            .header("X-Z-First", "1")
+            .header("X-A-Second", "2")
+            .header("X-M-Third", "3");
+
+        for mode in [BccHeader::Strip, BccHeader::Keep] {
+            let message = build_message(&email, mode).await.unwrap();
+            let headers = unfolded_headers(&message);
+            let idx_z = headers.find("X-Z-First: 1\r\n").unwrap();
+            let idx_a = headers.find("X-A-Second: 2\r\n").unwrap();
+            let idx_m = headers.find("X-M-Third: 3\r\n").unwrap();
+            assert!(
+                idx_z < idx_a && idx_a < idx_m,
+                "expected deterministic insertion order:\n{headers}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_message_rejects_duplicate_custom_and_recipient_override_headers() {
+        let cases = [
+            Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .subject("Exact duplicate")
+                .text_body("Hello")
+                .header("X-Tag", "one")
+                .header("X-Tag", "two"),
+            Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .subject("Case-insensitive duplicate")
+                .text_body("Hello")
+                .header("X-Tag", "one")
+                .header("x-tag", "two"),
+            Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .subject("Duplicate raw To")
+                .text_body("Hello")
+                .header("To", "bob@example.com")
+                .header("to", "carol@example.com"),
+            Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .subject("Duplicate raw Cc")
+                .text_body("Hello")
+                .header("Cc", "bob@example.com")
+                .header("cc", "carol@example.com"),
+            Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .subject("Duplicate raw Bcc")
+                .text_body("Hello")
+                .header("Bcc", "bob@example.com")
+                .header("bcc", "carol@example.com"),
+        ];
+
+        for email in cases {
+            for (mode, label) in [(BccHeader::Strip, "SMTP"), (BccHeader::Keep, "Gmail")] {
+                let err = build_message(&email, mode)
+                    .await
+                    .expect_err("duplicate header names must be rejected");
+                assert!(
+                    matches!(err, MailError::UnsupportedFeature(ref msg) if msg.contains(label) && msg.contains("duplicate header")),
+                    "unexpected error for {label}: {err:?}"
+                );
+            }
+        }
     }
 }

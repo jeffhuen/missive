@@ -217,37 +217,103 @@ fn bcc_adds_multiple_recipients() {
 fn header_adds_header() {
     let email = Email::new().header("X-Accept-Language", "en");
     assert_eq!(
-        email.headers().get("X-Accept-Language"),
-        Some(&"en".to_string())
+        email.headers(),
+        &[("X-Accept-Language".to_string(), "en".to_string())]
     );
+    assert_eq!(email.header_value("x-accept-language"), Some("en"));
 }
 
 #[test]
-fn header_adds_multiple_headers() {
+fn header_adds_multiple_headers_in_insertion_order() {
     let email = Email::new()
+        .header("X-Z-First", "1")
         .header("X-Accept-Language", "en")
         .header("X-Mailer", "missive");
 
     assert_eq!(
-        email.headers().get("X-Accept-Language"),
-        Some(&"en".to_string())
+        email.headers(),
+        &[
+            ("X-Z-First".to_string(), "1".to_string()),
+            ("X-Accept-Language".to_string(), "en".to_string()),
+            ("X-Mailer".to_string(), "missive".to_string()),
+        ]
     );
+    assert_eq!(email.header_value("X-Accept-Language"), Some("en"));
+    assert_eq!(email.header_value("X-Mailer"), Some("missive"));
+}
+
+#[test]
+fn header_appends_duplicate_headers_preserving_case_and_order() {
+    let email = Email::new()
+        .header("References", "<a@example.com>")
+        .header("X-Tag", "first")
+        .header("references", "<b@example.com>")
+        .header("X-TAG", "second")
+        .header("X-Tag", "third");
+
     assert_eq!(
-        email.headers().get("X-Mailer"),
-        Some(&"missive".to_string())
+        email.headers(),
+        &[
+            ("References".to_string(), "<a@example.com>".to_string()),
+            ("X-Tag".to_string(), "first".to_string()),
+            ("references".to_string(), "<b@example.com>".to_string()),
+            ("X-TAG".to_string(), "second".to_string()),
+            ("X-Tag".to_string(), "third".to_string()),
+        ]
+    );
+    assert_eq!(email.header_value("REFERENCES"), Some("<a@example.com>"));
+    assert_eq!(
+        email.header_values("references").collect::<Vec<_>>(),
+        vec!["<a@example.com>", "<b@example.com>"]
+    );
+    assert_eq!(email.header_value("x-tag"), Some("first"));
+    assert_eq!(
+        email.header_values("X-Tag").collect::<Vec<_>>(),
+        vec!["first", "second", "third"]
+    );
+    assert_eq!(email.header_value("X-Missing"), None);
+    assert!(email.header_values("X-Missing").next().is_none());
+}
+
+#[test]
+fn replace_header_removes_case_insensitive_matches_and_appends() {
+    let email = Email::new()
+        .header("X-Mailer", "old-mailer")
+        .header("X-Keep", "stay")
+        .header("x-mailer", "older-mailer")
+        .replace_header("X-Mailer", "missive");
+
+    assert_eq!(
+        email.headers(),
+        &[
+            ("X-Keep".to_string(), "stay".to_string()),
+            ("X-Mailer".to_string(), "missive".to_string()),
+        ]
+    );
+    assert_eq!(email.header_value("x-mailer"), Some("missive"));
+    assert_eq!(
+        email.header_values("X-Mailer").collect::<Vec<_>>(),
+        vec!["missive"]
     );
 }
 
 #[test]
-fn header_replaces_existing_header() {
+fn email_serde_preserves_duplicate_headers_and_defaults_when_omitted() {
     let email = Email::new()
-        .header("X-Mailer", "old-mailer")
-        .header("X-Mailer", "missive");
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .header("X-Z", "1")
+        .header("X-Tag", "first")
+        .header("x-tag", "second");
 
-    assert_eq!(
-        email.headers().get("X-Mailer"),
-        Some(&"missive".to_string())
-    );
+    let serialized = serde_json::to_string(&email).unwrap();
+    let round_tripped: Email = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(round_tripped.headers(), email.headers());
+
+    let mut value = serde_json::to_value(&email).unwrap();
+    value.as_object_mut().unwrap().remove("headers");
+    let without_headers: Email = serde_json::from_value(value).unwrap();
+    assert!(without_headers.headers().is_empty());
 }
 
 // ============================================================================

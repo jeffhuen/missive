@@ -1279,3 +1279,83 @@ async fn deliver_many_deduplicates_recipients_and_omits_empty_cc_bcc() {
     let results = mailer.deliver_many(&[email1, email2]).await.unwrap();
     assert_eq!(results.len(), 2);
 }
+
+#[tokio::test]
+async fn deliver_and_batch_serialize_headers_in_deterministic_insertion_order() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    let email = valid_email()
+        .text_body("Hello")
+        .header("X-Z-First", "1")
+        .header("X-A-Second", "2")
+        .header("X-M-Third", "3");
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(success_response())
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+    mailer
+        .deliver_many(std::slice::from_ref(&email))
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    for request in &requests {
+        let raw = String::from_utf8(request.body.clone()).unwrap();
+        assert!(
+            raw.contains(r#""Headers":{"X-Z-First":"1","X-A-Second":"2","X-M-Third":"3"}"#),
+            "expected deterministic JSON object header order, got:\n{raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deliver_and_batch_reject_duplicate_headers_before_http() {
+    use missive::PreparedEmail;
+
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = valid_email();
+    let exact_dup = valid_email().header("X-Tag", "1").header("X-Tag", "2");
+    let case_dup = valid_email().header("X-Tag", "1").header("x-tag", "2");
+
+    for bad in [&exact_dup, &case_dup] {
+        let err = mailer
+            .deliver(bad)
+            .await
+            .expect_err("duplicate headers must fail before HTTP");
+        assert!(
+            matches!(err, MailError::UnsupportedFeature(ref msg) if msg.contains("Mailjet") && msg.contains("duplicate header")),
+            "unexpected error: {err:?}"
+        );
+
+        let err_batch = mailer
+            .deliver_many(&[valid.clone(), bad.clone()])
+            .await
+            .expect_err("duplicate header on batch email 2 must fail before HTTP");
+        assert!(matches!(err_batch, MailError::UnsupportedFeature(_)));
+
+        let prepared = vec![
+            PreparedEmail::new(valid.clone()).unwrap(),
+            PreparedEmail::new(bad.clone()).unwrap(),
+        ];
+        let err_prepared = mailer
+            .deliver_many_prepared(&prepared)
+            .await
+            .expect_err("deliver_many_prepared must preflight duplicate headers on email 2");
+        assert!(matches!(err_prepared, MailError::UnsupportedFeature(_)));
+    }
+}

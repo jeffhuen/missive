@@ -1193,3 +1193,92 @@ async fn deliver_many_allows_identical_effective_wire_senders() {
         .expect("same sender_id with differing display names must succeed in batch");
     assert_eq!(res_sender_id.len(), 2);
 }
+
+#[tokio::test]
+async fn deliver_and_batch_serialize_headers_in_deterministic_insertion_order() {
+    let server = MockServer::start().await;
+    let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());
+
+    let email = valid_email()
+        .header("X-Z-First", "1")
+        .header("X-A-Second", "2")
+        .header("X-M-Third", "3");
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .respond_with(success_response())
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messageIds": ["<1@example.com>"]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+    mailer
+        .deliver_many(std::slice::from_ref(&email))
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    for request in &requests {
+        let raw = String::from_utf8(request.body.clone()).unwrap();
+        assert!(
+            raw.contains(r#""headers":{"X-Z-First":"1","X-A-Second":"2","X-M-Third":"3"}"#),
+            "expected deterministic JSON object header order, got:\n{raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deliver_and_batch_reject_duplicate_headers_before_http() {
+    use missive::{MailError, PreparedEmail};
+
+    let server = MockServer::start().await;
+    let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = valid_email();
+    let exact_dup = valid_email().header("X-Tag", "1").header("X-Tag", "2");
+    let case_dup = valid_email().header("X-Tag", "1").header("x-tag", "2");
+
+    for bad in [&exact_dup, &case_dup] {
+        let err = mailer
+            .deliver(bad)
+            .await
+            .expect_err("duplicate headers must fail before HTTP");
+        assert!(
+            matches!(err, MailError::UnsupportedFeature(ref msg) if msg.contains("Brevo") && msg.contains("duplicate header")),
+            "unexpected error: {err:?}"
+        );
+
+        let err_batch = mailer
+            .deliver_many(&[valid.clone(), bad.clone()])
+            .await
+            .expect_err("duplicate header on batch email 2 must fail before HTTP");
+        assert!(matches!(err_batch, MailError::UnsupportedFeature(_)));
+
+        let prepared = vec![
+            PreparedEmail::new(valid.clone()).unwrap(),
+            PreparedEmail::new(bad.clone()).unwrap(),
+        ];
+        let err_prepared = mailer
+            .deliver_many_prepared(&prepared)
+            .await
+            .expect_err("deliver_many_prepared must preflight duplicate headers on email 2");
+        assert!(matches!(err_prepared, MailError::UnsupportedFeature(_)));
+    }
+}

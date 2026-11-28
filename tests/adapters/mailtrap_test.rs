@@ -742,3 +742,83 @@ async fn deliver_many_preflights_all_emails_and_sandbox_id_before_sending_any_ht
         .expect_err("invalid sandbox_inbox_id must fail batch preflight before HTTP");
     assert!(matches!(err_inbox, MailError::Configuration(_)));
 }
+
+#[tokio::test]
+async fn deliver_serializes_headers_in_deterministic_order_and_replaces_case_variant_reply_to() {
+    let server = MockServer::start().await;
+    let mailer = MailtrapMailer::new("test-api-key").base_url(server.uri());
+
+    let email = valid_email()
+        .reply_to("reply@example.com")
+        .header("X-Z-First", "1")
+        .header("reply-to", "stale@example.com")
+        .header("X-A-Second", "2")
+        .header("X-M-Third", "3");
+
+    Mock::given(method("POST"))
+        .and(path("/api/send"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let raw = String::from_utf8(requests[0].body.clone()).unwrap();
+    assert!(
+        raw.contains(
+            r#""headers":{"X-Z-First":"1","X-A-Second":"2","X-M-Third":"3","Reply-To":"reply@example.com"}"#
+        ),
+        "expected deterministic JSON object header order with single Reply-To, got:\n{raw}"
+    );
+}
+
+#[tokio::test]
+async fn deliver_and_batch_reject_duplicate_headers_before_http() {
+    use missive::{MailError, PreparedEmail};
+
+    let server = MockServer::start().await;
+    let mailer = MailtrapMailer::new("test-api-key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = valid_email();
+    let exact_dup = valid_email().header("X-Tag", "1").header("X-Tag", "2");
+    let case_dup = valid_email().header("X-Tag", "1").header("x-tag", "2");
+    let reply_to_dup = valid_email()
+        .reply_to("reply@example.com")
+        .header("Reply-To", "one@example.com")
+        .header("reply-to", "two@example.com");
+
+    for bad in [&exact_dup, &case_dup, &reply_to_dup] {
+        let err = mailer
+            .deliver(bad)
+            .await
+            .expect_err("duplicate headers must fail before HTTP");
+        assert!(
+            matches!(err, MailError::UnsupportedFeature(ref msg) if msg.contains("Mailtrap") && msg.contains("duplicate header")),
+            "unexpected error: {err:?}"
+        );
+
+        let err_batch = mailer
+            .deliver_many(&[valid.clone(), bad.clone()])
+            .await
+            .expect_err("duplicate header on batch email 2 must fail before sending email 1");
+        assert!(matches!(err_batch, MailError::UnsupportedFeature(_)));
+
+        let prepared = vec![
+            PreparedEmail::new(valid.clone()).unwrap(),
+            PreparedEmail::new(bad.clone()).unwrap(),
+        ];
+        let err_prepared = mailer
+            .deliver_many_prepared(&prepared)
+            .await
+            .expect_err("deliver_many_prepared must preflight duplicate headers on email 2");
+        assert!(matches!(err_prepared, MailError::UnsupportedFeature(_)));
+    }
+}

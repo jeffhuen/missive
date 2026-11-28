@@ -603,3 +603,47 @@ async fn deliver_many_preflights_all_emails_and_domain_before_sending_any_http()
         .expect_err("invalid domain must fail batch preflight before HTTP");
     assert!(matches!(err_domain, MailError::Configuration(_)));
 }
+
+#[tokio::test]
+async fn deliver_preserves_custom_header_order_and_duplicate_headers_in_multipart_form() {
+    let server = MockServer::start().await;
+    let mailer = MailgunMailer::new("fake-api-key", "avengers.com").base_url(server.uri());
+
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .subject("Multi-value headers")
+        .text_body("Hello")
+        .header("X-Z-First", "1")
+        .header("X-Tag", "alpha")
+        .header("X-Middle", "mid")
+        .header("x-tag", "beta")
+        .header("X-Tag", "gamma");
+
+    Mock::given(method("POST"))
+        .and(path("/avengers.com/messages"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let raw = String::from_utf8_lossy(&requests[0].body);
+
+    let expected_parts = [
+        "name=\"h:X-Z-First\"\r\n\r\n1\r\n",
+        "name=\"h:X-Tag\"\r\n\r\nalpha\r\n",
+        "name=\"h:X-Middle\"\r\n\r\nmid\r\n",
+        "name=\"h:x-tag\"\r\n\r\nbeta\r\n",
+        "name=\"h:X-Tag\"\r\n\r\ngamma\r\n",
+    ];
+    let mut cursor = 0;
+    for part in expected_parts {
+        let found = raw[cursor..]
+            .find(part)
+            .unwrap_or_else(|| panic!("missing multipart header part {part:?} in:\n{raw}"));
+        cursor += found + part.len();
+    }
+}

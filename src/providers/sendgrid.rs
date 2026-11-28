@@ -220,9 +220,7 @@ impl SendGridMailer {
         }
 
         // Custom headers
-        if !email.headers.is_empty() {
-            request.headers = Some(email.headers.clone());
-        }
+        request.headers = super::OrderedHeaders::from_unique_headers(&email.headers, "SendGrid")?;
 
         // Provider-specific body options
         let body_options = parse_sendgrid_body_options(email)?;
@@ -327,6 +325,29 @@ fn parse_string_map_value(
             ));
         };
         out.insert(k.clone(), s.clone());
+    }
+    Ok(out)
+}
+
+fn parse_ordered_headers_value(
+    value: &Value,
+    option_key: &str,
+) -> Result<Vec<(String, String)>, MailError> {
+    let Value::Object(map) = value else {
+        return Err(super::invalid_provider_option(
+            option_key,
+            "JSON object with string values",
+        ));
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        let Value::String(s) = v else {
+            return Err(super::invalid_provider_option(
+                option_key,
+                "JSON object with string values",
+            ));
+        };
+        out.push((k.clone(), s.clone()));
     }
     Ok(out)
 }
@@ -496,6 +517,7 @@ fn validate_sendgrid_email(email: &PreparedEmail) -> Result<(), MailError> {
         }
     }
 
+    super::ensure_unique_header_names(&email.headers, "SendGrid")?;
     let _ = parse_sendgrid_personalization_options(email)?;
     let _ = parse_sendgrid_body_options(email)?;
     Ok(())
@@ -605,12 +627,14 @@ fn parse_personalizations(custom: &Value) -> Result<Vec<SendGridPersonalization>
         let headers = match map.get("headers") {
             None => None,
             Some(val) => {
-                let parsed = parse_string_map_value(val, "personalizations")?;
+                let parsed = parse_ordered_headers_value(val, "personalizations")?;
                 for (name, value) in &parsed {
                     validate_header_name(name)?;
                     validate_header_component("header value", value)?;
                 }
-                Some(parsed)
+                Some(super::OrderedHeaders::from_unique_pairs(
+                    parsed, "SendGrid",
+                )?)
             }
         };
 
@@ -753,7 +777,7 @@ struct SendGridRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     attachments: Option<Vec<SendGridAttachment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    headers: Option<std::collections::HashMap<String, String>>,
+    headers: Option<super::OrderedHeaders>,
     #[serde(skip_serializing_if = "Option::is_none")]
     template_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -791,7 +815,7 @@ struct SendGridPersonalization {
     #[serde(skip_serializing_if = "Option::is_none")]
     subject: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    headers: Option<HashMap<String, String>>,
+    headers: Option<super::OrderedHeaders>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dynamic_template_data: Option<serde_json::Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]

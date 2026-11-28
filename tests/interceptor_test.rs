@@ -23,10 +23,7 @@ async fn test_interceptor_modifies_email() {
 
     let emails = local.emails();
     assert_eq!(emails.len(), 1);
-    assert_eq!(
-        emails[0].email.headers().get("X-Modified"),
-        Some(&"true".to_string())
-    );
+    assert_eq!(emails[0].email.header_value("X-Modified"), Some("true"));
 }
 
 /// Test that an interceptor can redirect recipients.
@@ -109,18 +106,9 @@ async fn test_interceptor_chaining() {
     let emails = local.emails();
     assert_eq!(emails.len(), 1);
     // All interceptors should have applied their headers
-    assert_eq!(
-        emails[0].email.headers().get("X-First"),
-        Some(&"1".to_string())
-    );
-    assert_eq!(
-        emails[0].email.headers().get("X-Second"),
-        Some(&"2".to_string())
-    );
-    assert_eq!(
-        emails[0].email.headers().get("X-Third"),
-        Some(&"3".to_string())
-    );
+    assert_eq!(emails[0].email.header_value("X-First"), Some("1"));
+    assert_eq!(emails[0].email.header_value("X-Second"), Some("2"));
+    assert_eq!(emails[0].email.header_value("X-Third"), Some("3"));
 }
 
 /// Test that a struct implementing Interceptor works.
@@ -153,8 +141,8 @@ async fn test_struct_interceptor() {
 
     let emails = local.emails();
     assert_eq!(
-        emails[0].email.headers().get("X-Custom"),
-        Some(&"custom-value".to_string())
+        emails[0].email.header_value("X-Custom"),
+        Some("custom-value")
     );
 }
 
@@ -181,10 +169,7 @@ async fn test_interceptor_with_deliver_many() {
     let stored = local.emails();
     assert_eq!(stored.len(), 3);
     for email in stored {
-        assert_eq!(
-            email.email.headers().get("X-Batch"),
-            Some(&"true".to_string())
-        );
+        assert_eq!(email.email.header_value("X-Batch"), Some("true"));
     }
 }
 
@@ -259,4 +244,33 @@ async fn test_deliver_many_fails_on_interceptor_error() {
 
     // No emails should have been sent (fail-fast behavior)
     assert!(local.emails().is_empty());
+}
+
+/// Test that an interceptor can replace an existing header case-insensitively.
+#[tokio::test]
+async fn test_interceptor_replace_header() {
+    let local = LocalMailer::new();
+    let mailer = local
+        .clone()
+        .with_interceptor(|email: Email| Ok(email.replace_header("X-Trace", "override")));
+
+    let email = Email::new()
+        .from("sender@example.com")
+        .to("recipient@example.com")
+        .subject("Test")
+        .header("X-Trace", "first")
+        .header("X-Keep", "yes")
+        .header("x-trace", "second");
+
+    mailer.deliver(&email).await.unwrap();
+
+    let emails = local.emails();
+    assert_eq!(emails.len(), 1);
+    assert_eq!(
+        emails[0].email.headers(),
+        &[
+            ("X-Keep".to_string(), "yes".to_string()),
+            ("X-Trace".to_string(), "override".to_string()),
+        ]
+    );
 }

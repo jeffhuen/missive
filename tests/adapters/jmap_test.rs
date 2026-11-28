@@ -987,3 +987,50 @@ async fn deliver_deduplicates_recipients_with_to_cc_bcc_precedence() {
     );
     assert!(draft.get("bcc").is_none());
 }
+
+#[tokio::test]
+async fn deliver_preserves_custom_header_order_and_duplicate_headers() {
+    let server = MockServer::start().await;
+    let api_url = format!("{}/api", server.uri());
+
+    let mailer = JmapMailer::new(&server.uri())
+        .credentials("user", "pass")
+        .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
+        .build()
+        .unwrap();
+
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .subject("Multi-value headers")
+        .text_body("Hello")
+        .header("X-Z-First", "1")
+        .header("X-Tag", "alpha")
+        .header("X-Middle", "mid")
+        .header("x-tag", "beta")
+        .header("X-Tag", "gamma");
+
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_response()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let payload: Value = requests[0].body_json().unwrap();
+    let draft = &payload["methodCalls"][0][1]["create"]["draft"];
+
+    assert_eq!(
+        draft["headers"],
+        json!([
+            {"name": "X-Z-First", "value": "1"},
+            {"name": "X-Tag", "value": "alpha"},
+            {"name": "X-Middle", "value": "mid"},
+            {"name": "x-tag", "value": "beta"},
+            {"name": "X-Tag", "value": "gamma"},
+        ])
+    );
+}

@@ -670,3 +670,46 @@ async fn deliver_many_preflights_all_emails_before_sending_any_http() {
         .expect_err("deliver_many_prepared must preflight email 2 before sending email 1");
     assert!(matches!(err_prepared, MailError::BuildError(_)));
 }
+
+#[tokio::test]
+async fn deliver_preserves_custom_header_order_and_duplicate_headers_in_mime() {
+    let server = MockServer::start().await;
+    let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+
+    let email = Email::new()
+        .from("guybrush.threepwood@pirates.grog")
+        .to("elaine.marley@melee.island")
+        .subject("Multi-value headers")
+        .text_body("Hello")
+        .header("X-Z-First", "1")
+        .header("References", "<msg-1@example.com>")
+        .header("X-Tag", "alpha")
+        .header("References", "<msg-2@example.com>")
+        .header("x-tag", "beta");
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let form: HashMap<String, String> = serde_urlencoded::from_bytes(&requests[0].body).unwrap();
+    let mime = String::from_utf8(STANDARD.decode(&form["RawMessage.Data"]).unwrap()).unwrap();
+    let headers = mime.split_once("\r\n\r\n").unwrap().0;
+
+    let expected_block = concat!(
+        "X-Z-First: 1\r\n",
+        "References: <msg-1@example.com>\r\n",
+        "X-Tag: alpha\r\n",
+        "References: <msg-2@example.com>\r\n",
+        "x-tag: beta\r\n",
+    );
+    assert!(
+        headers.contains(expected_block),
+        "expected ordered multi-value headers block in MIME:\n{headers}"
+    );
+}

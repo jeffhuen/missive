@@ -150,7 +150,7 @@ Each interceptor should do one thing and not depend on other interceptors. If yo
 .with_interceptor(|e| Ok(e.header("X-Priority", "high")))
 .with_interceptor(|e| {
     // Depends on previous interceptor's header
-    if e.headers().get("X-Priority") == Some(&"high".into()) {
+    if e.header_value("X-Priority") == Some("high") {
         Ok(e.header("X-Route", "fast"))
     } else {
         Ok(e)

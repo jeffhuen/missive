@@ -677,3 +677,92 @@ async fn deliver_encodes_raw_idn_bcc_header_as_punycode_addr_spec() {
         );
     }
 }
+
+#[tokio::test]
+async fn deliver_emits_custom_headers_in_deterministic_insertion_order() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    let email = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony@example.com")
+        .subject("Ordered headers")
+        .text_body("Hello")
+        .header("X-Z-First", "1")
+        .header("X-A-Second", "2")
+        .header("X-M-Third", "3");
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(header("Content-Type", "message/rfc822"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let headers = unfolded_headers(&requests[0].body);
+    let idx_z = headers.find("X-Z-First: 1\r\n").unwrap();
+    let idx_a = headers.find("X-A-Second: 2\r\n").unwrap();
+    let idx_m = headers.find("X-M-Third: 3\r\n").unwrap();
+    assert!(
+        idx_z < idx_a && idx_a < idx_m,
+        "expected deterministic insertion order:\n{headers}"
+    );
+}
+
+#[tokio::test]
+async fn deliver_and_batch_reject_duplicate_headers_before_http() {
+    use missive::{MailError, PreparedEmail};
+
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony@example.com")
+        .subject("Valid")
+        .text_body("Hello");
+    let exact_dup = valid.clone().header("X-Tag", "1").header("X-Tag", "2");
+    let case_dup = valid.clone().header("X-Tag", "1").header("x-tag", "2");
+    let dup_raw_bcc = valid
+        .clone()
+        .header("Bcc", "a@example.com")
+        .header("bcc", "b@example.com");
+
+    for bad in [&exact_dup, &case_dup, &dup_raw_bcc] {
+        let err = mailer
+            .deliver(bad)
+            .await
+            .expect_err("duplicate headers must fail before HTTP");
+        assert!(
+            matches!(err, MailError::UnsupportedFeature(ref msg) if msg.contains("Gmail") && msg.contains("duplicate header")),
+            "unexpected error: {err:?}"
+        );
+
+        let err_batch = mailer
+            .deliver_many(&[valid.clone(), bad.clone()])
+            .await
+            .expect_err("duplicate header on batch email 2 must fail before sending email 1");
+        assert!(matches!(err_batch, MailError::UnsupportedFeature(_)));
+
+        let prepared = vec![
+            PreparedEmail::new(valid.clone()).unwrap(),
+            PreparedEmail::new(bad.clone()).unwrap(),
+        ];
+        let err_prepared = mailer
+            .deliver_many_prepared(&prepared)
+            .await
+            .expect_err("deliver_many_prepared must preflight duplicate headers on email 2");
+        assert!(matches!(err_prepared, MailError::UnsupportedFeature(_)));
+    }
+}

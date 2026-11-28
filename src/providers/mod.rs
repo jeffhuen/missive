@@ -488,6 +488,98 @@ fn encode_url_path_segment(segment: &str, label: &str) -> Result<String, crate::
     Ok(encoded)
 }
 
+#[cfg(any(
+    feature = "brevo",
+    feature = "mailjet",
+    feature = "mailtrap",
+    feature = "sendgrid",
+    all(
+        feature = "smtp",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ),
+    test
+))]
+fn ensure_unique_header_names(
+    headers: &[(String, String)],
+    provider: &str,
+) -> Result<(), crate::MailError> {
+    if headers.len() <= 1 {
+        return Ok(());
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(headers.len());
+    for (name, _) in headers {
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(crate::MailError::UnsupportedFeature(format!(
+                "{provider} does not support duplicate header names"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    feature = "brevo",
+    feature = "mailjet",
+    feature = "mailtrap",
+    feature = "sendgrid",
+    test
+))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OrderedHeaders(Vec<(String, String)>);
+
+#[cfg(any(
+    feature = "brevo",
+    feature = "mailjet",
+    feature = "mailtrap",
+    feature = "sendgrid",
+    test
+))]
+impl OrderedHeaders {
+    fn from_unique_headers(
+        headers: &[(String, String)],
+        provider: &str,
+    ) -> Result<Option<Self>, crate::MailError> {
+        ensure_unique_header_names(headers, provider)?;
+        if headers.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Self(headers.to_vec())))
+        }
+    }
+
+    #[cfg(any(feature = "sendgrid", test))]
+    fn from_unique_pairs(
+        headers: Vec<(String, String)>,
+        provider: &str,
+    ) -> Result<Self, crate::MailError> {
+        ensure_unique_header_names(&headers, provider)?;
+        Ok(Self(headers))
+    }
+}
+
+#[cfg(any(
+    feature = "brevo",
+    feature = "mailjet",
+    feature = "mailtrap",
+    feature = "sendgrid",
+    test
+))]
+impl serde::Serialize for OrderedHeaders {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, value) in &self.0 {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
+
 #[cfg(all(test, feature = "_http"))]
 mod tests {
     use super::{
@@ -803,8 +895,8 @@ mod option_and_path_tests {
     use serde_json::json;
 
     use super::{
-        encode_url_path_segment, option_bool, option_i64, option_name_value_list, option_object,
-        option_str, option_string_list,
+        encode_url_path_segment, ensure_unique_header_names, option_bool, option_i64,
+        option_name_value_list, option_object, option_str, option_string_list, OrderedHeaders,
     };
     use crate::{Email, MailError};
 
@@ -961,6 +1053,50 @@ mod option_and_path_tests {
             assert!(!err.to_string().contains("secret-tenant"));
             assert!(!err.to_string().contains("token=abc"));
         }
+    }
+
+    #[test]
+    fn ordered_headers_serializes_in_insertion_order_and_rejects_case_insensitive_duplicates() {
+        let headers = vec![
+            ("X-Z-First".to_string(), "1".to_string()),
+            ("X-A-Second".to_string(), "2".to_string()),
+            ("X-M-Third".to_string(), "3".to_string()),
+        ];
+
+        assert!(ensure_unique_header_names(&[], "TestProvider").is_ok());
+        assert!(ensure_unique_header_names(&headers[..1], "TestProvider").is_ok());
+        assert!(OrderedHeaders::from_unique_headers(&[], "TestProvider")
+            .unwrap()
+            .is_none());
+
+        let ordered = OrderedHeaders::from_unique_headers(&headers, "TestProvider")
+            .unwrap()
+            .expect("non-empty headers must produce Some");
+        assert_eq!(
+            serde_json::to_string(&ordered).unwrap(),
+            r#"{"X-Z-First":"1","X-A-Second":"2","X-M-Third":"3"}"#
+        );
+
+        let exact_dup = vec![
+            ("X-Secret-Header".to_string(), "secret-val-1".to_string()),
+            ("X-Secret-Header".to_string(), "secret-val-2".to_string()),
+        ];
+        let err = ensure_unique_header_names(&exact_dup, "TestProvider").unwrap_err();
+        assert!(matches!(err, MailError::UnsupportedFeature(_)));
+        assert_eq!(
+            err.to_string(),
+            "unsupported feature: TestProvider does not support duplicate header names"
+        );
+        assert!(!err.to_string().contains("X-Secret-Header"));
+        assert!(!err.to_string().contains("secret-val"));
+
+        let case_dup = vec![
+            ("X-Tag".to_string(), "first".to_string()),
+            ("X-Other".to_string(), "mid".to_string()),
+            ("x-tag".to_string(), "second".to_string()),
+        ];
+        let case_err = OrderedHeaders::from_unique_headers(&case_dup, "TestProvider").unwrap_err();
+        assert!(matches!(case_err, MailError::UnsupportedFeature(_)));
     }
 }
 

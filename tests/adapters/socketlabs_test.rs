@@ -1455,3 +1455,42 @@ async fn deliver_with_api_v1_merge_data_field_value_arrays_returns_ok() {
 
     mailer.deliver(&email).await.unwrap();
 }
+
+#[tokio::test]
+async fn deliver_preserves_custom_header_order_and_duplicate_headers() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email = Email::new()
+        .from(("T Stark", "tony.stark@example.com"))
+        .to("avengers@example.com")
+        .subject("Multi-value headers")
+        .text_body("Hi")
+        .header("X-Z-First", "1")
+        .header("X-Tag", "alpha")
+        .header("X-Middle", "mid")
+        .header("x-tag", "beta")
+        .header("X-Tag", "gamma");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = requests[0].body_json().unwrap();
+    assert_eq!(
+        body["Messages"][0]["CustomHeaders"],
+        json!([
+            {"Name": "X-Z-First", "Value": "1"},
+            {"Name": "X-Tag", "Value": "alpha"},
+            {"Name": "X-Middle", "Value": "mid"},
+            {"Name": "x-tag", "Value": "beta"},
+            {"Name": "X-Tag", "Value": "gamma"},
+        ])
+    );
+}

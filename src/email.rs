@@ -39,6 +39,26 @@ type ProviderState = Arc<dyn Any + Send + Sync>;
 /// - `private` - Private storage for libraries/frameworks
 /// - `provider_options` - Provider-specific options (tags, templates, etc.)
 ///
+/// ## Custom Header Semantics
+///
+/// Missive stores custom email headers in `headers` as an ordered
+/// `Vec<(String, String)>` (exposed by [`Email::headers`],
+/// [`Email::header_value`], and [`Email::header_values`]).
+///
+/// - [`Email::header`] appends `(name, value)` in deterministic insertion
+///   order and preserves repeated header names (such as `References`,
+///   `List-Unsubscribe`, `Received`, or `X-*` headers).
+/// - [`Email::replace_header`] removes any existing entries matching `name`
+///   ASCII case-insensitively and appends `(name, value)` at the end.
+/// - [`PreparedEmail`] validates every `(name, value)` pair, including all
+///   duplicates.
+/// - Multi-value providers (Amazon SES, Postmark, Resend, SocketLabs, Mailgun,
+///   and JMAP) preserve insertion order and repeated header names on the wire.
+/// - Single-value providers (SendGrid, Brevo, Mailjet, Mailtrap, SMTP, and
+///   Gmail) emit unique headers in deterministic insertion order and reject
+///   duplicate header names (matched ASCII case-insensitively) with
+///   [`MailError::UnsupportedFeature`] before sending.
+///
 /// ## Duplicate-Recipient Delivery Semantics
 ///
 /// Missive stores configured top-level recipients in `to`, `cc`, and `bcc`
@@ -87,8 +107,9 @@ pub struct Email {
     pub(crate) html_body: Option<String>,
     /// File attachments
     pub(crate) attachments: Vec<Attachment>,
-    /// Custom email headers
-    pub(crate) headers: HashMap<String, String>,
+    /// Custom email headers in deterministic insertion order
+    #[serde(default)]
+    pub(crate) headers: Vec<(String, String)>,
     /// Template variables for use with templating systems.
     pub(crate) assigns: HashMap<String, serde_json::Value>,
     /// Private storage for libraries/frameworks (e.g., template paths, metadata).
@@ -105,6 +126,14 @@ pub struct Email {
 /// Provider implementations receive `PreparedEmail` values so direct provider
 /// calls, `EmailClient`, and compatibility facades all pass through Missive's
 /// shared or provider-specific validation before adapter serialization runs.
+///
+/// ## Custom Header Semantics
+///
+/// `PreparedEmail` validates every `(name, value)` pair in [`Email::headers`],
+/// including repeated header names, and preserves their deterministic insertion
+/// order. Multi-value providers forward repeated headers in order, while
+/// single-value providers reject case-insensitive duplicate header names with
+/// [`MailError::UnsupportedFeature`] before performing delivery I/O.
 ///
 /// ## Duplicate-Recipient Delivery Semantics
 ///
@@ -471,10 +500,68 @@ impl Email {
         self
     }
 
-    /// Add a custom header.
+    /// Append a custom header in insertion order.
+    ///
+    /// Calling this method multiple times with the same header name preserves
+    /// all values in insertion order (for example, repeated `References`,
+    /// `List-Unsubscribe`, `Received`, or `X-*` headers). Use
+    /// [`Email::replace_header`] when you want to replace existing values for
+    /// a header name.
+    ///
+    /// Providers with native multi-value header support (Amazon SES, Postmark,
+    /// Resend, SocketLabs, Mailgun, JMAP) emit all values in order. Providers
+    /// limited to a single value per header name (SendGrid, Brevo, Mailjet,
+    /// Mailtrap, SMTP, Gmail) reject ASCII case-insensitive duplicate header
+    /// names with [`MailError::UnsupportedFeature`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use missive::Email;
+    ///
+    /// let email = Email::new()
+    ///     .header("X-Tag", "first")
+    ///     .header("X-Tag", "second");
+    ///
+    /// let values: Vec<&str> = email.header_values("x-tag").collect();
+    /// assert_eq!(values, vec!["first", "second"]);
+    /// ```
     #[must_use = "header returns a modified email; chain or assign the returned value"]
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.insert(name.into(), value.into());
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Replace all custom headers matching `name` (ASCII case-insensitively)
+    /// and append `(name, value)` at the end.
+    ///
+    /// Existing headers with other names keep their relative insertion order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use missive::Email;
+    ///
+    /// let email = Email::new()
+    ///     .header("X-Tag", "old-1")
+    ///     .header("X-Other", "keep")
+    ///     .header("x-tag", "old-2")
+    ///     .replace_header("X-Tag", "new");
+    ///
+    /// assert_eq!(
+    ///     email.headers(),
+    ///     &[
+    ///         ("X-Other".to_string(), "keep".to_string()),
+    ///         ("X-Tag".to_string(), "new".to_string()),
+    ///     ]
+    /// );
+    /// ```
+    #[must_use = "replace_header returns a modified email; chain or assign the returned value"]
+    pub fn replace_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let name = name.into();
+        self.headers
+            .retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+        self.headers.push((name, value.into()));
         self
     }
 
@@ -583,9 +670,57 @@ impl Email {
         &self.attachments
     }
 
-    /// Borrow custom email headers.
-    pub fn headers(&self) -> &HashMap<String, String> {
+    /// Borrow custom email headers in deterministic insertion order.
+    pub fn headers(&self) -> &[(String, String)] {
         &self.headers
+    }
+
+    /// Borrow the first custom header value matching `name` ASCII case-insensitively.
+    ///
+    /// Returns `None` if no matching header is present. When multiple headers
+    /// share the same name, this returns the first value in insertion order;
+    /// use [`Email::header_values`] to inspect every matching value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use missive::Email;
+    ///
+    /// let email = Email::new()
+    ///     .header("X-Trace", "first")
+    ///     .header("x-trace", "second");
+    ///
+    /// assert_eq!(email.header_value("X-TRACE"), Some("first"));
+    /// assert_eq!(email.header_value("X-Missing"), None);
+    /// ```
+    pub fn header_value(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Iterate over all custom header values matching `name` ASCII case-insensitively
+    /// in insertion order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use missive::Email;
+    ///
+    /// let email = Email::new()
+    ///     .header("X-Tag", "alpha")
+    ///     .header("X-Other", "ignored")
+    ///     .header("x-tag", "beta");
+    ///
+    /// let tags: Vec<&str> = email.header_values("X-Tag").collect();
+    /// assert_eq!(tags, vec!["alpha", "beta"]);
+    /// ```
+    pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(existing, _)| existing.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
     }
 
     /// Borrow template assigns.
@@ -852,10 +987,70 @@ mod tests {
     fn test_headers() {
         let email = Email::new()
             .header("X-Custom", "value")
-            .header("X-Priority", "1");
+            .header("X-Priority", "1")
+            .header("x-custom", "second");
 
-        assert_eq!(email.headers.get("X-Custom"), Some(&"value".to_string()));
-        assert_eq!(email.headers.get("X-Priority"), Some(&"1".to_string()));
+        assert_eq!(
+            email.headers(),
+            &[
+                ("X-Custom".to_string(), "value".to_string()),
+                ("X-Priority".to_string(), "1".to_string()),
+                ("x-custom".to_string(), "second".to_string()),
+            ]
+        );
+        assert_eq!(email.header_value("x-custom"), Some("value"));
+        assert_eq!(email.header_value("X-Priority"), Some("1"));
+        assert_eq!(email.header_value("X-Missing"), None);
+        assert_eq!(
+            email.header_values("X-CUSTOM").collect::<Vec<_>>(),
+            vec!["value", "second"]
+        );
+
+        let replaced = email.replace_header("X-Custom", "replaced");
+        assert_eq!(
+            replaced.headers(),
+            &[
+                ("X-Priority".to_string(), "1".to_string()),
+                ("X-Custom".to_string(), "replaced".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_headers_serde_default_and_duplicate_validation() {
+        let without_headers = serde_json::json!({
+            "from": null,
+            "to": [],
+            "cc": [],
+            "bcc": [],
+            "reply_to": [],
+            "subject": "No headers key",
+            "text_body": null,
+            "html_body": null,
+            "attachments": [],
+            "assigns": {},
+            "private": {},
+            "provider_options": {}
+        });
+        let deserialized: Email = serde_json::from_value(without_headers).unwrap();
+        assert!(deserialized.headers().is_empty());
+
+        // Every duplicate header entry is validated, even when a later entry is valid.
+        let bad_first = base_valid_email()
+            .header("X-Dup", "bad\r\nBcc: evil@example.com")
+            .header("X-Dup", "good");
+        assert!(matches!(
+            PreparedEmail::new(bad_first),
+            Err(MailError::BuildError(msg)) if msg.contains("header value")
+        ));
+
+        let bad_second = base_valid_email()
+            .header("X-Dup", "good")
+            .header("X-Dup", "bad\r\nBcc: evil@example.com");
+        assert!(matches!(
+            PreparedEmail::new(bad_second),
+            Err(MailError::BuildError(msg)) if msg.contains("header value")
+        ));
     }
 
     #[test]

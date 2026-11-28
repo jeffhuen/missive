@@ -142,3 +142,26 @@ fn provider_name_returns_local() {
     let mailer = LocalMailer::new();
     assert_eq!(mailer.provider_name(), "local");
 }
+
+#[tokio::test]
+async fn stores_multi_value_headers_in_deterministic_insertion_order() {
+    let mailer = LocalMailer::new();
+
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .subject("Ordered multi-value headers")
+        .header("X-Z-First", "1")
+        .header("X-Tag", "alpha")
+        .header("x-tag", "beta")
+        .header("X-Tag", "gamma");
+
+    mailer.deliver(&email).await.unwrap();
+
+    let stored = mailer.last_email().unwrap();
+    assert_eq!(stored.email.headers(), email.headers());
+    assert_eq!(
+        stored.email.header_values("X-Tag").collect::<Vec<_>>(),
+        vec!["alpha", "beta", "gamma"]
+    );
+}

@@ -184,27 +184,33 @@ function renderMetadata(email) {
 }
 
 function renderExtraMetadata(title, data) {
-    if (!data || (typeof data === 'object' && Object.keys(data).length === 0)) {
+    if (!data) {
         return '';
     }
 
-    let items = '';
-    if (typeof data === 'object' && !Array.isArray(data)) {
-        items = Object.entries(data)
-            .map(([key, value]) => `
-                <div class="extra-metadata-item">
-                    <span class="extra-metadata-key">${escapeHtml(key)}:</span>
-                    <span class="extra-metadata-value">${escapeHtml(String(value))}</span>
-                </div>
-            `)
-            .join('');
+    let entries = [];
+    if (Array.isArray(data)) {
+        entries = data.filter(item => Array.isArray(item) && item.length >= 2);
+    } else if (typeof data === 'object') {
+        entries = Object.entries(data);
     }
 
-    if (!items) return '';
+    if (entries.length === 0) {
+        return '';
+    }
+
+    const items = entries
+        .map(([key, value]) => `
+            <div class="extra-metadata-item">
+                <span class="extra-metadata-key">${escapeHtml(key)}:</span>
+                <span class="extra-metadata-value">${escapeHtml(value)}</span>
+            </div>
+        `)
+        .join('');
 
     return `
         <div class="extra-metadata">
-            <div class="extra-metadata-title">${title}</div>
+            <div class="extra-metadata-title">${escapeHtml(title)}</div>
             <div class="extra-metadata-grid">${items}</div>
         </div>
     `;

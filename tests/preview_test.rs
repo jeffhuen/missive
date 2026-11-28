@@ -73,7 +73,10 @@ fn list_emails_serializes_full_response_with_rfc3339_timestamps() {
     assert_eq!(email1["to"], serde_json::json!(["random@villain.me"]));
     assert_eq!(email1["cc"].as_array().unwrap().len(), 2);
     assert_eq!(email1["bcc"].as_array().unwrap().len(), 2);
-    assert_eq!(email1["headers"]["X-Magic-Number"], "7");
+    assert_eq!(
+        email1["headers"],
+        serde_json::json!([["X-Magic-Number", "7"]])
+    );
 
     let sent_at = email1["sent_at"].as_str().unwrap();
     assert!(sent_at.parse::<Timestamp>().is_ok());
@@ -94,6 +97,45 @@ fn list_emails_serializes_full_response_with_rfc3339_timestamps() {
     assert!(email2["cc"].as_array().unwrap().is_empty());
     assert!(email2["bcc"].as_array().unwrap().is_empty());
     assert!(email2["attachments"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn list_emails_preserves_ordered_and_repeated_headers_on_emails_and_attachments() {
+    let storage = MemoryStorage::new();
+    let email = Email::new()
+        .from("sender@example.com")
+        .to("recipient@example.com")
+        .subject("Ordered multi-value headers")
+        .header("X-Z-First", "1")
+        .header("X-Tag", "alpha")
+        .header("X-Middle", "mid")
+        .header("x-tag", "beta")
+        .header("X-Tag", "gamma")
+        .attachment(
+            Attachment::from_bytes("report.txt", b"hello".to_vec())
+                .header("X-Att-Z", "1")
+                .header("X-Att-Tag", "one")
+                .header("x-att-tag", "two"),
+        );
+
+    let id = storage.push(email);
+    let item = core::get_email(&storage, &id).unwrap();
+    let json = serde_json::to_value(&item).unwrap();
+
+    assert_eq!(
+        json["headers"],
+        serde_json::json!([
+            ["X-Z-First", "1"],
+            ["X-Tag", "alpha"],
+            ["X-Middle", "mid"],
+            ["x-tag", "beta"],
+            ["X-Tag", "gamma"],
+        ])
+    );
+    assert_eq!(
+        json["attachments"][0]["headers"],
+        serde_json::json!([["X-Att-Z", "1"], ["X-Att-Tag", "one"], ["x-att-tag", "two"],])
+    );
 }
 
 #[test]
@@ -214,7 +256,7 @@ fn render_index_escapes_malicious_email_id_and_guards_fetch_and_detail_urls() {
         sent_at: None,
         text_body: None,
         html_body: None,
-        headers: HashMap::new(),
+        headers: Vec::new(),
         provider_options: Vec::new(),
         attachments: Vec::new(),
     };

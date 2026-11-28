@@ -1080,3 +1080,42 @@ async fn deliver_and_batch_reject_mistyped_provider_options_before_http() {
         assert!(!err.to_string().contains(sensitive));
     }
 }
+
+#[tokio::test]
+async fn deliver_preserves_custom_header_order_and_duplicate_headers() {
+    let server = MockServer::start().await;
+    let mailer = ResendMailer::new("re_123456789").base_url(server.uri());
+
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .subject("Multi-value headers")
+        .text_body("Hello")
+        .header("X-Z-First", "1")
+        .header("X-Tag", "alpha")
+        .header("X-Middle", "mid")
+        .header("x-tag", "beta")
+        .header("X-Tag", "gamma");
+
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = requests[0].body_json().unwrap();
+    assert_eq!(
+        body["headers"],
+        json!([
+            {"name": "X-Z-First", "value": "1"},
+            {"name": "X-Tag", "value": "alpha"},
+            {"name": "X-Middle", "value": "mid"},
+            {"name": "x-tag", "value": "beta"},
+            {"name": "X-Tag", "value": "gamma"},
+        ])
+    );
+}

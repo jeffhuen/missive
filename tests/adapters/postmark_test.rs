@@ -1271,3 +1271,42 @@ async fn deliver_many_deduplicates_recipients_and_omits_empty_cc_bcc() {
     let results = mailer.deliver_many(&[email1, email2]).await.unwrap();
     assert_eq!(results.len(), 2);
 }
+
+#[tokio::test]
+async fn deliver_preserves_custom_header_order_and_duplicate_headers() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+
+    let email = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony.stark@example.com")
+        .subject("Multi-value headers")
+        .text_body("Hello")
+        .header("X-Z-First", "1")
+        .header("X-Tag", "alpha")
+        .header("X-Middle", "mid")
+        .header("x-tag", "beta")
+        .header("X-Tag", "gamma");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = requests[0].body_json().unwrap();
+    assert_eq!(
+        body["Headers"],
+        json!([
+            {"Name": "X-Z-First", "Value": "1"},
+            {"Name": "X-Tag", "Value": "alpha"},
+            {"Name": "X-Middle", "Value": "mid"},
+            {"Name": "x-tag", "Value": "beta"},
+            {"Name": "X-Tag", "Value": "gamma"},
+        ])
+    );
+}

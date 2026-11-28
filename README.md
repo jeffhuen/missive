@@ -856,7 +856,8 @@ rationale.
 | `.text_body(text)` | Set plain text body |
 | `.html_body(html)` | Set HTML body |
 | `.attachment(att)` | Add attachment |
-| `.header(name, value)` | Add custom header |
+| `.header(name, value)` | Append custom header (preserves order and duplicates) |
+| `.replace_header(name, value)` | Replace matching custom headers (ASCII case-insensitive) and append |
 | `.provider_option(key, value)` | Set provider-specific option |
 | `.assign(key, value)` | Set template variable |
 

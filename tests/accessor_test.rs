@@ -54,7 +54,9 @@ fn email_exposes_read_only_accessors() {
     assert_eq!(email.text_body_content(), Some("hello"));
     assert_eq!(email.html_body_content(), Some("<p>hello</p>"));
     assert_eq!(email.attachments()[0].filename(), "report.pdf");
-    assert_eq!(email.headers().get("X-Test").map(String::as_str), Some("1"));
+    assert_eq!(email.headers(), &[("X-Test".to_string(), "1".to_string())]);
+    assert_eq!(email.header_value("x-test"), Some("1"));
+    assert_eq!(email.header_values("X-TEST").collect::<Vec<_>>(), vec!["1"]);
     assert_eq!(
         email.assigns().get("user_id").and_then(|v| v.as_i64()),
         Some(42)

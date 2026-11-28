@@ -3,7 +3,6 @@
 //! Framework-agnostic types and rendering functions for the standalone preview
 //! server and custom HTTP framework integrations.
 
-use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -51,7 +50,7 @@ pub struct EmailListItem {
     pub sent_at: Option<String>,
     pub text_body: Option<String>,
     pub html_body: Option<String>,
-    pub headers: HashMap<String, String>,
+    pub headers: Vec<(String, String)>,
     pub provider_options: Vec<ProviderOption>,
     pub attachments: Vec<AttachmentInfo>,
 }
@@ -73,7 +72,7 @@ pub struct AttachmentInfo {
     pub path: Option<String>,
     #[serde(rename = "type")]
     pub disposition: String,
-    pub headers: HashMap<String, String>,
+    pub headers: Vec<(String, String)>,
     pub size: usize,
 }
 
@@ -128,7 +127,7 @@ impl From<&StoredEmail> for EmailListItem {
                         AttachmentType::Inline => "inline".to_string(),
                         AttachmentType::Attachment => "attachment".to_string(),
                     },
-                    headers: a.headers.iter().cloned().collect(),
+                    headers: a.headers.clone(),
                     size: a.size(),
                 })
                 .collect(),

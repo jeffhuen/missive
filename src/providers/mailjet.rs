@@ -160,11 +160,7 @@ impl MailjetMailer {
             subject: email.subject.clone(),
             text_part: email.text_body.clone(),
             html_part: email.html_body.clone(),
-            headers: if email.headers.is_empty() {
-                None
-            } else {
-                Some(email.headers.clone())
-            },
+            headers: super::OrderedHeaders::from_unique_headers(&email.headers, "Mailjet")?,
             attachments: None,
             inlined_attachments: None,
             template_id: None,
@@ -375,6 +371,14 @@ impl MailjetMailer {
 )]
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for MailjetMailer {
+    fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+        PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+        for email in emails {
+            super::ensure_unique_header_names(&email.headers, "Mailjet")?;
+        }
+        Ok(())
+    }
+
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
         let message = self.build_message(email).await?;
@@ -593,7 +597,7 @@ struct MailjetMessage {
     #[serde(rename = "HTMLPart", skip_serializing_if = "Option::is_none")]
     html_part: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    headers: Option<std::collections::HashMap<String, String>>,
+    headers: Option<super::OrderedHeaders>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attachments: Option<Vec<MailjetAttachment>>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -203,13 +203,13 @@ impl MailtrapMailer {
         }
 
         // Build headers (including Reply-To)
+        super::ensure_unique_header_names(&email.headers, "Mailtrap")?;
         let mut headers = email.headers.clone();
         if let Some(reply_to) = email.reply_to.first() {
-            headers.insert("Reply-To".to_string(), reply_to.formatted_rfc5322_ascii()?);
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Reply-To"));
+            headers.push(("Reply-To".to_string(), reply_to.formatted_rfc5322_ascii()?));
         }
-        if !headers.is_empty() {
-            request.headers = Some(headers);
-        }
+        request.headers = super::OrderedHeaders::from_unique_headers(&headers, "Mailtrap")?;
 
         // Provider options
         request.category = super::option_str(email, "category")?.map(str::to_owned);
@@ -226,6 +226,7 @@ fn validate_mailtrap_email(email: &Email) -> Result<(), MailError> {
     if email.to.is_empty() {
         return Err(MailError::MissingField("to"));
     }
+    super::ensure_unique_header_names(&email.headers, "Mailtrap")?;
     let _ = super::option_str(email, "category")?;
     let _ = super::option_object(email, "custom_variables")?;
     Ok(())
@@ -318,7 +319,7 @@ struct MailtrapRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     attachments: Option<Vec<MailtrapAttachment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    headers: Option<std::collections::HashMap<String, String>>,
+    headers: Option<super::OrderedHeaders>,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

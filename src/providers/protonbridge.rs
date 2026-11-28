@@ -133,6 +133,11 @@ impl ProtonBridgeBuilder {
 )]
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for ProtonBridgeMailer {
+    fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+        PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+        self.inner.validate_batch(emails)
+    }
+
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
         self.inner.deliver_prepared(email).await
@@ -148,5 +153,37 @@ impl Mailer for ProtonBridgeMailer {
 
     fn provider_name(&self) -> &'static str {
         "protonbridge"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Email;
+
+    #[test]
+    fn validate_batch_rejects_duplicate_headers() {
+        let mailer = ProtonBridgeMailer::new("user", "pass").build().unwrap();
+        let valid = PreparedEmail::new(
+            Email::new()
+                .from("sender@example.com")
+                .to("recipient@example.com")
+                .subject("Valid"),
+        )
+        .unwrap();
+        let duplicate = PreparedEmail::new(
+            Email::new()
+                .from("sender@example.com")
+                .to("recipient@example.com")
+                .subject("Duplicate")
+                .header("X-Tag", "one")
+                .header("x-tag", "two"),
+        )
+        .unwrap();
+
+        let err = mailer
+            .validate_batch(&[valid, duplicate])
+            .expect_err("duplicate header must fail batch validation");
+        assert!(matches!(err, MailError::UnsupportedFeature(_)));
     }
 }

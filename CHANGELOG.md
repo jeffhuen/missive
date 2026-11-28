@@ -14,9 +14,23 @@
   feature.
 - **Breaking:** Changed the `full` feature bundle to enable `preview` instead of
   `preview-axum`.
+- **Breaking:** Changed `Email::headers()` (and internal `Email.headers` JSON
+  serialization) from `HashMap<String, String>` to `Vec<(String, String)>`
+  (matching `Attachment::headers()`), and changed `EmailListItem.headers` and
+  `AttachmentInfo.headers` in `missive::preview::core` to
+  `Vec<(String, String)>`. `Email::header()` now appends headers in
+  deterministic insertion order and preserves repeated header names instead of
+  overwriting previous values. Multi-value providers (Amazon SES, Postmark,
+  Resend, SocketLabs, Mailgun, JMAP) emit all headers in insertion order;
+  single-value providers (SendGrid, Brevo, Mailjet, Mailtrap, SMTP, Gmail)
+  serialize unique headers in insertion order and reject ASCII
+  case-insensitive duplicate header names with `MailError::UnsupportedFeature`
+  before delivery.
 
 ### Added
 
+- Added `Email::replace_header()`, `Email::header_value()`, and
+  `Email::header_values()` for case-insensitive header replacement and lookup.
 - Added an optional structured `code: Option<String>` field to
   `MailError::ProviderError`, along with `MailError::provider_with_code(...)`
   and `MailError::provider_code()`.

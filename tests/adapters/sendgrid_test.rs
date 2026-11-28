@@ -1198,3 +1198,89 @@ async fn deliver_many_preflights_all_emails_before_sending_any_http() {
         .expect_err("direct PreparedEmail with invalid personalizations must fail preflight");
     assert!(matches!(err_pers, MailError::BuildError(_)));
 }
+
+#[tokio::test]
+async fn deliver_serializes_headers_in_deterministic_insertion_order() {
+    let server = MockServer::start().await;
+    let mailer = SendGridMailer::new("SG.test-api-key").base_url(server.uri());
+
+    let email = valid_email()
+        .header("X-Z-First", "1")
+        .header("X-A-Second", "2")
+        .header("X-M-Third", "3");
+
+    Mock::given(method("POST"))
+        .and(path("/mail/send"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let raw = String::from_utf8(requests[0].body.clone()).unwrap();
+    assert!(
+        raw.contains(r#""headers":{"X-Z-First":"1","X-A-Second":"2","X-M-Third":"3"}"#),
+        "expected deterministic JSON object header order, got:\n{raw}"
+    );
+}
+
+#[tokio::test]
+async fn deliver_and_batch_reject_duplicate_headers_before_http() {
+    use missive::{MailError, PreparedEmail};
+
+    let server = MockServer::start().await;
+    let mailer = SendGridMailer::new("SG.test-api-key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/mail/send"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = valid_email();
+    let exact_dup = valid_email().header("X-Tag", "1").header("X-Tag", "2");
+    let case_dup = valid_email().header("X-Tag", "1").header("x-tag", "2");
+    let personalization_dup = Email::new()
+        .from("tony.stark@example.com")
+        .subject("Custom")
+        .text_body("Hi")
+        .provider_option(
+            "personalizations",
+            json!([{
+                "to": [{"email": "steve.rogers@example.com"}],
+                "headers": {"X-Tag": "1", "x-tag": "2"}
+            }]),
+        );
+
+    for bad in [&exact_dup, &case_dup, &personalization_dup] {
+        let err = mailer
+            .deliver(bad)
+            .await
+            .expect_err("duplicate headers must fail before HTTP");
+        assert!(
+            matches!(err, MailError::UnsupportedFeature(ref msg) if msg.contains("SendGrid") && msg.contains("duplicate header")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    for bad in [&exact_dup, &case_dup] {
+        let err = mailer
+            .deliver_many(&[valid.clone(), bad.clone()])
+            .await
+            .expect_err("duplicate header on email 2 must fail before sending email 1");
+        assert!(matches!(err, MailError::UnsupportedFeature(_)));
+
+        let prepared = vec![
+            PreparedEmail::new(valid.clone()).unwrap(),
+            PreparedEmail::new(bad.clone()).unwrap(),
+        ];
+        let err_prepared = mailer
+            .deliver_many_prepared(&prepared)
+            .await
+            .expect_err("deliver_many_prepared must preflight duplicate headers on email 2");
+        assert!(matches!(err_prepared, MailError::UnsupportedFeature(_)));
+    }
+}
