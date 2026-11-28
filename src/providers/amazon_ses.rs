@@ -810,10 +810,7 @@ fn strip_xml_declaration(xml: &str) -> Option<&str> {
         return None;
     };
     if let Some(("encoding", encoding, tail)) = take_xml_attribute(rest) {
-        let mut bytes = encoding.bytes();
-        if !bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-            || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
+        if !encoding.eq_ignore_ascii_case("UTF-8") && !encoding.eq_ignore_ascii_case("US-ASCII") {
             return None;
         }
         rest = tail;
@@ -864,7 +861,7 @@ fn xml_element(xml: &str, depth: usize) -> Option<(&str, &str, &str)> {
         if !names.insert(name) {
             return None;
         }
-        decode_xml_text(value)?;
+        decode_xml_entities(value)?;
         rest = tail;
     }
     let rest = rest.trim_start_matches(xml_space);
@@ -935,8 +932,15 @@ fn xml_text(mut xml: &str) -> Option<String> {
     Some(text)
 }
 
-fn decode_xml_text(mut value: &str) -> Option<String> {
-    if value.contains('<') || value.contains("]]>") || !value.chars().all(xml_char) {
+fn decode_xml_text(value: &str) -> Option<String> {
+    if value.contains("]]>") {
+        return None;
+    }
+    decode_xml_entities(value)
+}
+
+fn decode_xml_entities(mut value: &str) -> Option<String> {
+    if value.contains('<') || !value.chars().all(xml_char) {
         return None;
     }
     let mut decoded = String::new();
@@ -1100,6 +1104,13 @@ mod tests {
         );
         assert_eq!(xml_text("&bogus;"), None);
         assert_eq!(xml_text("&#0;"), None);
+    }
+
+    #[test]
+    fn xml_allows_cdata_terminator_in_quoted_attributes_only() {
+        let xml = r#"<SendRawEmailResponse trace="]]>"><SendRawEmailResult><MessageId>id</MessageId></SendRawEmailResult></SendRawEmailResponse>"#;
+        assert_eq!(parse_ses_success(xml), Some(("id".into(), String::new())));
+        assert_eq!(xml_text("]]>"), None);
     }
 
     #[test]

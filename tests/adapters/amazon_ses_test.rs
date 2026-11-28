@@ -321,6 +321,7 @@ async fn invalid_error_bodies_report_status_without_echoing_response_text() {
         b"<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com</Message></ErrorResponse>",
         b"<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com & malformed</Message></Error></ErrorResponse>",
         b"<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com \xFF</Message></Error></ErrorResponse>",
+        br#"<?xml version="1.0" encoding="UTF-16"?><ErrorResponse><Error><Code>Failed</Code><Message>private@example.com</Message></Error></ErrorResponse>"#,
     ] {
         let server = MockServer::start().await;
         let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
