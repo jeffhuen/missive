@@ -2,7 +2,6 @@
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::ops::Deref;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -129,9 +128,6 @@ pub struct Email {
     pub(crate) private: HashMap<String, serde_json::Value>,
     /// Provider-specific options (e.g., tracking, tags, templates)
     pub(crate) provider_options: HashMap<String, serde_json::Value>,
-    /// Interceptor wrapper IDs already applied to this email.
-    #[serde(skip)]
-    pub(crate) applied_interceptors: Vec<usize>,
 }
 
 /// An email that has passed Missive's shared delivery validation.
@@ -170,6 +166,7 @@ pub struct PreparedEmail {
         )
     )]
     provider_state: Option<ProviderState>,
+    applied_interceptors: Vec<usize>,
 }
 
 impl PreparedEmail {
@@ -192,6 +189,7 @@ impl PreparedEmail {
             email,
             provider_scope: None,
             provider_state: None,
+            applied_interceptors: Vec::new(),
         })
     }
 
@@ -203,6 +201,102 @@ impl PreparedEmail {
     /// Consume the prepared wrapper and return the underlying email.
     pub fn into_inner(self) -> Email {
         self.email
+    }
+
+    /// Borrow the sender address.
+    pub fn from_address(&self) -> Option<&Address> {
+        self.email.from_address()
+    }
+
+    /// Borrow primary recipients.
+    pub fn to_addresses(&self) -> &[Address] {
+        self.email.to_addresses()
+    }
+
+    /// Borrow CC recipients.
+    pub fn cc_addresses(&self) -> &[Address] {
+        self.email.cc_addresses()
+    }
+
+    /// Borrow BCC recipients.
+    pub fn bcc_addresses(&self) -> &[Address] {
+        self.email.bcc_addresses()
+    }
+
+    /// Borrow Reply-To addresses.
+    pub fn reply_to_addresses(&self) -> &[Address] {
+        self.email.reply_to_addresses()
+    }
+
+    /// Borrow the subject line.
+    pub fn subject_line(&self) -> &str {
+        self.email.subject_line()
+    }
+
+    /// Borrow the plain-text body.
+    pub fn text_body_content(&self) -> Option<&str> {
+        self.email.text_body_content()
+    }
+
+    /// Borrow the HTML body.
+    pub fn html_body_content(&self) -> Option<&str> {
+        self.email.html_body_content()
+    }
+
+    /// Borrow attachments.
+    pub fn attachments(&self) -> &[Attachment] {
+        self.email.attachments()
+    }
+
+    /// Check if the prepared email has any attachments.
+    pub fn has_attachments(&self) -> bool {
+        self.email.has_attachments()
+    }
+
+    /// Get inline attachments only.
+    pub fn inline_attachments(&self) -> Vec<&Attachment> {
+        self.email.inline_attachments()
+    }
+
+    /// Get regular (non-inline) attachments only.
+    pub fn regular_attachments(&self) -> Vec<&Attachment> {
+        self.email.regular_attachments()
+    }
+
+    /// Borrow custom email headers in deterministic insertion order.
+    pub fn headers(&self) -> &[(String, String)] {
+        self.email.headers()
+    }
+
+    /// Borrow the first custom header value matching `name` ASCII case-insensitively.
+    pub fn header_value(&self, name: &str) -> Option<&str> {
+        self.email.header_value(name)
+    }
+
+    /// Iterate over all custom header values matching `name` ASCII case-insensitively
+    /// in insertion order.
+    pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.email.header_values(name)
+    }
+
+    /// Borrow template assigns.
+    pub fn assigns(&self) -> &HashMap<String, serde_json::Value> {
+        self.email.assigns()
+    }
+
+    /// Borrow private framework metadata.
+    pub fn private(&self) -> &HashMap<String, serde_json::Value> {
+        self.email.private()
+    }
+
+    /// Borrow raw provider-specific options.
+    pub fn provider_options(&self) -> &HashMap<String, serde_json::Value> {
+        self.email.provider_options()
+    }
+
+    /// Get all configured top-level recipients in `to`, `cc`, `bcc` order, including duplicates.
+    pub fn all_recipients(&self) -> Vec<&Address> {
+        self.email.all_recipients()
     }
 
     /// Get deduplicated configured top-level `to`, `cc`, and `bcc` recipients
@@ -300,6 +394,7 @@ impl PreparedEmail {
             email,
             provider_scope: Some(provider_scope),
             provider_state: None,
+            applied_interceptors: Vec::new(),
         })
     }
 
@@ -318,6 +413,7 @@ impl PreparedEmail {
             email,
             provider_scope: Some(provider_scope),
             provider_state: None,
+            applied_interceptors: Vec::new(),
         })
     }
 
@@ -334,7 +430,23 @@ impl PreparedEmail {
     }
 
     pub(crate) fn interceptor_applied(&self, id: usize) -> bool {
-        self.email.interceptor_applied(id)
+        self.applied_interceptors.contains(&id)
+    }
+
+    pub(crate) fn applied_interceptors(&self) -> &[usize] {
+        &self.applied_interceptors
+    }
+
+    pub(crate) fn mark_interceptor_applied(&mut self, id: usize) {
+        if !self.interceptor_applied(id) {
+            self.applied_interceptors.push(id);
+        }
+    }
+
+    pub(crate) fn extend_applied_interceptors(&mut self, ids: &[usize]) {
+        for &id in ids {
+            self.mark_interceptor_applied(id);
+        }
     }
 }
 
@@ -375,31 +487,11 @@ impl<'de> Deserialize<'de> for PreparedEmail {
     }
 }
 
-impl Email {
-    pub(crate) fn interceptor_applied(&self, id: usize) -> bool {
-        self.applied_interceptors.contains(&id)
-    }
-
-    pub(crate) fn mark_interceptor_applied(&mut self, id: usize) {
-        if !self.interceptor_applied(id) {
-            self.applied_interceptors.push(id);
-        }
-    }
-}
-
 impl TryFrom<Email> for PreparedEmail {
     type Error = MailError;
 
     fn try_from(email: Email) -> Result<Self, Self::Error> {
         Self::new(email)
-    }
-}
-
-impl Deref for PreparedEmail {
-    type Target = Email;
-
-    fn deref(&self) -> &Self::Target {
-        self.as_email()
     }
 }
 

@@ -21,17 +21,21 @@
 )]
 
 use std::borrow::Cow;
-use std::fmt;
-use std::sync::Arc;
-
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::env;
+use std::fmt;
+use std::sync::Arc;
+#[cfg(all(
+    feature = "smtp",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
+use std::time::Duration;
 
 use crate::address::Address;
 use crate::client::EmailClient;
 use crate::error::MailError;
 use crate::mailer::Mailer;
-use crate::providers;
+use crate::providers::{self, LoggerVerbosity};
 
 const REDACTED: &str = "[REDACTED]";
 
@@ -95,7 +99,7 @@ pub enum MailerConfig {
     #[cfg(feature = "local")]
     Local,
     Logger {
-        full: bool,
+        verbosity: LoggerVerbosity,
     },
 }
 
@@ -277,8 +281,12 @@ impl MailerConfig {
             #[cfg(not(feature = "local"))]
             "local" => Err(feature_disabled("local")),
 
-            "logger" => Ok(Self::Logger { full: false }),
-            "logger_full" => Ok(Self::Logger { full: true }),
+            "logger" => Ok(Self::Logger {
+                verbosity: LoggerVerbosity::Brief,
+            }),
+            "logger_full" => Ok(Self::Logger {
+                verbosity: LoggerVerbosity::Full,
+            }),
 
             _ => Err(MailError::Configuration(format!(
                 "Unknown EMAIL_PROVIDER: {provider}. Valid providers are: smtp, resend, unsent, postmark, sendgrid, brevo, mailgun, amazon_ses, mailtrap, mailjet, socketlabs, gmail, protonbridge, jmap, local, logger, logger_full"
@@ -331,8 +339,12 @@ impl MailerConfig {
             Self::Jmap(_) => "jmap",
             #[cfg(feature = "local")]
             Self::Local => "local",
-            Self::Logger { full: false } => "logger",
-            Self::Logger { full: true } => "logger_full",
+            Self::Logger {
+                verbosity: LoggerVerbosity::Brief,
+            } => "logger",
+            Self::Logger {
+                verbosity: LoggerVerbosity::Full,
+            } => "logger_full",
         }
     }
 
@@ -345,7 +357,7 @@ impl MailerConfig {
             ))]
             Self::Smtp(config) => Ok(Arc::new(config.into_mailer()?)),
             #[cfg(feature = "resend")]
-            Self::Resend(config) => Ok(Arc::new(providers::ResendMailer::new(config.api_key))),
+            Self::Resend(config) => Ok(Arc::new(config.into_mailer())),
             #[cfg(feature = "unsent")]
             Self::Unsent(config) => Ok(Arc::new(providers::UnsentMailer::new(config.api_key))),
             #[cfg(feature = "postmark")]
@@ -360,23 +372,13 @@ impl MailerConfig {
             ))]
             Self::Mailgun(config) => Ok(Arc::new(config.into_mailer())),
             #[cfg(feature = "amazon_ses")]
-            Self::AmazonSes(config) => Ok(Arc::new(providers::AmazonSesMailer::new(
-                config.region,
-                config.access_key,
-                config.secret,
-            ))),
+            Self::AmazonSes(config) => Ok(Arc::new(config.into_mailer())),
             #[cfg(feature = "mailtrap")]
             Self::Mailtrap(config) => Ok(Arc::new(config.into_mailer())),
             #[cfg(feature = "mailjet")]
-            Self::Mailjet(config) => Ok(Arc::new(providers::MailjetMailer::new(
-                config.api_key,
-                config.secret_key,
-            ))),
+            Self::Mailjet(config) => Ok(Arc::new(config.into_mailer())),
             #[cfg(feature = "socketlabs")]
-            Self::SocketLabs(config) => Ok(Arc::new(providers::SocketLabsMailer::new(
-                config.server_id,
-                config.api_key,
-            ))),
+            Self::SocketLabs(config) => Ok(Arc::new(config.into_mailer())),
             #[cfg(all(
                 feature = "gmail",
                 not(all(target_family = "wasm", target_os = "unknown"))
@@ -391,8 +393,9 @@ impl MailerConfig {
             Self::Jmap(config) => Ok(Arc::new(config.into_mailer()?)),
             #[cfg(feature = "local")]
             Self::Local => Ok(Arc::new(providers::LocalMailer::new())),
-            Self::Logger { full: false } => Ok(Arc::new(providers::LoggerMailer::new())),
-            Self::Logger { full: true } => Ok(Arc::new(providers::LoggerMailer::full())),
+            Self::Logger { verbosity } => Ok(Arc::new(
+                providers::LoggerMailer::new().verbosity(verbosity),
+            )),
         }
     }
 }
@@ -400,41 +403,92 @@ impl MailerConfig {
 /// Configuration for providers that require one API key.
 #[derive(Clone)]
 pub struct ApiKeyConfig {
-    pub api_key: String,
+    #[cfg_attr(
+        not(any(
+            feature = "unsent",
+            feature = "postmark",
+            feature = "sendgrid",
+            feature = "brevo",
+            all(
+                feature = "gmail",
+                not(all(target_family = "wasm", target_os = "unknown"))
+            )
+        )),
+        allow(dead_code)
+    )]
+    api_key: String,
 }
 
 impl ApiKeyConfig {
-    pub fn new(api_key_name: &'static str, api_key: impl Into<String>) -> Result<Self, MailError> {
+    /// Create a validated single-API-key configuration.
+    ///
+    /// Rejects empty or whitespace-only API keys.
+    pub fn new(api_key: impl Into<String>) -> Result<Self, MailError> {
+        Self::with_field_name("api_key", api_key)
+    }
+
+    fn with_field_name(
+        field_name: &'static str,
+        api_key: impl Into<String>,
+    ) -> Result<Self, MailError> {
         Ok(Self {
-            api_key: required_value(api_key_name, api_key.into())?,
+            api_key: required_value(field_name, api_key.into())?,
         })
     }
 
-    #[allow(dead_code)]
+    #[cfg(any(
+        feature = "unsent",
+        feature = "postmark",
+        feature = "sendgrid",
+        feature = "brevo",
+        all(
+            feature = "gmail",
+            not(all(target_family = "wasm", target_os = "unknown"))
+        )
+    ))]
     fn from_env_with_ref<F>(get: &mut F, api_key_name: &'static str) -> Result<Self, MailError>
     where
         F: FnMut(&str) -> Option<String> + ?Sized,
     {
-        Self::new(api_key_name, required_var(get, api_key_name)?)
+        Self::with_field_name(api_key_name, required_var(get, api_key_name)?)
     }
 }
 
 impl_redacted_debug!(ApiKeyConfig, visible: [], secret: [api_key]);
 
+/// Resend provider configuration.
 #[cfg(feature = "resend")]
 #[derive(Clone)]
 pub struct ResendConfig {
-    pub api_key: String,
+    api_key: String,
+    base_url: Option<String>,
 }
 
 #[cfg(feature = "resend")]
 impl ResendConfig {
+    /// Create a validated Resend configuration.
+    ///
+    /// Rejects empty or whitespace-only API keys.
     pub fn new(api_key: impl Into<String>) -> Result<Self, MailError> {
         Ok(Self {
             api_key: required_value("RESEND_API_KEY", api_key.into())?,
+            base_url: None,
         })
     }
 
+    /// Override the Resend API base URL.
+    #[must_use = "with_base_url returns a modified config; chain or assign the returned value"]
+    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = Some(url.into());
+        self
+    }
+
+    /// Borrow the configured custom base URL, if set.
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
+    }
+
+    /// Load Resend configuration from process environment variables.
     pub fn from_env() -> Result<Self, MailError> {
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         {
@@ -450,6 +504,7 @@ impl ResendConfig {
         }
     }
 
+    /// Load Resend configuration from a testable environment source.
     pub fn from_env_with<F>(mut get: F) -> Result<Self, MailError>
     where
         F: FnMut(&str) -> Option<String>,
@@ -463,10 +518,18 @@ impl ResendConfig {
     {
         Self::new(required_var(get, "RESEND_API_KEY")?)
     }
+
+    fn into_mailer(self) -> providers::ResendMailer {
+        let mailer = providers::ResendMailer::new(self.api_key);
+        match self.base_url {
+            Some(base_url) => mailer.base_url(base_url),
+            None => mailer,
+        }
+    }
 }
 
 #[cfg(feature = "resend")]
-impl_redacted_debug!(ResendConfig, visible: [], secret: [api_key]);
+impl_redacted_debug!(ResendConfig, visible: [base_url], secret: [api_key]);
 
 #[cfg(all(
     feature = "smtp",
@@ -477,19 +540,21 @@ const DEFAULT_SMTP_PORT: u16 = 587;
 /// SMTP provider configuration.
 ///
 /// Defaults to implicit TLS ([`providers::TlsMode::Tls`]) on port 465 and
-/// STARTTLS ([`providers::TlsMode::StartTls`]) on all other ports. When
-/// authenticating, both `username` and `password` must be non-empty.
+/// STARTTLS ([`providers::TlsMode::StartTls`]) on all other ports, with a
+/// 30-second network timeout. When authenticating, both `username` and
+/// `password` must be non-empty and non-blank.
 #[cfg(all(
     feature = "smtp",
     not(all(target_family = "wasm", target_os = "unknown"))
 ))]
 #[derive(Clone)]
 pub struct SmtpConfig {
-    pub host: String,
-    pub port: u16,
-    pub username: Option<String>,
-    pub password: Option<String>,
-    pub tls: providers::TlsMode,
+    host: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    tls: providers::TlsMode,
+    timeout: Option<Duration>,
 }
 
 #[cfg(all(
@@ -499,8 +564,10 @@ pub struct SmtpConfig {
 impl SmtpConfig {
     /// Create SMTP configuration for the given host and port.
     ///
-    /// Selects implicit TLS ([`providers::TlsMode::Tls`]) for port 465 and
-    /// STARTTLS ([`providers::TlsMode::StartTls`]) for all other ports.
+    /// Rejects empty or whitespace-only hosts. Selects implicit TLS
+    /// ([`providers::TlsMode::Tls`]) for port 465 and STARTTLS
+    /// ([`providers::TlsMode::StartTls`]) for all other ports, with a
+    /// 30-second default timeout.
     pub fn new(host: impl Into<String>, port: u16) -> Result<Self, MailError> {
         Ok(Self {
             host: required_value("SMTP_HOST", host.into())?,
@@ -508,7 +575,63 @@ impl SmtpConfig {
             username: None,
             password: None,
             tls: providers::TlsMode::default_for_port(port),
+            timeout: Some(providers::DEFAULT_SMTP_TIMEOUT),
         })
+    }
+
+    /// Set validated SMTP authentication credentials.
+    ///
+    /// Rejects empty or whitespace-only usernames or passwords.
+    pub fn with_credentials(
+        mut self,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Result<Self, MailError> {
+        let username = username.into();
+        let password = password.into();
+        validate_smtp_credentials(Some(&username), Some(&password))?;
+        self.username = Some(username);
+        self.password = Some(password);
+        Ok(self)
+    }
+
+    /// Set the SMTP TLS mode.
+    #[must_use = "with_tls returns a modified config; chain or assign the returned value"]
+    pub fn with_tls(mut self, tls: providers::TlsMode) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    /// Set or disable the SMTP network timeout.
+    #[must_use = "with_timeout returns a modified config; chain or assign the returned value"]
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Borrow the configured SMTP hostname.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Return the configured SMTP port.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Return the configured TLS mode.
+    pub fn tls(&self) -> providers::TlsMode {
+        self.tls
+    }
+
+    /// Return the configured network timeout, or `None` when disabled.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// Return `true` when SMTP authentication credentials are configured.
+    pub fn has_credentials(&self) -> bool {
+        self.username.is_some() && self.password.is_some()
     }
 
     fn from_env_with_ref<F>(get: &mut F) -> Result<Self, MailError>
@@ -520,19 +643,23 @@ impl SmtpConfig {
         let mut config = Self::new(host, port)?;
         let username = get("SMTP_USERNAME");
         let password = get("SMTP_PASSWORD");
-        validate_smtp_credentials(username.as_deref(), password.as_deref())?;
-        config.username = username;
-        config.password = password;
+        if let Some((username, password)) =
+            validate_smtp_credentials(username.as_deref(), password.as_deref())?
+        {
+            config = config.with_credentials(username, password)?;
+        }
         config.tls = optional_smtp_tls(get, "SMTP_TLS", port)?;
         Ok(config)
     }
 
     fn into_mailer(self) -> Result<providers::SmtpMailer, MailError> {
-        let credentials =
-            validate_smtp_credentials(self.username.as_deref(), self.password.as_deref())?;
         let mut builder = providers::SmtpMailer::new(&self.host, self.port).tls(self.tls);
-        if let Some((username, password)) = credentials {
-            builder = builder.credentials(username, password);
+        builder = match self.timeout {
+            Some(timeout) => builder.timeout(timeout),
+            None => builder.no_timeout(),
+        };
+        if let (Some(username), Some(password)) = (self.username, self.password) {
+            builder = builder.credentials(&username, &password);
         }
         builder.build()
     }
@@ -544,19 +671,20 @@ impl SmtpConfig {
 ))]
 impl_redacted_debug!(
     SmtpConfig,
-    visible: [host, port, username, tls],
+    visible: [host, port, username, tls, timeout],
     secret: [password]
 );
 
+/// Mailgun provider configuration.
 #[cfg(all(
     feature = "mailgun",
     not(all(target_family = "wasm", target_os = "unknown"))
 ))]
 #[derive(Clone)]
 pub struct MailgunConfig {
-    pub api_key: String,
-    pub domain: String,
-    pub base_url: Option<String>,
+    api_key: String,
+    domain: String,
+    base_url: Option<String>,
 }
 
 #[cfg(all(
@@ -564,15 +692,46 @@ pub struct MailgunConfig {
     not(all(target_family = "wasm", target_os = "unknown"))
 ))]
 impl MailgunConfig {
+    /// Create a validated Mailgun configuration.
+    ///
+    /// Rejects empty or whitespace-only API keys or domains.
+    pub fn new(api_key: impl Into<String>, domain: impl Into<String>) -> Result<Self, MailError> {
+        Ok(Self {
+            api_key: required_value("MAILGUN_API_KEY", api_key.into())?,
+            domain: required_value("MAILGUN_DOMAIN", domain.into())?,
+            base_url: None,
+        })
+    }
+
+    /// Override the Mailgun API base URL (for example, for EU domains).
+    #[must_use = "with_base_url returns a modified config; chain or assign the returned value"]
+    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = Some(url.into());
+        self
+    }
+
+    /// Borrow the configured Mailgun sending domain.
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// Borrow the configured custom base URL, if set.
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
+    }
+
     fn from_env_with_ref<F>(get: &mut F) -> Result<Self, MailError>
     where
         F: FnMut(&str) -> Option<String> + ?Sized,
     {
-        Ok(Self {
-            api_key: required_var(get, "MAILGUN_API_KEY")?,
-            domain: required_var(get, "MAILGUN_DOMAIN")?,
-            base_url: optional_var(get, "MAILGUN_BASE_URL"),
-        })
+        let mut config = Self::new(
+            required_var(get, "MAILGUN_API_KEY")?,
+            required_var(get, "MAILGUN_DOMAIN")?,
+        )?;
+        if let Some(base_url) = optional_var(get, "MAILGUN_BASE_URL") {
+            config = config.with_base_url(base_url);
+        }
+        Ok(config)
     }
 
     fn into_mailer(self) -> providers::MailgunMailer {
@@ -594,130 +753,300 @@ impl_redacted_debug!(
     secret: [api_key]
 );
 
+/// Amazon SES provider configuration.
 #[cfg(feature = "amazon_ses")]
 #[derive(Clone)]
 pub struct AmazonSesConfig {
-    pub region: String,
-    pub access_key: String,
-    pub secret: String,
+    region: String,
+    access_key_id: String,
+    secret_access_key: String,
+    base_url: Option<String>,
 }
 
 #[cfg(feature = "amazon_ses")]
 impl AmazonSesConfig {
+    /// Create a validated Amazon SES configuration.
+    ///
+    /// Rejects empty or whitespace-only region, access key ID, or secret access key.
+    pub fn new(
+        region: impl Into<String>,
+        access_key_id: impl Into<String>,
+        secret_access_key: impl Into<String>,
+    ) -> Result<Self, MailError> {
+        Ok(Self {
+            region: required_value("AWS_REGION", region.into())?,
+            access_key_id: required_value("AWS_ACCESS_KEY_ID", access_key_id.into())?,
+            secret_access_key: required_value("AWS_SECRET_ACCESS_KEY", secret_access_key.into())?,
+            base_url: None,
+        })
+    }
+
+    /// Override the SES endpoint URL (for example, for testing or VPC endpoints).
+    #[must_use = "with_base_url returns a modified config; chain or assign the returned value"]
+    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = Some(url.into());
+        self
+    }
+
+    /// Borrow the configured AWS region.
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    /// Borrow the configured custom endpoint base URL, if set.
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
+    }
+
     fn from_env_with_ref<F>(get: &mut F) -> Result<Self, MailError>
     where
         F: FnMut(&str) -> Option<String> + ?Sized,
     {
-        Ok(Self {
-            region: required_var(get, "AWS_REGION")?,
-            access_key: required_var(get, "AWS_ACCESS_KEY_ID")?,
-            secret: required_var(get, "AWS_SECRET_ACCESS_KEY")?,
-        })
+        Self::new(
+            required_var(get, "AWS_REGION")?,
+            required_var(get, "AWS_ACCESS_KEY_ID")?,
+            required_var(get, "AWS_SECRET_ACCESS_KEY")?,
+        )
+    }
+
+    fn into_mailer(self) -> providers::AmazonSesMailer {
+        let mailer = providers::AmazonSesMailer::new(
+            self.region,
+            self.access_key_id,
+            self.secret_access_key,
+        );
+        match self.base_url {
+            Some(base_url) => mailer.host(base_url),
+            None => mailer,
+        }
     }
 }
 
 #[cfg(feature = "amazon_ses")]
 impl_redacted_debug!(
     AmazonSesConfig,
-    visible: [region],
-    secret: [access_key, secret]
+    visible: [region, base_url],
+    secret: [access_key_id, secret_access_key]
 );
 
+/// Mailtrap provider configuration.
 #[cfg(feature = "mailtrap")]
 #[derive(Clone)]
 pub struct MailtrapConfig {
-    pub api_key: String,
-    pub sandbox_inbox_id: Option<String>,
+    api_key: String,
+    sandbox_inbox_id: Option<String>,
+    base_url: Option<String>,
 }
 
 #[cfg(feature = "mailtrap")]
 impl MailtrapConfig {
+    /// Create a validated Mailtrap configuration.
+    ///
+    /// Rejects empty or whitespace-only API keys.
+    pub fn new(api_key: impl Into<String>) -> Result<Self, MailError> {
+        Ok(Self {
+            api_key: required_value("MAILTRAP_API_KEY", api_key.into())?,
+            sandbox_inbox_id: None,
+            base_url: None,
+        })
+    }
+
+    /// Configure a Mailtrap sandbox inbox ID.
+    #[must_use = "with_sandbox_inbox_id returns a modified config; chain or assign the returned value"]
+    pub fn with_sandbox_inbox_id(mut self, inbox_id: impl Into<String>) -> Self {
+        self.sandbox_inbox_id = Some(inbox_id.into());
+        self
+    }
+
+    /// Override the Mailtrap API base URL.
+    #[must_use = "with_base_url returns a modified config; chain or assign the returned value"]
+    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = Some(url.into());
+        self
+    }
+
+    /// Borrow the configured sandbox inbox ID, if set.
+    pub fn sandbox_inbox_id(&self) -> Option<&str> {
+        self.sandbox_inbox_id.as_deref()
+    }
+
+    /// Borrow the configured custom base URL, if set.
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
+    }
+
     fn from_env_with_ref<F>(get: &mut F) -> Result<Self, MailError>
     where
         F: FnMut(&str) -> Option<String> + ?Sized,
     {
-        Ok(Self {
-            api_key: required_var(get, "MAILTRAP_API_KEY")?,
-            sandbox_inbox_id: optional_var(get, "MAILTRAP_SANDBOX_INBOX_ID"),
-        })
+        let mut config = Self::new(required_var(get, "MAILTRAP_API_KEY")?)?;
+        if let Some(inbox_id) = optional_var(get, "MAILTRAP_SANDBOX_INBOX_ID") {
+            config = config.with_sandbox_inbox_id(inbox_id);
+        }
+        Ok(config)
     }
 
     fn into_mailer(self) -> providers::MailtrapMailer {
-        let mailer = providers::MailtrapMailer::new(self.api_key);
-        match self.sandbox_inbox_id {
-            Some(inbox_id) => mailer.sandbox_inbox_id(inbox_id),
-            None => mailer,
+        let mut mailer = providers::MailtrapMailer::new(self.api_key);
+        if let Some(inbox_id) = self.sandbox_inbox_id {
+            mailer = mailer.sandbox_inbox_id(inbox_id);
         }
+        if let Some(base_url) = self.base_url {
+            mailer = mailer.base_url(base_url);
+        }
+        mailer
     }
 }
 
 #[cfg(feature = "mailtrap")]
 impl_redacted_debug!(
     MailtrapConfig,
-    visible: [sandbox_inbox_id],
+    visible: [sandbox_inbox_id, base_url],
     secret: [api_key]
 );
 
+/// Mailjet provider configuration.
 #[cfg(feature = "mailjet")]
 #[derive(Clone)]
 pub struct MailjetConfig {
-    pub api_key: String,
-    pub secret_key: String,
+    api_key: String,
+    secret_key: String,
+    base_url: Option<String>,
 }
 
 #[cfg(feature = "mailjet")]
 impl MailjetConfig {
+    /// Create a validated Mailjet configuration.
+    ///
+    /// Rejects empty or whitespace-only API keys or secret keys.
+    pub fn new(
+        api_key: impl Into<String>,
+        secret_key: impl Into<String>,
+    ) -> Result<Self, MailError> {
+        Ok(Self {
+            api_key: required_value("MAILJET_API_KEY", api_key.into())?,
+            secret_key: required_value("MAILJET_SECRET_KEY", secret_key.into())?,
+            base_url: None,
+        })
+    }
+
+    /// Override the Mailjet API base URL.
+    #[must_use = "with_base_url returns a modified config; chain or assign the returned value"]
+    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = Some(url.into());
+        self
+    }
+
+    /// Borrow the configured custom base URL, if set.
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
+    }
+
     fn from_env_with_ref<F>(get: &mut F) -> Result<Self, MailError>
     where
         F: FnMut(&str) -> Option<String> + ?Sized,
     {
-        Ok(Self {
-            api_key: required_var(get, "MAILJET_API_KEY")?,
-            secret_key: required_var(get, "MAILJET_SECRET_KEY")?,
-        })
+        Self::new(
+            required_var(get, "MAILJET_API_KEY")?,
+            required_var(get, "MAILJET_SECRET_KEY")?,
+        )
+    }
+
+    fn into_mailer(self) -> providers::MailjetMailer {
+        let mailer = providers::MailjetMailer::new(self.api_key, self.secret_key);
+        match self.base_url {
+            Some(base_url) => mailer.base_url(base_url),
+            None => mailer,
+        }
     }
 }
 
 #[cfg(feature = "mailjet")]
-impl_redacted_debug!(MailjetConfig, visible: [], secret: [api_key, secret_key]);
+impl_redacted_debug!(
+    MailjetConfig,
+    visible: [base_url],
+    secret: [api_key, secret_key]
+);
 
+/// SocketLabs provider configuration.
 #[cfg(feature = "socketlabs")]
 #[derive(Clone)]
 pub struct SocketLabsConfig {
-    pub server_id: String,
-    pub api_key: String,
+    server_id: String,
+    api_key: String,
+    base_url: Option<String>,
 }
 
 #[cfg(feature = "socketlabs")]
 impl SocketLabsConfig {
+    /// Create a validated SocketLabs configuration.
+    ///
+    /// Rejects empty or whitespace-only server IDs or API keys.
+    pub fn new(
+        server_id: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Result<Self, MailError> {
+        Ok(Self {
+            server_id: required_value("SOCKETLABS_SERVER_ID", server_id.into())?,
+            api_key: required_value("SOCKETLABS_API_KEY", api_key.into())?,
+            base_url: None,
+        })
+    }
+
+    /// Override the SocketLabs API base URL.
+    #[must_use = "with_base_url returns a modified config; chain or assign the returned value"]
+    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = Some(url.into());
+        self
+    }
+
+    /// Borrow the configured SocketLabs server ID.
+    pub fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
+    /// Borrow the configured custom base URL, if set.
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
+    }
+
     fn from_env_with_ref<F>(get: &mut F) -> Result<Self, MailError>
     where
         F: FnMut(&str) -> Option<String> + ?Sized,
     {
-        Ok(Self {
-            server_id: required_var(get, "SOCKETLABS_SERVER_ID")?,
-            api_key: required_var(get, "SOCKETLABS_API_KEY")?,
-        })
+        Self::new(
+            required_var(get, "SOCKETLABS_SERVER_ID")?,
+            required_var(get, "SOCKETLABS_API_KEY")?,
+        )
+    }
+
+    fn into_mailer(self) -> providers::SocketLabsMailer {
+        let mailer = providers::SocketLabsMailer::new(self.server_id, self.api_key);
+        match self.base_url {
+            Some(base_url) => mailer.base_url(base_url),
+            None => mailer,
+        }
     }
 }
 
 #[cfg(feature = "socketlabs")]
 impl_redacted_debug!(
     SocketLabsConfig,
-    visible: [server_id],
+    visible: [server_id, base_url],
     secret: [api_key]
 );
 
+/// Proton Bridge provider configuration.
 #[cfg(all(
     feature = "protonbridge",
     not(all(target_family = "wasm", target_os = "unknown"))
 ))]
 #[derive(Clone)]
 pub struct ProtonBridgeConfig {
-    pub username: String,
-    pub password: String,
-    pub host: Option<String>,
-    pub port: Option<u16>,
+    username: String,
+    password: String,
+    host: Option<String>,
+    port: Option<u16>,
 }
 
 #[cfg(all(
@@ -725,18 +1054,63 @@ pub struct ProtonBridgeConfig {
     not(all(target_family = "wasm", target_os = "unknown"))
 ))]
 impl ProtonBridgeConfig {
+    /// Create a validated Proton Bridge configuration.
+    ///
+    /// Rejects empty or whitespace-only usernames or passwords.
+    pub fn new(
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Result<Self, MailError> {
+        Ok(Self {
+            username: required_value("PROTONBRIDGE_USERNAME", username.into())?,
+            password: required_value("PROTONBRIDGE_PASSWORD", password.into())?,
+            host: None,
+            port: None,
+        })
+    }
+
+    /// Override the Proton Bridge host (default: `127.0.0.1`).
+    #[must_use = "with_host returns a modified config; chain or assign the returned value"]
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
+        self
+    }
+
+    /// Override the Proton Bridge SMTP port (default: `1025`).
+    #[must_use = "with_port returns a modified config; chain or assign the returned value"]
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.port = Some(port);
+        self
+    }
+
+    /// Borrow the configured custom Bridge host, if set.
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
+    /// Return the configured custom Bridge port, if set.
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
     fn from_env_with_ref<F>(get: &mut F) -> Result<Self, MailError>
     where
         F: FnMut(&str) -> Option<String> + ?Sized,
     {
-        Ok(Self {
-            username: required_var(get, "PROTONBRIDGE_USERNAME")?,
-            password: required_var(get, "PROTONBRIDGE_PASSWORD")?,
-            host: optional_var(get, "PROTONBRIDGE_HOST"),
-            port: optional_var(get, "PROTONBRIDGE_PORT")
-                .map(|port| parse_port("PROTONBRIDGE_PORT", &port))
-                .transpose()?,
-        })
+        let mut config = Self::new(
+            required_var(get, "PROTONBRIDGE_USERNAME")?,
+            required_var(get, "PROTONBRIDGE_PASSWORD")?,
+        )?;
+        if let Some(host) = optional_var(get, "PROTONBRIDGE_HOST") {
+            config = config.with_host(host);
+        }
+        if let Some(port) = optional_var(get, "PROTONBRIDGE_PORT")
+            .map(|port| parse_port("PROTONBRIDGE_PORT", &port))
+            .transpose()?
+        {
+            config = config.with_port(port);
+        }
+        Ok(config)
     }
 
     fn into_mailer(self) -> Result<providers::ProtonBridgeMailer, MailError> {
@@ -761,16 +1135,28 @@ impl_redacted_debug!(
     secret: [password]
 );
 
+/// Non-secret authentication mode selected by [`JmapConfig`].
+#[cfg(feature = "jmap")]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum JmapAuthKind {
+    /// HTTP Basic authentication (username and password).
+    Basic,
+    /// HTTP Bearer token authentication (OAuth2).
+    BearerToken,
+}
+
+/// JMAP provider configuration.
 #[cfg(feature = "jmap")]
 #[derive(Debug, Clone)]
 pub struct JmapConfig {
-    pub url: String,
-    pub auth: JmapAuthConfig,
+    url: String,
+    auth: JmapAuthConfig,
 }
 
 #[cfg(feature = "jmap")]
 #[derive(Clone)]
-pub enum JmapAuthConfig {
+enum JmapAuthConfig {
     BearerToken(String),
     Basic { username: String, password: String },
 }
@@ -791,19 +1177,62 @@ impl fmt::Debug for JmapAuthConfig {
 
 #[cfg(feature = "jmap")]
 impl JmapConfig {
+    /// Create a validated JMAP configuration using HTTP Basic authentication.
+    ///
+    /// Rejects empty or whitespace-only URL, username, or password.
+    pub fn with_basic_auth(
+        url: impl Into<String>,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Result<Self, MailError> {
+        Ok(Self {
+            url: required_value("JMAP_URL", url.into())?,
+            auth: JmapAuthConfig::Basic {
+                username: required_value("JMAP_USERNAME", username.into())?,
+                password: required_value("JMAP_PASSWORD", password.into())?,
+            },
+        })
+    }
+
+    /// Create a validated JMAP configuration using HTTP Bearer token authentication.
+    ///
+    /// Rejects empty or whitespace-only URL or bearer token.
+    pub fn with_bearer_token(
+        url: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Result<Self, MailError> {
+        Ok(Self {
+            url: required_value("JMAP_URL", url.into())?,
+            auth: JmapAuthConfig::BearerToken(required_value("JMAP_BEARER_TOKEN", token.into())?),
+        })
+    }
+
+    /// Borrow the configured JMAP server or session URL.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Return the configured authentication kind without exposing credentials.
+    pub fn auth_kind(&self) -> JmapAuthKind {
+        match &self.auth {
+            JmapAuthConfig::Basic { .. } => JmapAuthKind::Basic,
+            JmapAuthConfig::BearerToken(_) => JmapAuthKind::BearerToken,
+        }
+    }
+
     fn from_env_with_ref<F>(get: &mut F) -> Result<Self, MailError>
     where
         F: FnMut(&str) -> Option<String> + ?Sized,
     {
         let url = required_var(get, "JMAP_URL")?;
-        let auth = match optional_var(get, "JMAP_BEARER_TOKEN") {
-            Some(token) => JmapAuthConfig::BearerToken(token),
-            _ => JmapAuthConfig::Basic {
-                username: required_var(get, "JMAP_USERNAME")?,
-                password: required_var(get, "JMAP_PASSWORD")?,
-            },
-        };
-        Ok(Self { url, auth })
+        match optional_var(get, "JMAP_BEARER_TOKEN") {
+            Some(token) => Self::with_bearer_token(url, token),
+            None => Self::with_basic_auth(
+                url,
+                required_var(get, "JMAP_USERNAME")?,
+                required_var(get, "JMAP_PASSWORD")?,
+            ),
+        }
     }
 
     fn into_mailer(self) -> Result<providers::JmapMailer, MailError> {
@@ -956,9 +1385,30 @@ fn optional_var<F>(get: &mut F, name: &str) -> Option<String>
 where
     F: FnMut(&str) -> Option<String> + ?Sized,
 {
-    get(name).filter(|value| !value.is_empty())
+    get(name).filter(|value| !value.trim().is_empty())
 }
 
+#[cfg(any(
+    feature = "resend",
+    feature = "unsent",
+    feature = "postmark",
+    feature = "sendgrid",
+    feature = "brevo",
+    feature = "amazon_ses",
+    feature = "mailtrap",
+    feature = "mailjet",
+    feature = "socketlabs",
+    feature = "jmap",
+    all(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        any(
+            feature = "smtp",
+            feature = "mailgun",
+            feature = "gmail",
+            feature = "protonbridge",
+        )
+    )
+))]
 fn required_var<F>(get: &mut F, name: &'static str) -> Result<String, MailError>
 where
     F: FnMut(&str) -> Option<String> + ?Sized,
@@ -967,8 +1417,10 @@ where
 }
 
 fn required_value(name: &'static str, value: String) -> Result<String, MailError> {
-    if value.is_empty() {
-        Err(MailError::Configuration(format!("{name} not set")))
+    if value.trim().is_empty() {
+        Err(MailError::Configuration(format!(
+            "{name} must not be empty"
+        )))
     } else {
         Ok(value)
     }
@@ -1007,17 +1459,17 @@ fn validate_smtp_credentials<'a>(
                 .into(),
         )),
         (Some(username), Some(password)) => {
-            if username.is_empty() && password.is_empty() {
+            if username.trim().is_empty() && password.trim().is_empty() {
                 Err(MailError::Configuration(
                     "SMTP_USERNAME and SMTP_PASSWORD are empty; set non-empty values for both SMTP_USERNAME and SMTP_PASSWORD or omit both"
                         .into(),
                 ))
-            } else if username.is_empty() {
+            } else if username.trim().is_empty() {
                 Err(MailError::Configuration(
                     "SMTP_USERNAME is empty while SMTP_PASSWORD is set; set non-empty values for both SMTP_USERNAME and SMTP_PASSWORD or omit both"
                         .into(),
                 ))
-            } else if password.is_empty() {
+            } else if password.trim().is_empty() {
                 Err(MailError::Configuration(
                     "SMTP_PASSWORD is empty while SMTP_USERNAME is set; set non-empty values for both SMTP_USERNAME and SMTP_PASSWORD or omit both"
                         .into(),

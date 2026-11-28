@@ -104,59 +104,15 @@ impl MailjetMailer {
         let recipients = email.deduplicated_recipients();
 
         let mut message = MailjetMessage {
-            from: MailjetAddress {
-                email: from.to_ascii()?,
-                name: from.name.clone().unwrap_or_default(),
-            },
+            from: mailjet_address(from)?,
             to: recipients
                 .to
                 .into_iter()
-                .map(|a| {
-                    Ok(MailjetAddress {
-                        email: a.to_ascii()?,
-                        name: a.name.clone().unwrap_or_default(),
-                    })
-                })
-                .collect::<Result<_, MailError>>()?,
-            cc: if recipients.cc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .cc
-                        .into_iter()
-                        .map(|a| {
-                            Ok(MailjetAddress {
-                                email: a.to_ascii()?,
-                                name: a.name.clone().unwrap_or_default(),
-                            })
-                        })
-                        .collect::<Result<_, MailError>>()?,
-                )
-            },
-            bcc: if recipients.bcc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .bcc
-                        .into_iter()
-                        .map(|a| {
-                            Ok(MailjetAddress {
-                                email: a.to_ascii()?,
-                                name: a.name.clone().unwrap_or_default(),
-                            })
-                        })
-                        .collect::<Result<_, MailError>>()?,
-                )
-            },
-            reply_to: match email.reply_to.first() {
-                Some(a) => Some(MailjetAddress {
-                    email: a.to_ascii()?,
-                    name: a.name.clone().unwrap_or_default(),
-                }),
-                None => None,
-            },
+                .map(mailjet_address)
+                .collect::<Result<_, _>>()?,
+            cc: super::map_optional_addresses(&recipients.cc, mailjet_address)?,
+            bcc: super::map_optional_addresses(&recipients.bcc, mailjet_address)?,
+            reply_to: email.reply_to.first().map(mailjet_address).transpose()?,
             subject: email.subject.clone(),
             text_part: email.text_body.clone(),
             html_part: email.html_body.clone(),
@@ -365,6 +321,13 @@ impl MailjetMailer {
     }
 }
 
+fn mailjet_address(addr: &crate::Address) -> Result<MailjetAddress, MailError> {
+    Ok(MailjetAddress {
+        email: addr.to_ascii()?,
+        name: addr.name.clone().unwrap_or_default(),
+    })
+}
+
 #[cfg_attr(
     all(target_family = "wasm", target_os = "unknown"),
     async_trait(?Send)
@@ -374,14 +337,14 @@ impl Mailer for MailjetMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for email in emails {
-            super::ensure_unique_header_names(&email.headers, "Mailjet")?;
+            super::ensure_unique_header_names(email.headers(), "Mailjet")?;
         }
         Ok(())
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        let message = self.build_message(email).await?;
+        let message = self.build_message(email.as_email()).await?;
         let request = MailjetRequest {
             messages: vec![message],
         };
@@ -433,7 +396,7 @@ impl Mailer for MailjetMailer {
 
         let mut messages = Vec::with_capacity(emails.len());
         for email in emails {
-            messages.push(self.build_message(email).await?);
+            messages.push(self.build_message(email.as_email()).await?);
         }
         let request = MailjetRequest { messages };
 

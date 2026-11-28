@@ -572,21 +572,10 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
         from.formatted_rfc5322_ascii()?
     );
     let recipients = email.deduplicated_recipients();
-    let to_header = recipients
-        .to
-        .iter()
-        .map(|a| a.formatted_rfc5322_ascii())
-        .collect::<Result<Vec<_>, _>>()?
-        .join(", ");
+    let to_header = super::format_rfc5322_address_list(&recipients.to)?;
     let _ = write!(&mut message, "To: {to_header}\r\n");
 
-    if !recipients.cc.is_empty() {
-        let cc_header = recipients
-            .cc
-            .iter()
-            .map(|a| a.formatted_rfc5322_ascii())
-            .collect::<Result<Vec<_>, _>>()?
-            .join(", ");
+    if let Some(cc_header) = super::format_optional_rfc5322_address_list(&recipients.cc)? {
         let _ = write!(&mut message, "Cc: {cc_header}\r\n");
     }
 
@@ -786,15 +775,16 @@ impl Mailer for AmazonSesMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for email in emails {
-            validate_ses_email(email)?;
+            validate_ses_email(email.as_email())?;
         }
         Ok(())
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        let security_token = super::option_str(email, "security_token")?;
-        let body = self.build_body(email).await?;
+        let raw = email.as_email();
+        let security_token = super::option_str(raw, "security_token")?;
+        let body = self.build_body(raw).await?;
         let date_time = Timestamp::now();
 
         let headers = self.sign_request(&body, date_time, security_token);

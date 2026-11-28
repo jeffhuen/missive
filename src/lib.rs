@@ -172,11 +172,39 @@ use parking_lot::RwLock;
 pub use address::{Address, ToAddress};
 pub use attachment::{Attachment, AttachmentType};
 pub use client::EmailClient;
-pub use config::*;
+#[cfg(feature = "amazon_ses")]
+pub use config::AmazonSesConfig;
+#[cfg(all(
+    feature = "mailgun",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
+pub use config::MailgunConfig;
+#[cfg(feature = "mailjet")]
+pub use config::MailjetConfig;
+#[cfg(feature = "mailtrap")]
+pub use config::MailtrapConfig;
+#[cfg(all(
+    feature = "protonbridge",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
+pub use config::ProtonBridgeConfig;
+#[cfg(feature = "resend")]
+pub use config::ResendConfig;
+#[cfg(all(
+    feature = "smtp",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
+pub use config::SmtpConfig;
+#[cfg(feature = "socketlabs")]
+pub use config::SocketLabsConfig;
+pub use config::{ApiKeyConfig, MailerConfig};
+#[cfg(feature = "jmap")]
+pub use config::{JmapAuthKind, JmapConfig};
 pub use email::{Email, PreparedEmail};
 pub use error::MailError;
 pub use interceptor::{Interceptor, InterceptorExt, WithInterceptor};
 pub use mailer::{DeliveryResult, Mailer};
+pub use providers::LoggerVerbosity;
 
 #[cfg(feature = "local")]
 pub use storage::{MemoryStorage, Storage, StoredEmail};
@@ -192,28 +220,6 @@ static MAILER: RwLock<Option<Arc<dyn Mailer>>> = RwLock::new(None);
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 thread_local! {
     static MAILER: RefCell<Option<Arc<dyn Mailer>>> = RefCell::new(None);
-}
-
-/// Get legacy global storage for the LocalMailer.
-///
-/// The preview UI no longer uses process-global storage. Create a
-/// [`providers::LocalMailer`], call [`providers::LocalMailer::storage`], and
-/// pass that storage to the preview server explicitly.
-///
-/// ```rust,ignore
-/// use missive::providers::LocalMailer;
-/// use missive::preview::PreviewServer;
-///
-/// let mailer = LocalMailer::new();
-/// let handle = PreviewServer::new("127.0.0.1:3025", mailer.storage())?.spawn();
-/// ```
-#[cfg(feature = "local")]
-#[deprecated(
-    since = "0.7.0",
-    note = "use LocalMailer::storage() and pass the storage to preview explicitly"
-)]
-pub fn local_storage() -> Option<Arc<MemoryStorage>> {
-    None
 }
 
 /// Get the default from address from environment.
@@ -289,16 +295,53 @@ fn configure_if_missing(mailer: Arc<dyn Mailer>) -> Arc<dyn Mailer> {
 }
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-fn set_configured_mailer(mailer: Arc<dyn Mailer>) {
+fn replace_configured_mailer(mailer: Arc<dyn Mailer>) -> Option<Arc<dyn Mailer>> {
     let mut guard = MAILER.write();
-    *guard = Some(mailer);
+    guard.replace(mailer)
 }
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+fn replace_configured_mailer(mailer: Arc<dyn Mailer>) -> Option<Arc<dyn Mailer>> {
+    MAILER.with(|slot| slot.borrow_mut().replace(mailer))
+}
+
 fn set_configured_mailer(mailer: Arc<dyn Mailer>) {
+    let replacement = mailer.provider_name();
+    if let Some(previous) = replace_configured_mailer(mailer) {
+        tracing::warn!(
+            previous = previous.provider_name(),
+            replacement = replacement,
+            "replacing already-configured global mailer"
+        );
+    }
+}
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn try_set_configured_mailer(mailer: Arc<dyn Mailer>) -> Result<(), MailError> {
+    let mut guard = MAILER.write();
+    if let Some(existing) = guard.as_ref() {
+        return Err(MailError::Configuration(format!(
+            "global mailer is already configured (provider: '{}'); call reset() first or use EmailClient for independent instances",
+            existing.provider_name()
+        )));
+    }
+    *guard = Some(mailer);
+    Ok(())
+}
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+fn try_set_configured_mailer(mailer: Arc<dyn Mailer>) -> Result<(), MailError> {
     MAILER.with(|slot| {
-        *slot.borrow_mut() = Some(mailer);
-    });
+        let mut slot = slot.borrow_mut();
+        if let Some(existing) = slot.as_ref() {
+            return Err(MailError::Configuration(format!(
+                "global mailer is already configured (provider: '{}'); call reset() first or use EmailClient for independent instances",
+                existing.provider_name()
+            )));
+        }
+        *slot = Some(mailer);
+        Ok(())
+    })
 }
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -410,7 +453,10 @@ pub async fn deliver_many(emails: &[Email]) -> Result<Vec<DeliveryResult>, MailE
 /// Manually configure the global mailer.
 ///
 /// Sets a single global mailer used by `deliver()`.
-/// Can be called multiple times - later calls replace the previous mailer.
+/// Replacing an already-configured global mailer emits a `tracing::warn!`
+/// event naming both the previous and replacement providers. Prefer
+/// [`try_configure`] to fail instead of overwriting, or [`EmailClient`] for
+/// independent mailer instances.
 ///
 /// ```rust,ignore
 /// use missive::{configure, providers::LocalMailer};
@@ -422,8 +468,29 @@ pub fn configure<M: Mailer + 'static>(mailer: M) {
 }
 
 /// Configure with an Arc'd mailer.
+///
+/// Replacing an already-configured global mailer emits a `tracing::warn!`
+/// event naming both the previous and replacement providers. Prefer
+/// [`try_configure_arc`] to fail instead of overwriting.
 pub fn configure_arc(mailer: Arc<dyn Mailer>) {
     set_configured_mailer(mailer);
+}
+
+/// Configure the global mailer only if none is currently configured.
+///
+/// Returns [`MailError::Configuration`] without modifying the existing global
+/// mailer if one is already set. Call [`reset`] first to intentionally replace
+/// it, or use [`EmailClient`] for independent instances.
+pub fn try_configure<M: Mailer + 'static>(mailer: M) -> Result<(), MailError> {
+    try_configure_arc(Arc::new(mailer))
+}
+
+/// Configure the global mailer with an `Arc<dyn Mailer>` only if none is currently configured.
+///
+/// Returns [`MailError::Configuration`] without modifying the existing global
+/// mailer if one is already set.
+pub fn try_configure_arc(mailer: Arc<dyn Mailer>) -> Result<(), MailError> {
+    try_set_configured_mailer(mailer)
 }
 
 /// Reset the global mailer (useful for tests).
@@ -530,5 +597,166 @@ mod tests {
             default_from(),
             Some(Address::with_name("Missive", "noreply@example.com"))
         );
+    }
+
+    #[test]
+    fn try_configure_and_configure_manage_global_mailer_lifecycle() {
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+
+        static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct NamedMailer(&'static str);
+
+        #[cfg_attr(
+            all(target_family = "wasm", target_os = "unknown"),
+            async_trait(?Send)
+        )]
+        #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
+        impl Mailer for NamedMailer {
+            async fn deliver_prepared(
+                &self,
+                email: &PreparedEmail,
+            ) -> Result<DeliveryResult, MailError> {
+                email.ensure_provider(self.provider_name())?;
+                Ok(DeliveryResult::new(self.0))
+            }
+
+            fn provider_name(&self) -> &'static str {
+                self.0
+            }
+        }
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                reset();
+            }
+        }
+
+        reset();
+        let _guard = ResetGuard;
+
+        assert!(mailer().is_none());
+
+        // Succeeds when unset
+        try_configure(NamedMailer("first")).unwrap();
+        assert_eq!(mailer().unwrap().provider_name(), "first");
+
+        // Fails when already set and leaves the existing mailer untouched
+        let err = try_configure(NamedMailer("second")).unwrap_err();
+        assert!(matches!(err, MailError::Configuration(ref msg) if msg.contains("first")));
+        assert_eq!(mailer().unwrap().provider_name(), "first");
+
+        let arc_err = try_configure_arc(Arc::new(NamedMailer("third"))).unwrap_err();
+        assert!(matches!(arc_err, MailError::Configuration(ref msg) if msg.contains("first")));
+        assert_eq!(mailer().unwrap().provider_name(), "first");
+
+        // configure replaces cleanly
+        configure(NamedMailer("replaced"));
+        assert_eq!(mailer().unwrap().provider_name(), "replaced");
+
+        configure_arc(Arc::new(NamedMailer("replaced_arc")));
+        assert_eq!(mailer().unwrap().provider_name(), "replaced_arc");
+
+        // After reset(), try_configure succeeds again
+        reset();
+        assert!(mailer().is_none());
+        try_configure_arc(Arc::new(NamedMailer("after_reset"))).unwrap();
+        assert_eq!(mailer().unwrap().provider_name(), "after_reset");
+    }
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    #[test]
+    fn public_types_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<Address>();
+        assert_send_sync::<Attachment>();
+        assert_send_sync::<AttachmentType>();
+        assert_send_sync::<Email>();
+        assert_send_sync::<PreparedEmail>();
+        assert_send_sync::<MailError>();
+        assert_send_sync::<DeliveryResult>();
+        assert_send_sync::<MailerConfig>();
+        assert_send_sync::<ApiKeyConfig>();
+        assert_send_sync::<providers::LoggerMailer>();
+        assert_send_sync::<LoggerVerbosity>();
+        assert_send_sync::<EmailClient<providers::LoggerMailer>>();
+        assert_send_sync::<EmailClient<Arc<dyn Mailer>>>();
+        assert_send_sync::<
+            WithInterceptor<providers::LoggerMailer, fn(Email) -> Result<Email, MailError>>,
+        >();
+
+        #[cfg(feature = "smtp")]
+        {
+            assert_send_sync::<providers::SmtpMailer>();
+            assert_send_sync::<providers::TlsMode>();
+            assert_send_sync::<SmtpConfig>();
+        }
+        #[cfg(feature = "resend")]
+        {
+            assert_send_sync::<providers::ResendMailer>();
+            assert_send_sync::<ResendConfig>();
+        }
+        #[cfg(feature = "unsent")]
+        assert_send_sync::<providers::UnsentMailer>();
+        #[cfg(feature = "postmark")]
+        assert_send_sync::<providers::PostmarkMailer>();
+        #[cfg(feature = "sendgrid")]
+        {
+            assert_send_sync::<providers::SendGridMailer>();
+            assert_send_sync::<providers::SendGridCompression>();
+        }
+        #[cfg(feature = "brevo")]
+        assert_send_sync::<providers::BrevoMailer>();
+        #[cfg(feature = "mailgun")]
+        {
+            assert_send_sync::<providers::MailgunMailer>();
+            assert_send_sync::<MailgunConfig>();
+        }
+        #[cfg(feature = "amazon_ses")]
+        {
+            assert_send_sync::<providers::AmazonSesMailer>();
+            assert_send_sync::<AmazonSesConfig>();
+        }
+        #[cfg(feature = "mailtrap")]
+        {
+            assert_send_sync::<providers::MailtrapMailer>();
+            assert_send_sync::<MailtrapConfig>();
+        }
+        #[cfg(feature = "mailjet")]
+        {
+            assert_send_sync::<providers::MailjetMailer>();
+            assert_send_sync::<MailjetConfig>();
+        }
+        #[cfg(feature = "socketlabs")]
+        {
+            assert_send_sync::<providers::SocketLabsMailer>();
+            assert_send_sync::<SocketLabsConfig>();
+        }
+        #[cfg(feature = "gmail")]
+        assert_send_sync::<providers::GmailMailer>();
+        #[cfg(feature = "protonbridge")]
+        {
+            assert_send_sync::<providers::ProtonBridgeMailer>();
+            assert_send_sync::<ProtonBridgeConfig>();
+        }
+        #[cfg(feature = "jmap")]
+        {
+            assert_send_sync::<providers::JmapMailer>();
+            assert_send_sync::<JmapConfig>();
+            assert_send_sync::<JmapAuthKind>();
+        }
+        #[cfg(feature = "local")]
+        {
+            assert_send_sync::<providers::LocalMailer>();
+            assert_send_sync::<MemoryStorage>();
+            assert_send_sync::<StoredEmail>();
+        }
     }
 }

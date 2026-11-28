@@ -584,6 +584,84 @@ impl serde::Serialize for OrderedHeaders {
     }
 }
 
+#[cfg(any(
+    feature = "amazon_ses",
+    all(
+        feature = "mailgun",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ),
+    feature = "postmark",
+    test
+))]
+fn format_rfc5322_address_list(addrs: &[&crate::Address]) -> Result<String, crate::MailError> {
+    Ok(addrs
+        .iter()
+        .map(|addr| addr.formatted_rfc5322_ascii())
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", "))
+}
+
+#[cfg(any(
+    feature = "amazon_ses",
+    all(
+        feature = "mailgun",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ),
+    feature = "postmark",
+    test
+))]
+fn format_optional_rfc5322_address_list(
+    addrs: &[&crate::Address],
+) -> Result<Option<String>, crate::MailError> {
+    if addrs.is_empty() {
+        Ok(None)
+    } else {
+        format_rfc5322_address_list(addrs).map(Some)
+    }
+}
+
+#[cfg(any(feature = "resend", feature = "unsent", test))]
+fn format_rfc5322_addresses(addrs: &[&crate::Address]) -> Result<Vec<String>, crate::MailError> {
+    addrs
+        .iter()
+        .map(|addr| addr.formatted_rfc5322_ascii())
+        .collect()
+}
+
+#[cfg(any(feature = "resend", feature = "unsent", test))]
+fn format_optional_rfc5322_addresses(
+    addrs: &[&crate::Address],
+) -> Result<Option<Vec<String>>, crate::MailError> {
+    map_optional_addresses(addrs, crate::Address::formatted_rfc5322_ascii)
+}
+
+#[cfg(any(
+    feature = "brevo",
+    feature = "jmap",
+    feature = "mailjet",
+    feature = "mailtrap",
+    feature = "resend",
+    feature = "sendgrid",
+    feature = "socketlabs",
+    feature = "unsent",
+    test
+))]
+fn map_optional_addresses<T>(
+    addrs: &[&crate::Address],
+    f: impl FnMut(&crate::Address) -> Result<T, crate::MailError>,
+) -> Result<Option<Vec<T>>, crate::MailError> {
+    if addrs.is_empty() {
+        Ok(None)
+    } else {
+        addrs
+            .iter()
+            .copied()
+            .map(f)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+}
+
 #[cfg(all(test, feature = "_http"))]
 mod tests {
     use super::{
@@ -1102,6 +1180,58 @@ mod option_and_path_tests {
         let case_err = OrderedHeaders::from_unique_headers(&case_dup, "TestProvider").unwrap_err();
         assert!(matches!(case_err, MailError::UnsupportedFeature(_)));
     }
+
+    #[test]
+    fn address_wire_helpers_format_and_preserve_empty_option_semantics() {
+        use super::{
+            format_optional_rfc5322_address_list, format_optional_rfc5322_addresses,
+            format_rfc5322_address_list, format_rfc5322_addresses, map_optional_addresses,
+        };
+        use crate::Address;
+
+        let alice = Address::with_name("Alice", "alice@example.com");
+        let idn = Address::new("user@例え.jp");
+        let both = [&alice, &idn];
+
+        assert_eq!(format_rfc5322_address_list(&[]).unwrap(), "");
+        assert_eq!(
+            format_rfc5322_address_list(&both).unwrap(),
+            "\"Alice\" <alice@example.com>, user@xn--r8jz45g.jp"
+        );
+        assert_eq!(format_optional_rfc5322_address_list(&[]).unwrap(), None);
+        assert_eq!(
+            format_optional_rfc5322_address_list(&both).unwrap(),
+            Some("\"Alice\" <alice@example.com>, user@xn--r8jz45g.jp".to_string())
+        );
+
+        assert_eq!(
+            format_rfc5322_addresses(&both).unwrap(),
+            vec![
+                "\"Alice\" <alice@example.com>".to_string(),
+                "user@xn--r8jz45g.jp".to_string(),
+            ]
+        );
+        assert_eq!(format_optional_rfc5322_addresses(&[]).unwrap(), None);
+        assert_eq!(
+            format_optional_rfc5322_addresses(&both).unwrap(),
+            Some(vec![
+                "\"Alice\" <alice@example.com>".to_string(),
+                "user@xn--r8jz45g.jp".to_string(),
+            ])
+        );
+
+        assert_eq!(
+            map_optional_addresses(&[], Address::to_ascii).unwrap(),
+            None
+        );
+        assert_eq!(
+            map_optional_addresses(&both, Address::to_ascii).unwrap(),
+            Some(vec![
+                "alice@example.com".to_string(),
+                "user@xn--r8jz45g.jp".to_string(),
+            ])
+        );
+    }
 }
 
 #[cfg(all(
@@ -1115,6 +1245,11 @@ mod lettre_mime;
     not(all(target_family = "wasm", target_os = "unknown"))
 ))]
 mod smtp;
+#[cfg(all(
+    feature = "smtp",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
+pub(crate) use smtp::DEFAULT_SMTP_TIMEOUT;
 #[cfg(all(
     feature = "smtp",
     not(all(target_family = "wasm", target_os = "unknown"))
@@ -1139,7 +1274,7 @@ pub use postmark::PostmarkMailer;
 #[cfg(feature = "sendgrid")]
 mod sendgrid;
 #[cfg(feature = "sendgrid")]
-pub use sendgrid::SendGridMailer;
+pub use sendgrid::{SendGridCompression, SendGridMailer};
 
 #[cfg(feature = "brevo")]
 mod brevo;
@@ -1210,4 +1345,4 @@ mod local;
 pub use local::LocalMailer;
 
 mod logger;
-pub use logger::LoggerMailer;
+pub use logger::{LoggerMailer, LoggerVerbosity};

@@ -9,27 +9,41 @@ use crate::email::PreparedEmail;
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
+/// Detail level emitted by [`LoggerMailer`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum LoggerVerbosity {
+    /// Log only the message ID, recipient email addresses, and subject.
+    #[default]
+    Brief,
+    /// Log full envelope metadata at info level and message bodies at debug level.
+    Full,
+}
+
 /// Logger mailer that emits tracing events for emails.
 #[must_use = "LoggerMailer configuration methods return a modified mailer; chain or assign the returned value"]
 pub struct LoggerMailer {
-    /// If true, log full email details. If false, just log recipient summary.
-    log_full: bool,
+    verbosity: LoggerVerbosity,
 }
 
 impl LoggerMailer {
-    /// Create a logger mailer with brief output (just recipients).
+    /// Create a logger mailer with brief output (just recipients and subject).
     pub fn new() -> Self {
-        Self { log_full: false }
+        Self {
+            verbosity: LoggerVerbosity::Brief,
+        }
     }
 
     /// Create a logger mailer with full email details.
     pub fn full() -> Self {
-        Self { log_full: true }
+        Self {
+            verbosity: LoggerVerbosity::Full,
+        }
     }
 
-    /// Set whether to log full email details.
-    pub fn log_full(mut self, full: bool) -> Self {
-        self.log_full = full;
+    /// Set the logging verbosity level.
+    pub fn verbosity(mut self, verbosity: LoggerVerbosity) -> Self {
+        self.verbosity = verbosity;
         self
     }
 }
@@ -50,36 +64,39 @@ impl Mailer for LoggerMailer {
         email.ensure_provider(self.provider_name())?;
         let message_id = uuid::Uuid::new_v4().to_string();
 
-        if self.log_full {
-            // Log full email details
-            tracing::info!(
-                message_id = %message_id,
-                from = ?email.from.as_ref().map(|a| a.formatted()),
-                to = ?email.to.iter().map(|a| a.formatted()).collect::<Vec<_>>(),
-                cc = ?email.cc.iter().map(|a| a.formatted()).collect::<Vec<_>>(),
-                bcc = ?email.bcc.iter().map(|a| a.formatted()).collect::<Vec<_>>(),
-                subject = %email.subject,
-                has_html = email.html_body.is_some(),
-                has_text = email.text_body.is_some(),
-                attachments = email.attachments.len(),
-                "Email logged (full)"
-            );
+        match self.verbosity {
+            LoggerVerbosity::Full => {
+                // Log full email details
+                tracing::info!(
+                    message_id = %message_id,
+                    from = ?email.from_address().map(|a| a.formatted()),
+                    to = ?email.to_addresses().iter().map(|a| a.formatted()).collect::<Vec<_>>(),
+                    cc = ?email.cc_addresses().iter().map(|a| a.formatted()).collect::<Vec<_>>(),
+                    bcc = ?email.bcc_addresses().iter().map(|a| a.formatted()).collect::<Vec<_>>(),
+                    subject = %email.subject_line(),
+                    has_html = email.html_body_content().is_some(),
+                    has_text = email.text_body_content().is_some(),
+                    attachments = email.attachments().len(),
+                    "Email logged (full)"
+                );
 
-            // Also log bodies at debug level
-            if let Some(ref text) = email.text_body {
-                tracing::debug!(body = %text, "Text body");
+                // Also log bodies at debug level
+                if let Some(text) = email.text_body_content() {
+                    tracing::debug!(body = %text, "Text body");
+                }
+                if let Some(html) = email.html_body_content() {
+                    tracing::debug!(body = %html, "HTML body");
+                }
             }
-            if let Some(ref html) = email.html_body {
-                tracing::debug!(body = %html, "HTML body");
+            LoggerVerbosity::Brief => {
+                // Brief log - just recipients
+                tracing::info!(
+                    message_id = %message_id,
+                    to = ?email.to_addresses().iter().map(|a| a.email()).collect::<Vec<_>>(),
+                    subject = %email.subject_line(),
+                    "Email logged"
+                );
             }
-        } else {
-            // Brief log - just recipients
-            tracing::info!(
-                message_id = %message_id,
-                to = ?email.to.iter().map(|a| &a.email).collect::<Vec<_>>(),
-                subject = %email.subject,
-                "Email logged"
-            );
         }
 
         Ok(DeliveryResult::new(message_id))
@@ -131,13 +148,13 @@ mod tests {
         assert!(!delivery.message_id.is_empty());
     }
 
-    #[tokio::test]
-    async fn test_logger_builder() {
-        let mailer = LoggerMailer::new().log_full(true);
-        assert!(mailer.log_full);
+    #[test]
+    fn test_logger_builder() {
+        let mailer = LoggerMailer::new().verbosity(LoggerVerbosity::Full);
+        assert_eq!(mailer.verbosity, LoggerVerbosity::Full);
 
-        let mailer = LoggerMailer::new().log_full(false);
-        assert!(!mailer.log_full);
+        let mailer = LoggerMailer::full().verbosity(LoggerVerbosity::Brief);
+        assert_eq!(mailer.verbosity, LoggerVerbosity::Brief);
     }
 
     #[test]
@@ -149,6 +166,7 @@ mod tests {
     #[test]
     fn test_default() {
         let mailer = LoggerMailer::default();
-        assert!(!mailer.log_full);
+        assert_eq!(mailer.verbosity, LoggerVerbosity::Brief);
+        assert_eq!(LoggerVerbosity::default(), LoggerVerbosity::Brief);
     }
 }

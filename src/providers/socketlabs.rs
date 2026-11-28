@@ -117,28 +117,8 @@ impl SocketLabsMailer {
                 .into_iter()
                 .map(SocketLabsAddress::from_address)
                 .collect::<Result<_, _>>()?,
-            cc: if recipients.cc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .cc
-                        .into_iter()
-                        .map(SocketLabsAddress::from_address)
-                        .collect::<Result<_, _>>()?,
-                )
-            },
-            bcc: if recipients.bcc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .bcc
-                        .into_iter()
-                        .map(SocketLabsAddress::from_address)
-                        .collect::<Result<_, _>>()?,
-                )
-            },
+            cc: super::map_optional_addresses(&recipients.cc, SocketLabsAddress::from_address)?,
+            bcc: super::map_optional_addresses(&recipients.bcc, SocketLabsAddress::from_address)?,
             subject: email.subject.clone(),
             html_body: email.html_body.clone(),
             text_body: email.text_body.clone(),
@@ -371,7 +351,7 @@ impl SocketLabsMailer {
 impl Mailer for SocketLabsMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        let message = self.build_message(email).await?;
+        let message = self.build_message(email.as_email()).await?;
         let request = self.build_request(vec![message])?;
 
         let url = format!("{}/email", self.base_url);
@@ -481,7 +461,7 @@ impl Mailer for SocketLabsMailer {
         // Build all messages
         let mut messages = Vec::with_capacity(emails.len());
         for email in emails {
-            messages.push(self.build_message(email).await?);
+            messages.push(self.build_message(email.as_email()).await?);
         }
 
         let request = self.build_request(messages)?;

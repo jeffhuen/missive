@@ -45,9 +45,42 @@
   `lettre` after custom headers and are excluded from this guarantee), while
   all other unique custom headers and raw `To`/`Cc`/`Bcc` overrides preserve
   exact insertion order.
+- **Breaking:** Removed `impl Deref<Target = Email>` from `PreparedEmail`. Read
+  fields directly through `PreparedEmail` accessors (`from_address()`,
+  `to_addresses()`, `cc_addresses()`, `bcc_addresses()`,
+  `reply_to_addresses()`, `subject_line()`, `text_body_content()`,
+  `html_body_content()`, `attachments()`, `headers()`, `header_value()`,
+  `header_values()`, `assigns()`, `private()`, `provider_options()`,
+  `all_recipients()`, `unique_recipients()`) or `as_email()`.
+- **Breaking:** Encapsulated fields on all provider configuration structs
+  (`ApiKeyConfig`, `ResendConfig`, `SmtpConfig`, `MailgunConfig`,
+  `AmazonSesConfig`, `MailtrapConfig`, `MailjetConfig`, `SocketLabsConfig`,
+  `ProtonBridgeConfig`, `JmapConfig`) behind validated constructors, builder
+  methods, and non-secret read accessors. Replaced `JmapAuthConfig` with
+  non-secret `JmapAuthKind` inspected through `JmapConfig::auth_kind()`.
+- **Breaking:** Replaced `SendGridMailer::compress(bool)` with
+  `SendGridMailer::compression(SendGridCompression)` and
+  `SendGridMailer::with_gzip()`.
+- **Breaking:** Replaced `LoggerMailer::log_full(bool)` with
+  `LoggerMailer::verbosity(LoggerVerbosity)` and changed
+  `MailerConfig::Logger { full: bool }` to
+  `MailerConfig::Logger { verbosity: LoggerVerbosity }`.
+- **Breaking:** Replaced `pub use config::*;` in `src/lib.rs` with explicit
+  feature-gated re-exports.
+- Moved internal interceptor tracking off `Email` onto `PreparedEmail` and
+  routed all `WithInterceptor` deliveries through `Mailer`'s single
+  `prepare_email` -> `deliver_prepared` / `deliver_many_prepared` pipeline.
+- Updated `missive::configure` and `missive::configure_arc` to emit a
+  `tracing::warn!` event naming both the previous and replacement providers when
+  overwriting an already-configured global mailer.
 
 ### Added
 
+- Added `missive::try_configure` and `missive::try_configure_arc` to fail with
+  `MailError::Configuration` when a global mailer is already set without
+  replacing it.
+- Added `SendGridCompression`, `LoggerVerbosity`, and `JmapAuthKind` enums, and
+  exposed direct read accessors on `PreparedEmail`.
 - Added `Email::replace_header()`, `Email::header_value()`, and
   `Email::header_values()` for case-insensitive header replacement and lookup.
 - Added an optional structured `code: Option<String>` field to
@@ -60,6 +93,9 @@
 
 ### Removed
 
+- **Breaking:** Removed the deprecated `missive::local_storage()` function.
+  Create `LocalMailer` explicitly and pass `mailer.storage()` to preview APIs
+  instead.
 - **Breaking:** Removed the `preview-axum` and `preview-actix` features along
   with `mailbox_router`, `mailbox_router_with_config`, `ActixAppState`,
   `actix_configure`, and their direct `axum`, `actix-web`, and `tower-http`

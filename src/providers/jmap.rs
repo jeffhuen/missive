@@ -487,29 +487,8 @@ impl JmapMailer {
             .map(jmap_address)
             .collect::<Result<_, _>>()?;
 
-        let cc_addrs: Option<Vec<Value>> = if recipients.cc.is_empty() {
-            None
-        } else {
-            Some(
-                recipients
-                    .cc
-                    .into_iter()
-                    .map(jmap_address)
-                    .collect::<Result<_, _>>()?,
-            )
-        };
-
-        let bcc_addrs: Option<Vec<Value>> = if recipients.bcc.is_empty() {
-            None
-        } else {
-            Some(
-                recipients
-                    .bcc
-                    .into_iter()
-                    .map(jmap_address)
-                    .collect::<Result<_, _>>()?,
-            )
-        };
+        let cc_addrs = super::map_optional_addresses(&recipients.cc, jmap_address)?;
+        let bcc_addrs = super::map_optional_addresses(&recipients.bcc, jmap_address)?;
 
         let reply_to: Option<Vec<Value>> = if email.reply_to.is_empty() {
             None
@@ -762,21 +741,22 @@ impl Mailer for JmapMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for email in emails {
-            validate_jmap_headers(email)?;
+            validate_jmap_headers(email.as_email())?;
         }
         Ok(())
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        validate_jmap_headers(email)?;
+        let raw = email.as_email();
+        validate_jmap_headers(raw)?;
         // Get session info
         let session = self.get_session().await?;
         let identity_id = self.get_identity_id(&session).await?;
         let mailbox_id = self.get_drafts_mailbox_id(&session).await?;
 
         // Build email object
-        let email_obj = self.build_email_object(email, mailbox_id).await?;
+        let email_obj = self.build_email_object(raw, mailbox_id).await?;
 
         // Build JMAP request with Email/set and EmailSubmission/set
         let request = JmapRequest {

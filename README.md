@@ -748,17 +748,17 @@ match client.deliver(email).await {
 
 ## Logger Provider
 
-Use `EMAIL_PROVIDER=logger` to only log emails without sending:
+Use `EMAIL_PROVIDER=logger` to log emails without sending:
 
 ```bash
-# Brief logging (just recipients and subject)
+# Brief logging (recipients and subject)
 EMAIL_PROVIDER=logger
 
 # Full logging (all fields, bodies at debug level)
 EMAIL_PROVIDER=logger_full
 ```
 
-Useful for staging environments or debugging.
+You can also construct `LoggerMailer` directly with `LoggerMailer::new()`, `LoggerMailer::full()`, or `LoggerMailer::new().verbosity(LoggerVerbosity::Full)`. Useful for staging environments or debugging.
 
 ## Templates
 
@@ -840,7 +840,8 @@ rationale.
 | `client.deliver_many(emails)` | Send multiple emails |
 | `deliver(&email)` | Compatibility facade using the global mailer |
 | `deliver_with(&email, &mailer)` | Compatibility helper for a specific mailer |
-| `configure(mailer)` | Set the global compatibility mailer |
+| `configure(mailer)` | Set or replace the global compatibility mailer (logs a warning on overwrite) |
+| `try_configure(mailer)` | Set the global compatibility mailer only if none is configured |
 | `is_configured()` | Check if email is properly configured |
 
 ### Email Builder

@@ -74,13 +74,24 @@ use crate::mailer::{DeliveryResult, Mailer};
 
 const SENDGRID_API_URL: &str = "https://api.sendgrid.com/v3";
 
+/// Request body compression setting for [`SendGridMailer`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SendGridCompression {
+    /// Send uncompressed JSON request bodies.
+    #[default]
+    None,
+    /// Compress JSON request bodies with gzip (`Content-Encoding: gzip`).
+    Gzip,
+}
+
 /// SendGrid API email provider.
 #[must_use = "SendGridMailer configuration methods return a modified mailer; chain or assign the returned value"]
 pub struct SendGridMailer {
     api_key: String,
     client: super::HttpClient,
     base_url: String,
-    compress: bool,
+    compression: SendGridCompression,
 }
 
 impl SendGridMailer {
@@ -90,7 +101,7 @@ impl SendGridMailer {
             api_key: api_key.into(),
             client: super::default_http_client(),
             base_url: SENDGRID_API_URL.to_string(),
-            compress: false,
+            compression: SendGridCompression::None,
         }
     }
 
@@ -100,7 +111,7 @@ impl SendGridMailer {
             api_key: api_key.into(),
             client: client.into(),
             base_url: SENDGRID_API_URL.to_string(),
-            compress: false,
+            compression: SendGridCompression::None,
         }
     }
 
@@ -110,44 +121,50 @@ impl SendGridMailer {
         self
     }
 
-    /// Enable gzip compression for requests.
-    pub fn compress(mut self, enabled: bool) -> Self {
-        self.compress = enabled;
+    /// Set request body compression.
+    pub fn compression(mut self, compression: SendGridCompression) -> Self {
+        self.compression = compression;
         self
+    }
+
+    /// Enable gzip compression for requests.
+    pub fn with_gzip(self) -> Self {
+        self.compression(SendGridCompression::Gzip)
     }
 
     async fn build_request<'a>(
         &self,
         email: &'a PreparedEmail,
     ) -> Result<SendGridRequest<'a>, MailError> {
-        let from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
+        let raw = email.as_email();
+        let from = raw.from.as_ref().ok_or(MailError::MissingField("from"))?;
 
         // Reuse personalizations validated during prepare_email when available,
         // falling back to parse_personalizations if a generic PreparedEmail::new
         // was passed directly to deliver_prepared.
         let personalizations =
             if let Some(cached) = email.provider_state::<Vec<SendGridPersonalization>>() {
-                let _ = parse_sendgrid_personalization_options(email)?;
+                let _ = parse_sendgrid_personalization_options(raw)?;
                 Cow::Borrowed(cached.as_slice())
-            } else if let Some(custom) = email.provider_options.get("personalizations") {
-                let _ = parse_sendgrid_personalization_options(email)?;
+            } else if let Some(custom) = raw.provider_options.get("personalizations") {
+                let _ = parse_sendgrid_personalization_options(raw)?;
                 Cow::Owned(parse_personalizations(custom)?)
             } else {
-                if email.to.is_empty() {
+                if raw.to.is_empty() {
                     return Err(MailError::MissingField("to"));
                 }
-                Cow::Owned(vec![self.build_personalization(email)?])
+                Cow::Owned(vec![self.build_personalization(raw)?])
             };
 
         // Build content
         let mut content = Vec::new();
-        if let Some(ref text) = email.text_body {
+        if let Some(ref text) = raw.text_body {
             content.push(SendGridContent {
                 content_type: "text/plain".to_string(),
                 value: text.clone(),
             });
         }
-        if let Some(ref html) = email.html_body {
+        if let Some(ref html) = raw.html_body {
             content.push(SendGridContent {
                 content_type: "text/html".to_string(),
                 value: html.clone(),
@@ -155,19 +172,18 @@ impl SendGridMailer {
         }
 
         // Build reply_to or reply_to_list
-        let (reply_to, reply_to_list) = if email.reply_to.len() > 1 {
+        let (reply_to, reply_to_list) = if raw.reply_to.len() > 1 {
             (
                 None,
                 Some(
-                    email
-                        .reply_to
+                    raw.reply_to
                         .iter()
                         .map(sendgrid_address)
                         .collect::<Result<_, MailError>>()?,
                 ),
             )
         } else {
-            let reply_to = email.reply_to.first().map(sendgrid_address).transpose()?;
+            let reply_to = raw.reply_to.first().map(sendgrid_address).transpose()?;
             (reply_to, None)
         };
 
@@ -176,7 +192,7 @@ impl SendGridMailer {
             from: sendgrid_address(from)?,
             reply_to,
             reply_to_list,
-            subject: email.subject.clone(),
+            subject: raw.subject.clone(),
             content: if content.is_empty() {
                 None
             } else {
@@ -195,9 +211,9 @@ impl SendGridMailer {
         };
 
         // Add attachments
-        if !email.attachments.is_empty() {
-            let mut attachments = Vec::with_capacity(email.attachments.len());
-            for a in &email.attachments {
+        if !raw.attachments.is_empty() {
+            let mut attachments = Vec::with_capacity(raw.attachments.len());
+            for a in &raw.attachments {
                 let (disposition, content_id) = match a.disposition {
                     crate::attachment::AttachmentType::Inline => {
                         // For inline attachments, use content_id if provided, else filename
@@ -220,10 +236,10 @@ impl SendGridMailer {
         }
 
         // Custom headers
-        request.headers = super::OrderedHeaders::from_unique_headers(&email.headers, "SendGrid")?;
+        request.headers = super::OrderedHeaders::from_unique_headers(&raw.headers, "SendGrid")?;
 
         // Provider-specific body options
-        let body_options = parse_sendgrid_body_options(email)?;
+        let body_options = parse_sendgrid_body_options(raw)?;
         request.template_id = body_options.template_id;
         request.categories = body_options.categories;
         request.asm = body_options.asm;
@@ -246,28 +262,8 @@ impl SendGridMailer {
                 .into_iter()
                 .map(sendgrid_address)
                 .collect::<Result<_, MailError>>()?,
-            cc: if recipients.cc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .cc
-                        .into_iter()
-                        .map(sendgrid_address)
-                        .collect::<Result<_, MailError>>()?,
-                )
-            },
-            bcc: if recipients.bcc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .bcc
-                        .into_iter()
-                        .map(sendgrid_address)
-                        .collect::<Result<_, MailError>>()?,
-                )
-            },
+            cc: super::map_optional_addresses(&recipients.cc, sendgrid_address)?,
+            bcc: super::map_optional_addresses(&recipients.bcc, sendgrid_address)?,
             from: None,
             subject: None,
             headers: None,
@@ -502,7 +498,8 @@ fn parse_sendgrid_personalization_options(
 }
 
 fn validate_sendgrid_email(email: &PreparedEmail) -> Result<(), MailError> {
-    if email.from.is_none() {
+    let raw = email.as_email();
+    if raw.from.is_none() {
         return Err(MailError::MissingField("from"));
     }
 
@@ -510,16 +507,16 @@ fn validate_sendgrid_email(email: &PreparedEmail) -> Result<(), MailError> {
         .provider_state::<Vec<SendGridPersonalization>>()
         .is_none()
     {
-        if let Some(custom) = email.provider_options.get("personalizations") {
+        if let Some(custom) = raw.provider_options.get("personalizations") {
             let _ = parse_personalizations(custom)?;
-        } else if email.to.is_empty() {
+        } else if raw.to.is_empty() {
             return Err(MailError::MissingField("to"));
         }
     }
 
-    super::ensure_unique_header_names(&email.headers, "SendGrid")?;
-    let _ = parse_sendgrid_personalization_options(email)?;
-    let _ = parse_sendgrid_body_options(email)?;
+    super::ensure_unique_header_names(&raw.headers, "SendGrid")?;
+    let _ = parse_sendgrid_personalization_options(raw)?;
+    let _ = parse_sendgrid_body_options(raw)?;
     Ok(())
 }
 
@@ -696,7 +693,7 @@ impl Mailer for SendGridMailer {
                 default_from,
                 self.provider_name(),
             )?;
-            if let Some(custom) = prepared.provider_options.get("personalizations") {
+            if let Some(custom) = prepared.provider_options().get("personalizations") {
                 let personalizations = parse_personalizations(custom)?;
                 prepared.set_provider_state(Arc::new(personalizations));
             }
@@ -720,16 +717,17 @@ impl Mailer for SendGridMailer {
 
         let url = format!("{}/mail/send", self.base_url);
         let req = self.client.post(&url).bearer_auth(&self.api_key);
-        let response = if self.compress {
-            let json_body = serde_json::to_vec(&request)?;
-            let compressed = self.compress_body(&json_body)?;
-            req.header("Content-Type", "application/json")
-                .header("Content-Encoding", "gzip")
-                .body(compressed)
-                .send()
-                .await?
-        } else {
-            req.json(&request).send().await?
+        let response = match self.compression {
+            SendGridCompression::Gzip => {
+                let json_body = serde_json::to_vec(&request)?;
+                let compressed = self.compress_body(&json_body)?;
+                req.header("Content-Type", "application/json")
+                    .header("Content-Encoding", "gzip")
+                    .body(compressed)
+                    .send()
+                    .await?
+            }
+            SendGridCompression::None => req.json(&request).send().await?,
         };
 
         let status = response.status();

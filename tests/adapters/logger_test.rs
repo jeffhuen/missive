@@ -2,7 +2,7 @@
 //!
 //! Ported from Swoosh's logger_test.exs
 
-use missive::providers::LoggerMailer;
+use missive::providers::{LoggerMailer, LoggerVerbosity};
 use missive::{Email, Mailer};
 
 // ============================================================================
@@ -86,10 +86,12 @@ async fn full_creates_working_logger() {
 }
 
 #[tokio::test]
-async fn log_full_builder_method_works() {
-    let mailer = LoggerMailer::new().log_full(true);
+async fn verbosity_builder_method_works() {
+    let full = LoggerMailer::new().verbosity(LoggerVerbosity::Full);
+    let brief = LoggerMailer::full().verbosity(LoggerVerbosity::Brief);
     let email = Email::new().from("a@b.com").to("c@d.com").subject("Test");
-    assert!(mailer.deliver(&email).await.is_ok());
+    assert!(full.deliver(&email).await.is_ok());
+    assert!(brief.deliver(&email).await.is_ok());
 }
 
 #[tokio::test]

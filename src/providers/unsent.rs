@@ -74,36 +74,12 @@ impl UnsentMailer {
 
         Ok(UnsentRequest {
             from: from.formatted_rfc5322_ascii()?,
-            to: recipients
-                .to
-                .into_iter()
-                .map(|a| a.formatted_rfc5322_ascii())
-                .collect::<Result<_, _>>()?,
+            to: super::format_rfc5322_addresses(&recipients.to)?,
             subject: email.subject.clone(),
             html: email.html_body.clone(),
             text: email.text_body.clone(),
-            cc: if recipients.cc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .cc
-                        .into_iter()
-                        .map(|a| a.formatted_rfc5322_ascii())
-                        .collect::<Result<_, _>>()?,
-                )
-            },
-            bcc: if recipients.bcc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .bcc
-                        .into_iter()
-                        .map(|a| a.formatted_rfc5322_ascii())
-                        .collect::<Result<_, _>>()?,
-                )
-            },
+            cc: super::format_optional_rfc5322_addresses(&recipients.cc)?,
+            bcc: super::format_optional_rfc5322_addresses(&recipients.bcc)?,
             reply_to: email
                 .reply_to
                 .first()
@@ -146,14 +122,14 @@ impl Mailer for UnsentMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for email in emails {
-            validate_unsent_email(email)?;
+            validate_unsent_email(email.as_email())?;
         }
         Ok(())
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        let request = self.build_request(email)?;
+        let request = self.build_request(email.as_email())?;
 
         let url = format!("{}/emails", self.base_url);
         let response = self

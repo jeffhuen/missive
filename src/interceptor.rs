@@ -16,8 +16,10 @@
 //!     });
 //! ```
 
-use async_trait::async_trait;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
 
 use crate::address::Address;
 use crate::email::{Email, PreparedEmail};
@@ -25,6 +27,45 @@ use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
 static NEXT_INTERCEPTOR_ID: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    static SKIP_APPLIED_INTERCEPTORS: RefCell<Vec<Vec<usize>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct AppliedInterceptorsGuard {
+    pushed: bool,
+}
+
+impl AppliedInterceptorsGuard {
+    fn enter(applied: &[usize]) -> Self {
+        if applied.is_empty() {
+            return Self { pushed: false };
+        }
+        SKIP_APPLIED_INTERCEPTORS.with(|stack| {
+            stack.borrow_mut().push(applied.to_vec());
+        });
+        Self { pushed: true }
+    }
+}
+
+impl Drop for AppliedInterceptorsGuard {
+    fn drop(&mut self) {
+        if self.pushed {
+            SKIP_APPLIED_INTERCEPTORS.with(|stack| {
+                stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+fn is_interceptor_skipped(id: usize) -> bool {
+    SKIP_APPLIED_INTERCEPTORS.with(|stack| {
+        stack
+            .borrow()
+            .last()
+            .is_some_and(|applied| applied.contains(&id))
+    })
+}
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[doc(hidden)]
@@ -114,6 +155,22 @@ impl<M, I> WithInterceptor<M, I> {
     fn marker_id(&self) -> usize {
         self.marker_id
     }
+
+    fn intercept_and_reprepare(&self, email: &PreparedEmail) -> Result<PreparedEmail, MailError>
+    where
+        M: Mailer,
+        I: Interceptor,
+    {
+        let intercepted = self.interceptor.intercept(email.as_email().clone())?;
+        let prior = email.applied_interceptors();
+        let mut prepared = {
+            let _guard = AppliedInterceptorsGuard::enter(prior);
+            self.inner.prepare_email(intercepted, None)?
+        };
+        prepared.extend_applied_interceptors(prior);
+        prepared.mark_interceptor_applied(self.marker_id());
+        Ok(prepared)
+    }
 }
 
 #[cfg_attr(
@@ -132,19 +189,13 @@ where
         default_from: Option<Address>,
     ) -> Result<PreparedEmail, MailError> {
         let marker_id = self.marker_id();
-        if !email.interceptor_applied(marker_id) {
+        if !is_interceptor_skipped(marker_id) {
             email = self.interceptor.intercept(email)?;
-            email.mark_interceptor_applied(marker_id);
         }
 
-        self.inner.prepare_email(email, default_from)
-    }
-
-    async fn deliver(&self, email: &Email) -> Result<DeliveryResult, MailError> {
-        // Raw delivery has not been prepared by this wrapper yet, so apply the
-        // interceptor once and let the inner mailer own preparation.
-        let email = self.interceptor.intercept(email.clone())?;
-        self.inner.deliver(&email).await
+        let mut prepared = self.inner.prepare_email(email, default_from)?;
+        prepared.mark_interceptor_applied(marker_id);
+        Ok(prepared)
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
@@ -154,31 +205,15 @@ where
             return self.inner.deliver_prepared(email).await;
         }
 
-        let marker_id = self.marker_id();
-        let mut email = self.interceptor.intercept(email.as_email().clone())?;
-        email.mark_interceptor_applied(marker_id);
-        let email = self.inner.prepare_email(email, None)?;
-        self.inner.deliver_prepared(&email).await
-    }
-
-    async fn deliver_many(&self, emails: &[Email]) -> Result<Vec<DeliveryResult>, MailError> {
-        // Raw batch delivery mirrors deliver(): intercept once before handing
-        // the unprepared emails to the inner mailer's pipeline.
-        let intercepted: Result<Vec<Email>, MailError> = emails
-            .iter()
-            .map(|e| self.interceptor.intercept(e.clone()))
-            .collect();
-        self.inner.deliver_many(&intercepted?).await
+        let prepared = self.intercept_and_reprepare(email)?;
+        self.inner.deliver_prepared(&prepared).await
     }
 
     async fn deliver_many_prepared(
         &self,
         emails: &[PreparedEmail],
     ) -> Result<Vec<DeliveryResult>, MailError> {
-        let provider = self.inner.provider_name();
-        for email in emails {
-            email.ensure_provider(provider)?;
-        }
+        PreparedEmail::ensure_all_for_provider(emails, self.inner.provider_name())?;
 
         let marker_id = self.marker_id();
         if emails
@@ -195,9 +230,7 @@ where
                     return Ok(email.clone());
                 }
 
-                let mut email = self.interceptor.intercept(email.as_email().clone())?;
-                email.mark_interceptor_applied(marker_id);
-                self.inner.prepare_email(email, None)
+                self.intercept_and_reprepare(email)
             })
             .collect::<Result<Vec<_>, MailError>>()?;
 
@@ -475,5 +508,300 @@ mod tests {
         deliver_mailer.deliver_prepared(&prepared).await.unwrap();
 
         assert_eq!(recorder.subjects(), vec!["HiAB"]);
+    }
+
+    #[tokio::test]
+    async fn direct_deliver_and_deliver_many_apply_stacked_interceptors_outer_to_inner_once() {
+        let recorder = RecordingMailer::default();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let inner_calls = Arc::clone(&calls);
+        let outer_calls = Arc::clone(&calls);
+        let mailer = recorder
+            .clone()
+            .with_interceptor(move |email: Email| {
+                inner_calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push("inner");
+                let subject = format!("{}I", email.subject_line());
+                Ok(email.subject(subject))
+            })
+            .with_interceptor(move |email: Email| {
+                outer_calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push("outer");
+                let subject = format!("{}O", email.subject_line());
+                Ok(email.subject(subject))
+            });
+
+        let one = Email::new()
+            .from("sender@example.com")
+            .to("one@example.com")
+            .subject("A");
+        mailer.deliver(&one).await.unwrap();
+
+        let batch = [
+            Email::new()
+                .from("sender@example.com")
+                .to("two@example.com")
+                .subject("B"),
+            Email::new()
+                .from("sender@example.com")
+                .to("three@example.com")
+                .subject("C"),
+        ];
+        mailer.deliver_many(&batch).await.unwrap();
+
+        assert_eq!(recorder.subjects(), vec!["AOI", "BOI", "COI"]);
+        assert_eq!(
+            *calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec!["outer", "inner", "outer", "inner", "outer", "inner"]
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_prepared_with_inner_prepared_email_runs_outer_without_rerunning_inner() {
+        let recorder = RecordingMailer::default();
+        let inner_mailer = recorder.clone().with_interceptor(|email: Email| {
+            let subject = format!("{}I", email.subject_line());
+            Ok(email.subject(subject))
+        });
+        let outer_mailer = inner_mailer.clone().with_interceptor(|email: Email| {
+            let subject = format!("{}O", email.subject_line());
+            Ok(email.subject(subject))
+        });
+
+        let email = Email::new()
+            .from("sender@example.com")
+            .to("recipient@example.com")
+            .subject("Hi");
+        let inner_prepared = inner_mailer.prepare_email(email, None).unwrap();
+
+        outer_mailer
+            .deliver_prepared(&inner_prepared)
+            .await
+            .unwrap();
+
+        assert_eq!(recorder.subjects(), vec!["HiIO"]);
+    }
+
+    #[tokio::test]
+    async fn deliver_many_prepared_handles_mixed_outer_inner_and_external_emails() {
+        let recorder = RecordingMailer::default();
+        let inner_mailer = recorder.clone().with_interceptor(|email: Email| {
+            let subject = format!("{}I", email.subject_line());
+            Ok(email.subject(subject))
+        });
+        let outer_mailer = inner_mailer.clone().with_interceptor(|email: Email| {
+            let subject = format!("{}O", email.subject_line());
+            Ok(email.subject(subject))
+        });
+
+        let make_email = |subject: &str| {
+            Email::new()
+                .from("sender@example.com")
+                .to("recipient@example.com")
+                .subject(subject)
+        };
+
+        let outer_prepared = outer_mailer.prepare_email(make_email("A"), None).unwrap();
+        let inner_prepared = inner_mailer.prepare_email(make_email("B"), None).unwrap();
+        let external_prepared = PreparedEmail::new(make_email("C")).unwrap();
+
+        outer_mailer
+            .deliver_many_prepared(&[outer_prepared, inner_prepared, external_prepared])
+            .await
+            .unwrap();
+
+        assert_eq!(recorder.subjects(), vec!["AOI", "BIO", "COI"]);
+    }
+
+    #[tokio::test]
+    async fn stacked_deliver_prepared_with_external_email_runs_outer_to_inner_once() {
+        let recorder = RecordingMailer::default();
+        let mailer = recorder
+            .clone()
+            .with_interceptor(|email: Email| {
+                let subject = format!("{}I", email.subject_line());
+                Ok(email.subject(subject))
+            })
+            .with_interceptor(|email: Email| {
+                let subject = format!("{}O", email.subject_line());
+                Ok(email.subject(subject))
+            });
+        let external = PreparedEmail::new(
+            Email::new()
+                .from("sender@example.com")
+                .to("recipient@example.com")
+                .subject("Hi"),
+        )
+        .unwrap();
+
+        mailer.deliver_prepared(&external).await.unwrap();
+
+        assert_eq!(recorder.subjects(), vec!["HiOI"]);
+    }
+
+    #[tokio::test]
+    async fn with_interceptor_forwards_all_mailer_methods() {
+        #[derive(Clone, Default)]
+        struct SpyMailer {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            fail_validate_batch: bool,
+            fail_validate_config: bool,
+        }
+
+        impl SpyMailer {
+            fn record(&self, event: &'static str) {
+                self.events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event);
+            }
+
+            fn events(&self) -> Vec<&'static str> {
+                self.events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }
+        }
+
+        #[cfg_attr(
+            all(target_family = "wasm", target_os = "unknown"),
+            async_trait(?Send)
+        )]
+        #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
+        impl Mailer for SpyMailer {
+            fn prepare_email(
+                &self,
+                email: Email,
+                default_from: Option<Address>,
+            ) -> Result<PreparedEmail, MailError> {
+                self.record("prepare_email");
+                PreparedEmail::with_default_from(email, default_from)
+            }
+
+            async fn deliver_prepared(
+                &self,
+                email: &PreparedEmail,
+            ) -> Result<DeliveryResult, MailError> {
+                email.ensure_provider(self.provider_name())?;
+                self.record("deliver_prepared");
+                Ok(DeliveryResult::new(email.subject_line()))
+            }
+
+            fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+                PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+                self.record("validate_batch");
+                if self.fail_validate_batch {
+                    Err(MailError::UnsupportedFeature("batch rejected".into()))
+                } else {
+                    Ok(())
+                }
+            }
+
+            async fn deliver_many_prepared(
+                &self,
+                emails: &[PreparedEmail],
+            ) -> Result<Vec<DeliveryResult>, MailError> {
+                PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+                self.validate_batch(emails)?;
+                self.record("deliver_many_prepared");
+                Ok(emails
+                    .iter()
+                    .map(|email| DeliveryResult::new(email.subject_line()))
+                    .collect())
+            }
+
+            fn provider_name(&self) -> &'static str {
+                "spy"
+            }
+
+            fn validate_config(&self) -> Result<(), MailError> {
+                self.record("validate_config");
+                if self.fail_validate_config {
+                    Err(MailError::Configuration("bad spy config".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let spy = SpyMailer::default();
+        let wrapped = spy.clone().with_interceptor(|email: Email| {
+            let subject = format!("{}+i", email.subject_line());
+            Ok(email.subject(subject))
+        });
+
+        assert_eq!(wrapped.provider_name(), "spy");
+        assert!(wrapped.validate_config().is_ok());
+
+        let raw = Email::new()
+            .from("sender@example.com")
+            .to("recipient@example.com")
+            .subject("Msg");
+
+        let prepared = wrapped.prepare_email(raw.clone(), None).unwrap();
+        assert_eq!(prepared.subject_line(), "Msg+i");
+        assert!(wrapped
+            .validate_batch(std::slice::from_ref(&prepared))
+            .is_ok());
+
+        let delivered = wrapped.deliver(&raw).await.unwrap();
+        assert_eq!(delivered.message_id, "Msg+i");
+
+        let delivered_prepared = wrapped.deliver_prepared(&prepared).await.unwrap();
+        assert_eq!(delivered_prepared.message_id, "Msg+i");
+
+        let delivered_many = wrapped
+            .deliver_many(std::slice::from_ref(&raw))
+            .await
+            .unwrap();
+        assert_eq!(delivered_many.len(), 1);
+        assert_eq!(delivered_many[0].message_id, "Msg+i");
+
+        let delivered_many_prepared = wrapped
+            .deliver_many_prepared(std::slice::from_ref(&prepared))
+            .await
+            .unwrap();
+        assert_eq!(delivered_many_prepared.len(), 1);
+        assert_eq!(delivered_many_prepared[0].message_id, "Msg+i");
+
+        assert_eq!(
+            spy.events(),
+            vec![
+                "validate_config",
+                "prepare_email",
+                "validate_batch",
+                "prepare_email",
+                "deliver_prepared",
+                "deliver_prepared",
+                "prepare_email",
+                "validate_batch",
+                "deliver_many_prepared",
+                "validate_batch",
+                "deliver_many_prepared",
+            ]
+        );
+
+        let failing = SpyMailer {
+            events: Arc::new(Mutex::new(Vec::new())),
+            fail_validate_batch: true,
+            fail_validate_config: true,
+        }
+        .with_interceptor(Ok);
+
+        assert!(matches!(
+            failing.validate_config(),
+            Err(MailError::Configuration(_))
+        ));
+        assert!(matches!(
+            failing.validate_batch(std::slice::from_ref(&prepared)),
+            Err(MailError::UnsupportedFeature(_))
+        ));
     }
 }

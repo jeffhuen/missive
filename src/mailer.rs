@@ -164,7 +164,7 @@ pub trait Mailer: MailerThreadSafety {
     /// ```ignore
     /// fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
     ///     for email in emails {
-    ///         if !email.attachments.is_empty() {
+    ///         if !email.attachments().is_empty() {
     ///             return Err(MailError::UnsupportedFeature(
     ///                 "attachments not supported in batch sends".into()
     ///             ));
@@ -321,5 +321,179 @@ impl<T: Mailer + ?Sized> Mailer for Arc<T> {
 
     fn validate_config(&self) -> Result<(), MailError> {
         (**self).validate_config()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+
+    use super::{DeliveryResult, Mailer};
+    use crate::address::Address;
+    use crate::email::{Email, PreparedEmail};
+    use crate::error::MailError;
+
+    #[derive(Clone, Default)]
+    struct ForwardingSpy {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl ForwardingSpy {
+        fn record(&self, call: &'static str) {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(call);
+        }
+
+        fn take_calls(&self) -> Vec<&'static str> {
+            std::mem::take(
+                &mut *self
+                    .calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        }
+    }
+
+    #[cfg_attr(
+        all(target_family = "wasm", target_os = "unknown"),
+        async_trait(?Send)
+    )]
+    #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
+    impl Mailer for ForwardingSpy {
+        fn prepare_email(
+            &self,
+            email: Email,
+            default_from: Option<Address>,
+        ) -> Result<PreparedEmail, MailError> {
+            self.record("prepare_email");
+            PreparedEmail::with_default_from(email, default_from)
+        }
+
+        async fn deliver(&self, email: &Email) -> Result<DeliveryResult, MailError> {
+            self.record("deliver");
+            let prepared = PreparedEmail::new(email.clone())?;
+            Ok(DeliveryResult::new(prepared.subject_line()))
+        }
+
+        async fn deliver_prepared(
+            &self,
+            email: &PreparedEmail,
+        ) -> Result<DeliveryResult, MailError> {
+            email.ensure_provider(self.provider_name())?;
+            self.record("deliver_prepared");
+            Ok(DeliveryResult::new(email.subject_line()))
+        }
+
+        fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+            PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+            self.record("validate_batch");
+            Ok(())
+        }
+
+        async fn deliver_many(&self, emails: &[Email]) -> Result<Vec<DeliveryResult>, MailError> {
+            self.record("deliver_many");
+            emails
+                .iter()
+                .map(|email| {
+                    let prepared = PreparedEmail::new(email.clone())?;
+                    Ok(DeliveryResult::new(prepared.subject_line()))
+                })
+                .collect()
+        }
+
+        async fn deliver_many_prepared(
+            &self,
+            emails: &[PreparedEmail],
+        ) -> Result<Vec<DeliveryResult>, MailError> {
+            PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+            self.record("deliver_many_prepared");
+            Ok(emails
+                .iter()
+                .map(|email| DeliveryResult::new(email.subject_line()))
+                .collect())
+        }
+
+        fn provider_name(&self) -> &'static str {
+            self.record("provider_name");
+            "forwarding_spy"
+        }
+
+        fn validate_config(&self) -> Result<(), MailError> {
+            self.record("validate_config");
+            Ok(())
+        }
+    }
+
+    async fn exercise_wrapper<M: Mailer>(wrapper: M, spy: &ForwardingSpy) {
+        let raw = Email::new()
+            .from("sender@example.com")
+            .to("recipient@example.com")
+            .subject("Forward");
+
+        let prepared = wrapper.prepare_email(raw.clone(), None).unwrap();
+        assert_eq!(wrapper.deliver(&raw).await.unwrap().message_id, "Forward");
+        assert_eq!(
+            wrapper
+                .deliver_prepared(&prepared)
+                .await
+                .unwrap()
+                .message_id,
+            "Forward"
+        );
+        wrapper
+            .validate_batch(std::slice::from_ref(&prepared))
+            .unwrap();
+        assert_eq!(
+            wrapper
+                .deliver_many(std::slice::from_ref(&raw))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            wrapper
+                .deliver_many_prepared(std::slice::from_ref(&prepared))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(wrapper.provider_name(), "forwarding_spy");
+        wrapper.validate_config().unwrap();
+
+        assert_eq!(
+            spy.take_calls(),
+            vec![
+                "prepare_email",
+                "deliver",
+                "provider_name",
+                "deliver_prepared",
+                "provider_name",
+                "validate_batch",
+                "deliver_many",
+                "provider_name",
+                "deliver_many_prepared",
+                "provider_name",
+                "validate_config",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reference_and_arc_wrappers_forward_all_mailer_methods() {
+        let spy = ForwardingSpy::default();
+        let spy_ref: &ForwardingSpy = &spy;
+        exercise_wrapper(spy_ref, &spy).await;
+
+        let arc_concrete: Arc<ForwardingSpy> = Arc::new(spy.clone());
+        exercise_wrapper(arc_concrete, &spy).await;
+
+        let arc_dyn: Arc<dyn Mailer> = Arc::new(spy.clone());
+        exercise_wrapper(arc_dyn, &spy).await;
     }
 }

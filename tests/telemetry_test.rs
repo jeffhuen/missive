@@ -1,11 +1,14 @@
 #![cfg(feature = "local")]
 
-use missive::providers::LocalMailer;
-use missive::{configure, deliver, deliver_with, reset, Email};
+use missive::providers::{LocalMailer, LoggerMailer};
+use missive::{configure, deliver, deliver_with, mailer, reset, try_configure, Email, MailError};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
+
+static GLOBAL_MAILER_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 
 #[derive(Clone, Debug)]
 struct CapturedTelemetry {
@@ -89,6 +92,10 @@ impl Drop for ResetGlobalMailer {
 
 #[tokio::test(flavor = "current_thread")]
 async fn delivery_spans_do_not_record_recipient_or_subject() {
+    let _global_lock = GLOBAL_MAILER_LOCK.lock().await;
+    reset();
+    let _reset = ResetGlobalMailer;
+
     let subscriber = CapturingSubscriber::default();
     let spans = Arc::clone(&subscriber.spans);
     let events = Arc::clone(&subscriber.events);
@@ -104,7 +111,6 @@ async fn delivery_spans_do_not_record_recipient_or_subject() {
 
     deliver_with(&email, &mailer).await.unwrap();
     configure(LocalMailer::new());
-    let _reset = ResetGlobalMailer;
     deliver(&email).await.unwrap();
 
     let spans = spans.lock().unwrap();
@@ -183,6 +189,53 @@ async fn delivery_spans_do_not_record_recipient_or_subject() {
         })
         .collect();
     assert_eq!(delivery_events.len(), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn configure_overwrite_emits_warning_and_try_configure_preserves_existing() {
+    let _global_lock = GLOBAL_MAILER_LOCK.lock().await;
+    reset();
+    let _reset = ResetGlobalMailer;
+
+    let subscriber = CapturingSubscriber::default();
+    let events = Arc::clone(&subscriber.events);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    try_configure(LocalMailer::new()).unwrap();
+    assert_eq!(mailer().unwrap().provider_name(), "local");
+
+    let err = try_configure(LoggerMailer::new()).unwrap_err();
+    assert!(matches!(err, MailError::Configuration(_)));
+    assert_eq!(mailer().unwrap().provider_name(), "local");
+    assert!(events
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|event| event.level != Some(Level::WARN)));
+
+    configure(LoggerMailer::new());
+    assert_eq!(mailer().unwrap().provider_name(), "logger");
+
+    let warnings: Vec<CapturedTelemetry> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.level == Some(Level::WARN))
+        .cloned()
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    let rendered = warnings[0]
+        .fields
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(rendered.contains("previous=\"local\""), "{rendered}");
+    assert!(rendered.contains("replacement=\"logger\""), "{rendered}");
+    assert!(
+        rendered.contains("replacing already-configured global mailer"),
+        "{rendered}"
+    );
 }
 
 #[cfg(feature = "metrics")]

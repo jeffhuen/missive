@@ -99,14 +99,14 @@ impl Mailer for GmailMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for email in emails {
-            validate_headers(email, BccHeader::Keep)?;
+            validate_headers(email.as_email(), BccHeader::Keep)?;
         }
         Ok(())
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        let message = build_message(email, BccHeader::Keep).await?;
+        let message = build_message(email.as_email(), BccHeader::Keep).await?;
 
         // Convert lettre Message to RFC 2822 bytes
         let raw_message = message.formatted();

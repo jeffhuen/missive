@@ -40,7 +40,7 @@ use crate::mailer::{DeliveryResult, Mailer};
 use super::lettre_mime::{build_message, validate_headers, BccHeader};
 
 /// Default network timeout for SMTP delivery (connect, TLS, auth, and DATA).
-const DEFAULT_SMTP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_SMTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Best-effort timeout for sending QUIT after the server accepts DATA with 250.
 const SMTP_QUIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -129,14 +129,14 @@ impl Mailer for SmtpMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for email in emails {
-            validate_headers(email, BccHeader::Strip)?;
+            validate_headers(email.as_email(), BccHeader::Strip)?;
         }
         Ok(())
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        let message = build_message(email, BccHeader::Strip).await?;
+        let message = build_message(email.as_email(), BccHeader::Strip).await?;
         let envelope = message.envelope();
         let formatted = message.formatted();
 

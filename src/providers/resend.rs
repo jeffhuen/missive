@@ -179,11 +179,7 @@ impl ResendMailer {
 
         let mut request = ResendRequest {
             from: from.formatted_rfc5322_ascii()?,
-            to: recipients
-                .to
-                .into_iter()
-                .map(|a| a.formatted_rfc5322_ascii())
-                .collect::<Result<_, _>>()?,
+            to: super::format_rfc5322_addresses(&recipients.to)?,
             subject: if email.subject.is_empty() {
                 None
             } else {
@@ -191,28 +187,8 @@ impl ResendMailer {
             },
             html: email.html_body.clone(),
             text: email.text_body.clone(),
-            cc: if recipients.cc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .cc
-                        .into_iter()
-                        .map(|a| a.formatted_rfc5322_ascii())
-                        .collect::<Result<_, _>>()?,
-                )
-            },
-            bcc: if recipients.bcc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .bcc
-                        .into_iter()
-                        .map(|a| a.formatted_rfc5322_ascii())
-                        .collect::<Result<_, _>>()?,
-                )
-            },
+            cc: super::format_optional_rfc5322_addresses(&recipients.cc)?,
+            bcc: super::format_optional_rfc5322_addresses(&recipients.bcc)?,
             reply_to: email
                 .reply_to
                 .first()
@@ -303,8 +279,9 @@ fn parse_resend_template(
 impl Mailer for ResendMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        let idempotency_key = super::option_str(email, "idempotency_key")?;
-        let request = self.build_request(email).await?;
+        let raw = email.as_email();
+        let idempotency_key = super::option_str(raw, "idempotency_key")?;
+        let request = self.build_request(raw).await?;
 
         let url = format!("{}/emails", self.base_url);
         let mut req = self.client.post(&url).bearer_auth(&self.api_key);
@@ -338,11 +315,12 @@ impl Mailer for ResendMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for (i, email) in emails.iter().enumerate() {
-            super::ensure_unique_header_names(&email.headers, "Resend")?;
-            let _ = super::option_name_value_list(email, "tags")?;
-            let scheduled_at = super::option_str(email, "scheduled_at")?;
-            let _ = parse_resend_template(email)?;
-            let _ = super::option_str(email, "idempotency_key")?;
+            let raw = email.as_email();
+            super::ensure_unique_header_names(&raw.headers, "Resend")?;
+            let _ = super::option_name_value_list(raw, "tags")?;
+            let scheduled_at = super::option_str(raw, "scheduled_at")?;
+            let _ = parse_resend_template(raw)?;
+            let _ = super::option_str(raw, "idempotency_key")?;
 
             if scheduled_at.is_some() {
                 return Err(MailError::UnsupportedFeature(format!(
@@ -350,7 +328,7 @@ impl Mailer for ResendMailer {
                     i + 1
                 )));
             }
-            if !email.attachments.is_empty() {
+            if !raw.attachments.is_empty() {
                 return Err(MailError::UnsupportedFeature(format!(
                     "attachments are not supported in Resend batch sends (email {})",
                     i + 1
@@ -374,8 +352,9 @@ impl Mailer for ResendMailer {
         // Build requests and validate provider option types on every batch email
         let mut requests = Vec::with_capacity(emails.len());
         for email in emails {
-            let _ = super::option_str(email, "idempotency_key")?;
-            requests.push(self.build_request(email).await?);
+            let raw = email.as_email();
+            let _ = super::option_str(raw, "idempotency_key")?;
+            requests.push(self.build_request(raw).await?);
         }
 
         let url = format!("{}/emails/batch", self.base_url);

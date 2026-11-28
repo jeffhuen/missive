@@ -113,28 +113,8 @@ impl BrevoMailer {
                 .into_iter()
                 .map(prepare_recipient)
                 .collect::<Result<_, _>>()?,
-            cc: if recipients.cc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .cc
-                        .into_iter()
-                        .map(prepare_recipient)
-                        .collect::<Result<_, _>>()?,
-                )
-            },
-            bcc: if recipients.bcc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .bcc
-                        .into_iter()
-                        .map(prepare_recipient)
-                        .collect::<Result<_, _>>()?,
-                )
-            },
+            cc: super::map_optional_addresses(&recipients.cc, prepare_recipient)?,
+            bcc: super::map_optional_addresses(&recipients.bcc, prepare_recipient)?,
             reply_to: email.reply_to.first().map(prepare_recipient).transpose()?,
             subject: if email.subject.is_empty() {
                 None
@@ -245,14 +225,14 @@ impl Mailer for BrevoMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for email in emails {
-            super::ensure_unique_header_names(&email.headers, "Brevo")?;
+            super::ensure_unique_header_names(email.headers(), "Brevo")?;
         }
         Ok(())
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        let request = self.build_request(email).await?;
+        let request = self.build_request(email.as_email()).await?;
         let url = format!("{}{}", self.base_url, BREVO_API_ENDPOINT);
 
         let response = self
@@ -292,7 +272,7 @@ impl Mailer for BrevoMailer {
             return Ok(vec![]);
         }
 
-        let first_email = &emails[0];
+        let first_email = emails[0].as_email();
         let first_from = first_email
             .from
             .as_ref()
@@ -309,6 +289,7 @@ impl Mailer for BrevoMailer {
         // Validate provider options and reject unsupported per-email overrides on
         // emails 2..N before attachment I/O or network requests.
         for (idx, email) in emails.iter().enumerate().skip(1) {
+            let email = email.as_email();
             let email_from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
             let email_sender_id = super::option_i64(email, "sender_id")?;
             let email_tags = super::option_string_list(email, "tags")?;
@@ -371,7 +352,7 @@ impl Mailer for BrevoMailer {
         // If first email has no subject but template_id, that's fine
         if first_email.subject.is_empty() && first_template_id.is_none() {
             // Check if any email has a subject
-            if !emails.iter().any(|e| !e.subject.is_empty()) {
+            if !emails.iter().any(|e| !e.subject_line().is_empty()) {
                 return Err(MailError::MissingField("subject"));
             }
         }
@@ -448,28 +429,8 @@ fn prepare_message_version(email: &Email) -> Result<BrevoMessageVersion, MailErr
             .into_iter()
             .map(prepare_recipient)
             .collect::<Result<_, _>>()?,
-        cc: if recipients.cc.is_empty() {
-            None
-        } else {
-            Some(
-                recipients
-                    .cc
-                    .into_iter()
-                    .map(prepare_recipient)
-                    .collect::<Result<_, _>>()?,
-            )
-        },
-        bcc: if recipients.bcc.is_empty() {
-            None
-        } else {
-            Some(
-                recipients
-                    .bcc
-                    .into_iter()
-                    .map(prepare_recipient)
-                    .collect::<Result<_, _>>()?,
-            )
-        },
+        cc: super::map_optional_addresses(&recipients.cc, prepare_recipient)?,
+        bcc: super::map_optional_addresses(&recipients.bcc, prepare_recipient)?,
         reply_to: email.reply_to.first().map(prepare_recipient).transpose()?,
         subject: if email.subject.is_empty() {
             None

@@ -137,7 +137,7 @@ let mailer = ResendMailer::new(api_key)
     .with_interceptor(AddTenantFooter);
 ```
 
-All interceptors run before delivery. The email passes through each one.
+All interceptors run once per email in outer-to-inner order before delivery across `EmailClient::deliver`, `EmailClient::deliver_many`, `Mailer::deliver`, `Mailer::deliver_many`, `Mailer::deliver_prepared`, and `Mailer::deliver_many_prepared`.
 
 ## Best Practices
 
@@ -164,9 +164,9 @@ Each interceptor should do one thing and not depend on other interceptors. If yo
 })
 ```
 
-### Don't rely on execution order
+### Keep order-sensitive rules in one interceptor
 
-Interceptors are independent transformations. The library does not guarantee a specific execution order. If your logic requires ordering, it should be in a single interceptor:
+Chained interceptors run in outer-to-inner order (the last `.with_interceptor(...)` added runs first, followed by inner layers, before the underlying mailer prepares and sends the email). Even with that predictable order, putting coupled rules in a single interceptor keeps behavior clearer:
 
 ```rust
 // Bad: order-dependent logic split across interceptors

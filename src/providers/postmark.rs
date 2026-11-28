@@ -120,12 +120,7 @@ impl PostmarkMailer {
 
         let mut request = PostmarkRequest {
             from: from.formatted_rfc5322_ascii()?,
-            to: recipients
-                .to
-                .into_iter()
-                .map(|a| a.formatted_rfc5322_ascii())
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", "),
+            to: super::format_rfc5322_address_list(&recipients.to)?,
             subject: if email.subject.is_empty() {
                 None
             } else {
@@ -133,30 +128,8 @@ impl PostmarkMailer {
             },
             html_body: email.html_body.clone(),
             text_body: email.text_body.clone(),
-            cc: if recipients.cc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .cc
-                        .into_iter()
-                        .map(|a| a.formatted_rfc5322_ascii())
-                        .collect::<Result<Vec<_>, _>>()?
-                        .join(", "),
-                )
-            },
-            bcc: if recipients.bcc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .bcc
-                        .into_iter()
-                        .map(|a| a.formatted_rfc5322_ascii())
-                        .collect::<Result<Vec<_>, _>>()?
-                        .join(", "),
-                )
-            },
+            cc: super::format_optional_rfc5322_address_list(&recipients.cc)?,
+            bcc: super::format_optional_rfc5322_address_list(&recipients.bcc)?,
             reply_to: email
                 .reply_to
                 .first()
@@ -322,10 +295,11 @@ fn parse_metadata(email: &Email) -> Result<Option<serde_json::Map<String, Value>
 impl Mailer for PostmarkMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        let request = self.build_request(email).await?;
+        let raw = email.as_email();
+        let request = self.build_request(raw).await?;
 
         // Use template endpoint if template_id or template_alias is set
-        let url = if Self::is_template_email(email) {
+        let url = if Self::is_template_email(raw) {
             format!("{}/email/withTemplate", self.base_url)
         } else {
             format!("{}/email", self.base_url)
@@ -365,7 +339,7 @@ impl Mailer for PostmarkMailer {
         // Build requests
         let mut requests = Vec::with_capacity(emails.len());
         for email in emails {
-            requests.push(self.build_request(email).await?);
+            requests.push(self.build_request(email.as_email()).await?);
         }
 
         // Use appropriate batch endpoint

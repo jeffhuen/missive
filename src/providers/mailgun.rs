@@ -121,15 +121,7 @@ impl MailgunMailer {
 
         // Required fields
         form = form.text("from", from.formatted_rfc5322_ascii()?);
-        form = form.text(
-            "to",
-            recipients
-                .to
-                .into_iter()
-                .map(|a| a.formatted_rfc5322_ascii())
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", "),
-        );
+        form = form.text("to", super::format_rfc5322_address_list(&recipients.to)?);
         form = form.text("subject", email.subject.clone());
 
         // Optional body content
@@ -141,27 +133,11 @@ impl MailgunMailer {
         }
 
         // CC/BCC
-        if !recipients.cc.is_empty() {
-            form = form.text(
-                "cc",
-                recipients
-                    .cc
-                    .into_iter()
-                    .map(|a| a.formatted_rfc5322_ascii())
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join(", "),
-            );
+        if let Some(cc) = super::format_optional_rfc5322_address_list(&recipients.cc)? {
+            form = form.text("cc", cc);
         }
-        if !recipients.bcc.is_empty() {
-            form = form.text(
-                "bcc",
-                recipients
-                    .bcc
-                    .into_iter()
-                    .map(|a| a.formatted_rfc5322_ascii())
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join(", "),
-            );
+        if let Some(bcc) = super::format_optional_rfc5322_address_list(&recipients.bcc)? {
+            form = form.text("bcc", bcc);
         }
 
         // Reply-To (Mailgun uses h:Reply-To header)
@@ -327,7 +303,7 @@ impl Mailer for MailgunMailer {
         }
         let _ = self.messages_url()?;
         for email in emails {
-            validate_mailgun_email(email)?;
+            validate_mailgun_email(email.as_email())?;
         }
         Ok(())
     }
@@ -335,7 +311,7 @@ impl Mailer for MailgunMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
         let url = self.messages_url()?;
-        let form = self.build_form(email).await?;
+        let form = self.build_form(email.as_email()).await?;
 
         let response = self
             .client

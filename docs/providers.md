@@ -95,6 +95,20 @@ provider features that do not have typed helpers yet.
 |----------|----------|-------------|
 | `SENDGRID_API_KEY` | Yes | Your SendGrid API key |
 
+**Programmatic Configuration:**
+
+```rust
+use missive::providers::{SendGridCompression, SendGridMailer};
+
+let mailer = SendGridMailer::new("SG.your-api-key");
+
+// Enable gzip request compression:
+let compressed = SendGridMailer::new("SG.your-api-key").with_gzip();
+// Or select explicitly:
+let explicit = SendGridMailer::new("SG.your-api-key")
+    .compression(SendGridCompression::Gzip);
+```
+
 **Provider Options:**
 
 ```rust
@@ -739,8 +753,9 @@ Logs emails to console via tracing. No storage - emails are not retained.
 | `logger_full` | Full: all fields, bodies at debug level |
 
 ```rust
-use missive::providers::LoggerMailer;
+use missive::providers::{LoggerMailer, LoggerVerbosity};
 
-let mailer = LoggerMailer::new();       // Brief
-let mailer = LoggerMailer::full();      // Full details
+let mailer = LoggerMailer::new();                                  // Brief
+let mailer = LoggerMailer::full();                                 // Full details
+let mailer = LoggerMailer::new().verbosity(LoggerVerbosity::Full); // Explicit verbosity
 ```

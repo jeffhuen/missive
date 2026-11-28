@@ -1284,3 +1284,53 @@ async fn deliver_and_batch_reject_duplicate_headers_before_http() {
         assert!(matches!(err_prepared, MailError::UnsupportedFeature(_)));
     }
 }
+
+#[tokio::test]
+async fn compression_with_gzip_and_explicit_enum_sets_content_encoding_header() {
+    use missive::providers::SendGridCompression;
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/mail/send"))
+        .and(header("Content-Type", "application/json"))
+        .and(header("Content-Encoding", "gzip"))
+        .respond_with(success_response())
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let with_gzip = SendGridMailer::new("SG.test-api-key")
+        .base_url(server.uri())
+        .with_gzip();
+    with_gzip.deliver(&valid_email()).await.unwrap();
+
+    let explicit_gzip = SendGridMailer::new("SG.test-api-key")
+        .base_url(server.uri())
+        .compression(SendGridCompression::Gzip);
+    explicit_gzip.deliver(&valid_email()).await.unwrap();
+
+    let uncompressed_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mail/send"))
+        .and(header("Content-Type", "application/json"))
+        .and(body_json(json!({
+            "from": {"email": "tony.stark@example.com"},
+            "personalizations": [{"to": [{"email": "steve.rogers@example.com"}]}],
+            "content": [
+                {"type": "text/plain", "value": "Hello"},
+                {"type": "text/html", "value": "<h1>Hello</h1>"}
+            ],
+            "subject": "Hello, Avengers!"
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&uncompressed_server)
+        .await;
+
+    let disabled = SendGridMailer::new("SG.test-api-key")
+        .base_url(uncompressed_server.uri())
+        .with_gzip()
+        .compression(SendGridCompression::None);
+    disabled.deliver(&valid_email()).await.unwrap();
+}

@@ -125,52 +125,14 @@ impl MailtrapMailer {
         let recipients = email.deduplicated_recipients();
 
         let mut request = MailtrapRequest {
-            from: MailtrapEmailItem {
-                email: from.to_ascii()?,
-                name: from.name.clone(),
-            },
+            from: mailtrap_address(from)?,
             to: recipients
                 .to
                 .into_iter()
-                .map(|a| {
-                    Ok(MailtrapEmailItem {
-                        email: a.to_ascii()?,
-                        name: a.name.clone(),
-                    })
-                })
-                .collect::<Result<_, MailError>>()?,
-            cc: if recipients.cc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .cc
-                        .into_iter()
-                        .map(|a| {
-                            Ok(MailtrapEmailItem {
-                                email: a.to_ascii()?,
-                                name: a.name.clone(),
-                            })
-                        })
-                        .collect::<Result<_, MailError>>()?,
-                )
-            },
-            bcc: if recipients.bcc.is_empty() {
-                None
-            } else {
-                Some(
-                    recipients
-                        .bcc
-                        .into_iter()
-                        .map(|a| {
-                            Ok(MailtrapEmailItem {
-                                email: a.to_ascii()?,
-                                name: a.name.clone(),
-                            })
-                        })
-                        .collect::<Result<_, MailError>>()?,
-                )
-            },
+                .map(mailtrap_address)
+                .collect::<Result<_, _>>()?,
+            cc: super::map_optional_addresses(&recipients.cc, mailtrap_address)?,
+            bcc: super::map_optional_addresses(&recipients.bcc, mailtrap_address)?,
             subject: email.subject.clone(),
             text: email.text_body.clone(),
             html: email.html_body.clone(),
@@ -219,6 +181,13 @@ impl MailtrapMailer {
     }
 }
 
+fn mailtrap_address(addr: &crate::Address) -> Result<MailtrapEmailItem, MailError> {
+    Ok(MailtrapEmailItem {
+        email: addr.to_ascii()?,
+        name: addr.name.clone(),
+    })
+}
+
 fn validate_mailtrap_email(email: &Email) -> Result<(), MailError> {
     if email.from.is_none() {
         return Err(MailError::MissingField("from"));
@@ -245,7 +214,7 @@ impl Mailer for MailtrapMailer {
         }
         let _ = self.prepare_url()?;
         for email in emails {
-            validate_mailtrap_email(email)?;
+            validate_mailtrap_email(email.as_email())?;
         }
         Ok(())
     }
@@ -253,7 +222,7 @@ impl Mailer for MailtrapMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
         let url = self.prepare_url()?;
-        let request = self.build_request(email).await?;
+        let request = self.build_request(email.as_email()).await?;
 
         let response = self
             .client
