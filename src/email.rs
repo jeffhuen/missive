@@ -123,13 +123,25 @@ impl PreparedEmail {
         self.email
     }
 
+    /// Return the owning provider name when this email was prepared with
+    /// provider-specific relaxed invariants, or `None` when it passed shared
+    /// cross-provider validation.
+    pub fn provider_scope(&self) -> Option<&'static str> {
+        self.provider_scope
+    }
+
     /// Ensure this prepared email is allowed to be delivered by `provider`.
     ///
     /// Emails prepared with provider-specific relaxed invariants (such as
     /// SendGrid custom personalizations without top-level `to`, or Brevo's
     /// `"TEMPLATE"` sender sentinel) are scoped to that provider and rejected
     /// by all other providers.
-    pub(crate) fn ensure_provider(&self, provider: &'static str) -> Result<(), MailError> {
+    ///
+    /// Custom [`Mailer`](crate::Mailer) implementations should call
+    /// `email.ensure_provider(self.provider_name())?` at the start of
+    /// [`deliver_prepared`](crate::Mailer::deliver_prepared) and any overridden
+    /// [`deliver_many_prepared`](crate::Mailer::deliver_many_prepared).
+    pub fn ensure_provider(&self, provider: &'static str) -> Result<(), MailError> {
         if let Some(expected) = self.provider_scope {
             if expected != provider {
                 return Err(MailError::BuildError(format!(
@@ -205,6 +217,7 @@ impl Serialize for PreparedEmail {
         }
 
         #[derive(Serialize)]
+        #[serde(rename = "PreparedEmail")]
         struct RawPreparedEmail<'a> {
             email: &'a Email,
         }
@@ -219,6 +232,7 @@ impl<'de> Deserialize<'de> for PreparedEmail {
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(rename = "PreparedEmail")]
         struct RawPreparedEmail {
             email: Email,
         }
@@ -938,5 +952,199 @@ mod tests {
         assert!(unscoped.ensure_provider("local").is_ok());
         assert!(unscoped.ensure_provider("sendgrid").is_ok());
         assert!(unscoped.ensure_provider("brevo").is_ok());
+    }
+
+    #[test]
+    fn test_prepared_email_serde_preserves_struct_name() {
+        struct CaptureStructName(Option<&'static str>);
+
+        #[derive(Debug)]
+        struct CaptureError(String);
+        impl std::fmt::Display for CaptureError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for CaptureError {}
+        impl serde::ser::Error for CaptureError {
+            fn custom<T: std::fmt::Display>(msg: T) -> Self {
+                Self(msg.to_string())
+            }
+        }
+        impl serde::de::Error for CaptureError {
+            fn custom<T: std::fmt::Display>(msg: T) -> Self {
+                Self(msg.to_string())
+            }
+        }
+
+        impl serde::Serializer for &mut CaptureStructName {
+            type Ok = ();
+            type Error = CaptureError;
+            type SerializeSeq = serde::ser::Impossible<(), CaptureError>;
+            type SerializeTuple = serde::ser::Impossible<(), CaptureError>;
+            type SerializeTupleStruct = serde::ser::Impossible<(), CaptureError>;
+            type SerializeTupleVariant = serde::ser::Impossible<(), CaptureError>;
+            type SerializeMap = serde::ser::Impossible<(), CaptureError>;
+            type SerializeStruct = serde::ser::Impossible<(), CaptureError>;
+            type SerializeStructVariant = serde::ser::Impossible<(), CaptureError>;
+
+            fn serialize_struct(
+                self,
+                name: &'static str,
+                _len: usize,
+            ) -> Result<Self::SerializeStruct, Self::Error> {
+                self.0 = Some(name);
+                Err(CaptureError("captured".into()))
+            }
+
+            fn serialize_bool(self, _: bool) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_i8(self, _: i8) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_i16(self, _: i16) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_i32(self, _: i32) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_i64(self, _: i64) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_u8(self, _: u8) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_u16(self, _: u16) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_u32(self, _: u32) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_u64(self, _: u64) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_f32(self, _: f32) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_f64(self, _: f64) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_char(self, _: char) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_str(self, _: &str) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_bytes(self, _: &[u8]) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_none(self) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_unit(self) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_unit_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+            ) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_tuple_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleStruct, CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_tuple_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleVariant, CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, CaptureError> {
+                unimplemented!()
+            }
+            fn serialize_struct_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStructVariant, CaptureError> {
+                unimplemented!()
+            }
+        }
+
+        impl<'de> serde::Deserializer<'de> for &mut CaptureStructName {
+            type Error = CaptureError;
+
+            fn deserialize_struct<V: serde::de::Visitor<'de>>(
+                self,
+                name: &'static str,
+                _fields: &'static [&'static str],
+                _visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                self.0 = Some(name);
+                Err(CaptureError("captured".into()))
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map enum identifier ignored_any
+            }
+
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                _: V,
+            ) -> Result<V::Value, Self::Error> {
+                unimplemented!()
+            }
+        }
+
+        let valid = PreparedEmail::new(base_valid_email()).unwrap();
+        let mut ser_capture = CaptureStructName(None);
+        let _ = valid.serialize(&mut ser_capture);
+        assert_eq!(ser_capture.0, Some("PreparedEmail"));
+
+        let mut de_capture = CaptureStructName(None);
+        let _ = PreparedEmail::deserialize(&mut de_capture);
+        assert_eq!(de_capture.0, Some("PreparedEmail"));
     }
 }

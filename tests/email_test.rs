@@ -498,3 +498,91 @@ async fn local_mailer_rejects_invalid_addresses_and_header_injection() {
 
     assert_eq!(mailer.email_count(), 0);
 }
+
+#[cfg(all(feature = "brevo", feature = "sendgrid"))]
+#[tokio::test]
+async fn custom_external_mailer_enforces_prepared_email_provider_scope() {
+    use async_trait::async_trait;
+    use missive::providers::{BrevoMailer, SendGridMailer};
+    use missive::{DeliveryResult, MailError, Mailer, PreparedEmail};
+    use serde_json::json;
+
+    struct CustomMailer;
+
+    #[async_trait]
+    impl Mailer for CustomMailer {
+        async fn deliver_prepared(
+            &self,
+            email: &PreparedEmail,
+        ) -> Result<DeliveryResult, MailError> {
+            email.ensure_provider(self.provider_name())?;
+            Ok(DeliveryResult::new("custom-ok"))
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "custom"
+        }
+    }
+
+    let custom = CustomMailer;
+
+    // Standard unscoped PreparedEmail is accepted
+    let standard = PreparedEmail::new(
+        Email::new()
+            .from("sender@example.com")
+            .to("recipient@example.com")
+            .subject("Standard"),
+    )
+    .unwrap();
+    assert_eq!(standard.provider_scope(), None);
+    assert!(custom.deliver_prepared(&standard).await.is_ok());
+
+    // Brevo TEMPLATE-scoped PreparedEmail is rejected on direct and batch dispatch
+    let brevo = BrevoMailer::new("test-key");
+    let brevo_prepared = brevo
+        .prepare_email(
+            Email::new()
+                .from(("", "TEMPLATE"))
+                .to("recipient@example.com")
+                .provider_option("template_id", 1),
+            None,
+        )
+        .unwrap();
+    assert_eq!(brevo_prepared.provider_scope(), Some("brevo"));
+    assert!(matches!(
+        custom.deliver_prepared(&brevo_prepared).await,
+        Err(MailError::BuildError(msg)) if msg.contains("brevo") && msg.contains("custom")
+    ));
+    assert!(matches!(
+        custom
+            .deliver_many_prepared(std::slice::from_ref(&brevo_prepared))
+            .await,
+        Err(MailError::BuildError(msg)) if msg.contains("brevo") && msg.contains("custom")
+    ));
+
+    // SendGrid personalization-only PreparedEmail is rejected on direct and batch dispatch
+    let sendgrid = SendGridMailer::new("SG.test-key");
+    let sg_prepared = sendgrid
+        .prepare_email(
+            Email::new()
+                .from("sender@example.com")
+                .subject("Custom")
+                .provider_option(
+                    "personalizations",
+                    json!([{"to": [{"email": "recipient@example.com"}]}]),
+                ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(sg_prepared.provider_scope(), Some("sendgrid"));
+    assert!(matches!(
+        custom.deliver_prepared(&sg_prepared).await,
+        Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("custom")
+    ));
+    assert!(matches!(
+        custom
+            .deliver_many_prepared(std::slice::from_ref(&sg_prepared))
+            .await,
+        Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("custom")
+    ));
+}

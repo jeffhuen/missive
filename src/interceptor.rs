@@ -318,6 +318,7 @@ mod tests {
             &self,
             email: &PreparedEmail,
         ) -> Result<DeliveryResult, MailError> {
+            email.ensure_provider(self.provider_name())?;
             self.subjects
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

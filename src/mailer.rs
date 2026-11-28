@@ -143,7 +143,13 @@ pub trait Mailer: MailerThreadSafety {
         self.deliver_prepared(&email).await
     }
 
-    /// Send an email that has passed Missive's shared validation.
+    /// Send an email that has passed Missive's shared or provider-specific validation.
+    ///
+    /// Because callers may construct a provider-scoped [`PreparedEmail`] via
+    /// another adapter's [`prepare_email`](Self::prepare_email) and invoke
+    /// `deliver_prepared` directly, custom `Mailer` implementations MUST call
+    /// `email.ensure_provider(self.provider_name())?` before reading or sending
+    /// the message.
     ///
     /// Returns the message ID on success.
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError>;
@@ -191,9 +197,12 @@ pub trait Mailer: MailerThreadSafety {
 
     /// Send multiple already-prepared emails.
     ///
-    /// Default implementation calls `validate_batch()` first, then
+    /// Default implementation calls `validate_batch()` first (which enforces
+    /// [`PreparedEmail::ensure_provider`] on every email), then calls
     /// `deliver_prepared()` for each email.
-    /// Providers with batch APIs can override for better performance.
+    /// Providers overriding `deliver_many_prepared` MUST enforce
+    /// `email.ensure_provider(self.provider_name())?` on every email (or call
+    /// `self.validate_batch(emails)?`).
     async fn deliver_many_prepared(
         &self,
         emails: &[PreparedEmail],
