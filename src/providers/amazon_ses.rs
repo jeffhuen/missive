@@ -51,13 +51,15 @@
 //!     .provider_option("security_token", temporary_session_token);
 //! ```
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
 use async_trait::async_trait;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use reqwest::Client;
 use sha2::{Digest, Sha256};
-use std::fmt::{Arguments, Write as _};
 
 use crate::address::{encode_rfc2047_phrase, validate_header_component};
 use crate::email::{Email, PreparedEmail};
@@ -374,14 +376,8 @@ fn validate_header_name(name: &str) -> Result<(), MailError> {
 fn push_header(message: &mut String, name: &str, value: &str) -> Result<(), MailError> {
     validate_header_name(name)?;
     let value = encoded_header_value(name, value)?;
-    push_fmt(message, format_args!("{name}: {value}\r\n"));
+    let _ = write!(message, "{name}: {value}\r\n");
     Ok(())
-}
-
-fn push_fmt(message: &mut String, args: Arguments<'_>) {
-    message
-        .write_fmt(args)
-        .expect("writing MIME text to String cannot fail");
 }
 
 fn quoted_parameter(value: &str) -> Result<String, MailError> {
@@ -423,11 +419,21 @@ fn push_wrapped_base64(message: &mut String, encoded: &str) {
     }
 
     for chunk in encoded.as_bytes().chunks(76) {
-        for byte in chunk {
-            message.push(char::from(*byte));
-        }
+        // The base64 encoder emits ASCII, so this borrows the chunk without allocation.
+        message.push_str(&String::from_utf8_lossy(chunk));
         message.push_str("\r\n");
     }
+}
+
+fn push_text_body(message: &mut String, kind: &str, body: &str) {
+    let _ = write!(
+        message,
+        "Content-Type: text/{kind}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    );
+    push_wrapped_base64(
+        message,
+        &base64::engine::general_purpose::STANDARD.encode(body.as_bytes()),
+    );
 }
 
 async fn push_inline_attachments(
@@ -436,12 +442,9 @@ async fn push_inline_attachments(
     email: &Email,
 ) -> Result<(), MailError> {
     for attachment in email.attachments.iter().filter(|a| a.is_inline()) {
-        push_fmt(message, format_args!("--{}\r\n", related_boundary));
+        let _ = write!(message, "--{related_boundary}\r\n");
         validate_header_component("attachment content type", &attachment.content_type)?;
-        push_fmt(
-            message,
-            format_args!("Content-Type: {}\r\n", attachment.content_type),
-        );
+        let _ = write!(message, "Content-Type: {}\r\n", attachment.content_type);
         message.push_str("Content-Transfer-Encoding: base64\r\n");
         message.push_str(&content_disposition("inline", &attachment.filename)?);
         if let Some(ref cid) = attachment.content_id {
@@ -451,7 +454,7 @@ async fn push_inline_attachments(
         push_wrapped_base64(message, &attachment.base64_data_async().await?);
     }
 
-    push_fmt(message, format_args!("--{}--\r\n", related_boundary));
+    let _ = write!(message, "--{related_boundary}--\r\n");
 
     Ok(())
 }
@@ -465,15 +468,13 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
     }
 
     let mut message = String::new();
-    let boundary = format!(
-        "----=_Part_{}",
-        uuid::Uuid::new_v4().to_string().replace("-", "")
-    );
+    let boundary = format!("----=_Part_{}", uuid::Uuid::new_v4().simple());
 
     // Headers
-    push_fmt(
+    let _ = write!(
         &mut message,
-        format_args!("From: {}\r\n", from.formatted_rfc5322_ascii()?),
+        "From: {}\r\n",
+        from.formatted_rfc5322_ascii()?
     );
     let to_header = email
         .to
@@ -481,7 +482,7 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
         .map(|a| a.formatted_rfc5322_ascii())
         .collect::<Result<Vec<_>, _>>()?
         .join(", ");
-    push_fmt(&mut message, format_args!("To: {to_header}\r\n"));
+    let _ = write!(&mut message, "To: {to_header}\r\n");
 
     if !email.cc.is_empty() {
         let cc_header = email
@@ -490,7 +491,7 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
             .map(|a| a.formatted_rfc5322_ascii())
             .collect::<Result<Vec<_>, _>>()?
             .join(", ");
-        push_fmt(&mut message, format_args!("Cc: {cc_header}\r\n"));
+        let _ = write!(&mut message, "Cc: {cc_header}\r\n");
     }
 
     // BCC is NOT included in headers (that's the point of BCC)
@@ -498,9 +499,10 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
     // SES handles this via the raw message destinations
 
     if let Some(reply_to) = email.reply_to.first() {
-        push_fmt(
+        let _ = write!(
             &mut message,
-            format_args!("Reply-To: {}\r\n", reply_to.formatted_rfc5322_ascii()?),
+            "Reply-To: {}\r\n",
+            reply_to.formatted_rfc5322_ascii()?
         );
     }
 
@@ -523,193 +525,135 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
         match (text_body, html_body) {
             (Some(text), Some(html)) => {
                 // Multipart/alternative
-                push_fmt(
+                let _ = write!(
                     &mut message,
-                    format_args!(
-                        "Content-Type: multipart/alternative; boundary=\"{}\"\r\n\r\n",
-                        boundary
-                    ),
+                    "Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n"
                 );
 
                 // Text part
-                push_fmt(&mut message, format_args!("--{}\r\n", boundary));
-                message.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-                message.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
-                message.push_str(text);
-                message.push_str("\r\n");
+                let _ = write!(&mut message, "--{boundary}\r\n");
+                push_text_body(&mut message, "plain", text);
 
                 // HTML part
-                push_fmt(&mut message, format_args!("--{}\r\n", boundary));
-                message.push_str("Content-Type: text/html; charset=utf-8\r\n");
-                message.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
-                message.push_str(html);
-                message.push_str("\r\n");
+                let _ = write!(&mut message, "--{boundary}\r\n");
+                push_text_body(&mut message, "html", html);
 
-                push_fmt(&mut message, format_args!("--{}--\r\n", boundary));
+                let _ = write!(&mut message, "--{boundary}--\r\n");
             }
             (None, Some(html)) => {
-                message.push_str("Content-Type: text/html; charset=utf-8\r\n");
-                message.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
-                message.push_str(html);
+                push_text_body(&mut message, "html", html);
             }
             (Some(text), None) => {
-                message.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-                message.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
-                message.push_str(text);
+                push_text_body(&mut message, "plain", text);
             }
             (None, None) => {
-                message.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
+                push_text_body(&mut message, "plain", "");
             }
         }
     } else {
         // Complex case: with attachments
-        let mixed_boundary = format!(
-            "----=_Mixed_{}",
-            uuid::Uuid::new_v4().to_string().replace("-", "")
-        );
-        let alt_boundary = format!(
-            "----=_Alt_{}",
-            uuid::Uuid::new_v4().to_string().replace("-", "")
-        );
-        let related_boundary = format!(
-            "----=_Related_{}",
-            uuid::Uuid::new_v4().to_string().replace("-", "")
-        );
+        let mixed_boundary = format!("----=_Mixed_{}", uuid::Uuid::new_v4().simple());
+        let alt_boundary = format!("----=_Alt_{}", uuid::Uuid::new_v4().simple());
+        let related_boundary = format!("----=_Related_{}", uuid::Uuid::new_v4().simple());
 
-        push_fmt(
+        let _ = write!(
             &mut message,
-            format_args!(
-                "Content-Type: multipart/mixed; boundary=\"{}\"\r\n\r\n",
-                mixed_boundary
-            ),
+            "Content-Type: multipart/mixed; boundary=\"{mixed_boundary}\"\r\n\r\n"
         );
 
         // Body part
-        push_fmt(&mut message, format_args!("--{}\r\n", mixed_boundary));
+        let _ = write!(&mut message, "--{mixed_boundary}\r\n");
 
         match (text_body, html_body) {
             (Some(text), Some(html)) if has_inline => {
                 // Use multipart/related for inline attachments
-                push_fmt(
+                let _ = write!(
                     &mut message,
-                    format_args!(
-                        "Content-Type: multipart/related; boundary=\"{}\"\r\n\r\n",
-                        related_boundary
-                    ),
+                    "Content-Type: multipart/related; boundary=\"{related_boundary}\"\r\n\r\n"
                 );
 
-                push_fmt(&mut message, format_args!("--{}\r\n", related_boundary));
+                let _ = write!(&mut message, "--{related_boundary}\r\n");
 
                 // Multipart/alternative inside related
-                push_fmt(
+                let _ = write!(
                     &mut message,
-                    format_args!(
-                        "Content-Type: multipart/alternative; boundary=\"{}\"\r\n\r\n",
-                        alt_boundary
-                    ),
+                    "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
                 );
 
-                push_fmt(&mut message, format_args!("--{}\r\n", alt_boundary));
-                message.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
-                message.push_str(text);
-                message.push_str("\r\n");
+                let _ = write!(&mut message, "--{alt_boundary}\r\n");
+                push_text_body(&mut message, "plain", text);
 
-                push_fmt(&mut message, format_args!("--{}\r\n", alt_boundary));
-                message.push_str("Content-Type: text/html; charset=utf-8\r\n\r\n");
-                message.push_str(html);
-                message.push_str("\r\n");
+                let _ = write!(&mut message, "--{alt_boundary}\r\n");
+                push_text_body(&mut message, "html", html);
 
-                push_fmt(&mut message, format_args!("--{}--\r\n", alt_boundary));
+                let _ = write!(&mut message, "--{alt_boundary}--\r\n");
                 push_inline_attachments(&mut message, &related_boundary, email).await?;
             }
             (None, Some(html)) if has_inline => {
                 // Use multipart/related for inline attachments
-                push_fmt(
+                let _ = write!(
                     &mut message,
-                    format_args!(
-                        "Content-Type: multipart/related; boundary=\"{}\"\r\n\r\n",
-                        related_boundary
-                    ),
+                    "Content-Type: multipart/related; boundary=\"{related_boundary}\"\r\n\r\n"
                 );
 
-                push_fmt(&mut message, format_args!("--{}\r\n", related_boundary));
-                message.push_str("Content-Type: text/html; charset=utf-8\r\n\r\n");
-                message.push_str(html);
-                message.push_str("\r\n");
+                let _ = write!(&mut message, "--{related_boundary}\r\n");
+                push_text_body(&mut message, "html", html);
                 push_inline_attachments(&mut message, &related_boundary, email).await?;
             }
             (Some(text), None) if has_inline => {
-                push_fmt(
+                let _ = write!(
                     &mut message,
-                    format_args!(
-                        "Content-Type: multipart/related; boundary=\"{}\"\r\n\r\n",
-                        related_boundary
-                    ),
+                    "Content-Type: multipart/related; boundary=\"{related_boundary}\"\r\n\r\n"
                 );
 
-                push_fmt(&mut message, format_args!("--{}\r\n", related_boundary));
-                message.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
-                message.push_str(text);
-                message.push_str("\r\n");
+                let _ = write!(&mut message, "--{related_boundary}\r\n");
+                push_text_body(&mut message, "plain", text);
                 push_inline_attachments(&mut message, &related_boundary, email).await?;
             }
             (None, None) if has_inline => {
-                push_fmt(
+                let _ = write!(
                     &mut message,
-                    format_args!(
-                        "Content-Type: multipart/related; boundary=\"{}\"\r\n\r\n",
-                        related_boundary
-                    ),
+                    "Content-Type: multipart/related; boundary=\"{related_boundary}\"\r\n\r\n"
                 );
 
-                push_fmt(&mut message, format_args!("--{}\r\n", related_boundary));
-                message.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
+                let _ = write!(&mut message, "--{related_boundary}\r\n");
+                push_text_body(&mut message, "plain", "");
                 push_inline_attachments(&mut message, &related_boundary, email).await?;
             }
             (Some(text), Some(html)) => {
                 // Multipart/alternative
-                push_fmt(
+                let _ = write!(
                     &mut message,
-                    format_args!(
-                        "Content-Type: multipart/alternative; boundary=\"{}\"\r\n\r\n",
-                        alt_boundary
-                    ),
+                    "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
                 );
 
-                push_fmt(&mut message, format_args!("--{}\r\n", alt_boundary));
-                message.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
-                message.push_str(text);
-                message.push_str("\r\n");
+                let _ = write!(&mut message, "--{alt_boundary}\r\n");
+                push_text_body(&mut message, "plain", text);
 
-                push_fmt(&mut message, format_args!("--{}\r\n", alt_boundary));
-                message.push_str("Content-Type: text/html; charset=utf-8\r\n\r\n");
-                message.push_str(html);
-                message.push_str("\r\n");
+                let _ = write!(&mut message, "--{alt_boundary}\r\n");
+                push_text_body(&mut message, "html", html);
 
-                push_fmt(&mut message, format_args!("--{}--\r\n", alt_boundary));
+                let _ = write!(&mut message, "--{alt_boundary}--\r\n");
             }
             (None, Some(html)) => {
-                message.push_str("Content-Type: text/html; charset=utf-8\r\n\r\n");
-                message.push_str(html);
-                message.push_str("\r\n");
+                push_text_body(&mut message, "html", html);
             }
             (Some(text), None) => {
-                message.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
-                message.push_str(text);
-                message.push_str("\r\n");
+                push_text_body(&mut message, "plain", text);
             }
             (None, None) => {
-                message.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
+                push_text_body(&mut message, "plain", "");
             }
         }
 
         // Regular attachments
         for attachment in email.attachments.iter().filter(|a| !a.is_inline()) {
-            push_fmt(&mut message, format_args!("--{}\r\n", mixed_boundary));
+            let _ = write!(&mut message, "--{mixed_boundary}\r\n");
             validate_header_component("attachment content type", &attachment.content_type)?;
-            push_fmt(
+            let _ = write!(
                 &mut message,
-                format_args!("Content-Type: {}\r\n", attachment.content_type),
+                "Content-Type: {}\r\n",
+                attachment.content_type
             );
             message.push_str("Content-Transfer-Encoding: base64\r\n");
             message.push_str(&content_disposition("attachment", &attachment.filename)?);
@@ -717,7 +661,7 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
             push_wrapped_base64(&mut message, &attachment.base64_data_async().await?);
         }
 
-        push_fmt(&mut message, format_args!("--{}--\r\n", mixed_boundary));
+        let _ = write!(&mut message, "--{mixed_boundary}--\r\n");
     }
 
     Ok(message.into_bytes())
@@ -754,8 +698,15 @@ impl Mailer for AmazonSesMailer {
         let body = response.text().await?;
 
         if status.is_success() {
-            // Parse XML response
-            let message_id = extract_xml_value(&body, "MessageId").unwrap_or_default();
+            let message_id = extract_xml_value(&body, "MessageId")
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| {
+                    MailError::provider_with_status(
+                        "amazon_ses",
+                        "SES response missing MessageId",
+                        status.as_u16(),
+                    )
+                })?;
             let request_id = extract_xml_value(&body, "RequestId").unwrap_or_default();
 
             Ok(DeliveryResult::with_response(
@@ -766,15 +717,13 @@ impl Mailer for AmazonSesMailer {
                 }),
             ))
         } else {
-            // Parse error XML
-            let error_code =
-                extract_xml_value(&body, "Code").unwrap_or_else(|| "Unknown".to_string());
-            let error_message =
-                extract_xml_value(&body, "Message").unwrap_or_else(|| "Unknown error".to_string());
+            let error = parse_ses_error(&body).unwrap_or_else(|| {
+                format!("Invalid SES error response (HTTP {})", status.as_u16())
+            });
 
             Err(MailError::provider_with_status(
                 "amazon_ses",
-                format!("[{}] {}", error_code, error_message),
+                error,
                 status.as_u16(),
             ))
         }
@@ -785,15 +734,167 @@ impl Mailer for AmazonSesMailer {
     }
 }
 
-/// Simple XML value extractor (avoids XML parsing dependency).
 fn extract_xml_value(xml: &str, tag: &str) -> Option<String> {
-    let start_tag = format!("<{}>", tag);
-    let end_tag = format!("</{}>", tag);
+    let prefix = format!("<{tag}");
+    let (start, _) = xml.match_indices(&prefix).find(|(pos, _)| {
+        xml[pos + prefix.len()..].starts_with(|ch| xml_space(ch) || ch == '>' || ch == '/')
+    })?;
+    let (_, value, _) = take_xml_element(&xml[start..])?;
+    decode_xml_text(value)
+}
 
-    let start = xml.find(&start_tag)? + start_tag.len();
-    let end = xml[start..].find(&end_tag)? + start;
+fn parse_ses_error(xml: &str) -> Option<String> {
+    let xml = strip_xml_declaration(xml.strip_prefix('\u{feff}').unwrap_or(xml))?;
+    let ("ErrorResponse", response, tail) = take_xml_element(xml)? else {
+        return None;
+    };
+    if !tail.trim_matches(xml_space).is_empty() {
+        return None;
+    }
+    let ("Error", mut fields, metadata) = take_xml_element(response)? else {
+        return None;
+    };
+    if !metadata.trim_matches(xml_space).is_empty() {
+        let ("RequestId", request_id, tail) = take_xml_element(metadata)? else {
+            return None;
+        };
+        decode_xml_text(request_id)?;
+        if !tail.trim_matches(xml_space).is_empty() {
+            return None;
+        }
+    }
 
-    Some(xml[start..end].to_string())
+    let mut code = None;
+    let mut message = None;
+    while !fields.trim_matches(xml_space).is_empty() {
+        let (tag, value, tail) = take_xml_element(fields)?;
+        let value = decode_xml_text(value)?;
+        match tag {
+            "Code" if code.is_none() && !value.trim().is_empty() => code = Some(value),
+            "Message" if message.is_none() && !value.trim().is_empty() => message = Some(value),
+            "Type" | "Detail" => (),
+            _ => return None,
+        }
+        fields = tail;
+    }
+    Some(format!(
+        "[{}] {}",
+        code?.chars().take(128).collect::<String>(),
+        message?.chars().take(512).collect::<String>()
+    ))
+}
+
+fn strip_xml_declaration(xml: &str) -> Option<&str> {
+    let Some(declaration) = xml.strip_prefix("<?xml") else {
+        return Some(xml);
+    };
+    let ("version", "1.0", mut rest) = take_xml_attribute(declaration)? else {
+        return None;
+    };
+    if let Some(("encoding", encoding, tail)) = take_xml_attribute(rest) {
+        let mut bytes = encoding.bytes();
+        if !bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return None;
+        }
+        rest = tail;
+    }
+    if let Some(("standalone", "yes" | "no", tail)) = take_xml_attribute(rest) {
+        rest = tail;
+    }
+    rest.trim_start_matches(xml_space).strip_prefix("?>")
+}
+
+// shortcut: SES uses unprefixed tags and plain text fields, use an XML parser if it adds mixed content.
+fn take_xml_element(xml: &str) -> Option<(&str, &str, &str)> {
+    let xml = xml.trim_start_matches(xml_space).strip_prefix('<')?;
+    let (tag, mut rest) = xml.split_at(xml.find(|ch| xml_space(ch) || ch == '>' || ch == '/')?);
+    if !xml_name(tag) {
+        return None;
+    }
+    let mut names = HashSet::new();
+    while let Some((name, value, tail)) = take_xml_attribute(rest) {
+        if !names.insert(name) {
+            return None;
+        }
+        decode_xml_text(value)?;
+        rest = tail;
+    }
+    let rest = rest.trim_start_matches(xml_space);
+    if let Some(tail) = rest.strip_prefix("/>") {
+        return Some((tag, "", tail));
+    }
+    let (value, tail) = rest.strip_prefix('>')?.split_once(&format!("</{tag}"))?;
+    Some((
+        tag,
+        value,
+        tail.trim_start_matches(xml_space).strip_prefix('>')?,
+    ))
+}
+
+fn take_xml_attribute(rest: &str) -> Option<(&str, &str, &str)> {
+    let rest = rest.strip_prefix(xml_space)?.trim_start_matches(xml_space);
+    if rest.starts_with(['>', '/', '?']) {
+        return None;
+    }
+    let (name, quoted) = rest.split_once('=')?;
+    let name = name.trim_end_matches(xml_space);
+    if !xml_name(name) {
+        return None;
+    }
+    let quoted = quoted.trim_start_matches(xml_space);
+    let quote = quoted
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '\'' | '"'))?;
+    let (value, tail) = quoted[1..].split_once(quote)?;
+    Some((name, value, tail))
+}
+
+fn xml_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n')
+}
+
+fn xml_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let start = |byte: u8| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b':');
+    bytes.next().is_some_and(start)
+        && bytes.all(|byte| start(byte) || byte.is_ascii_digit() || matches!(byte, b'-' | b'.'))
+}
+
+fn decode_xml_text(mut value: &str) -> Option<String> {
+    let valid_char = |ch| matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}');
+    if value.contains('<') || value.contains("]]>") || !value.chars().all(valid_char) {
+        return None;
+    }
+    let mut decoded = String::new();
+    while let Some(pos) = value.find('&') {
+        decoded.push_str(&value[..pos]);
+        let (entity, rest) = value[pos + 1..].split_once(';')?;
+        let ch = match entity {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let digits = entity.strip_prefix('#')?;
+                let (digits, radix) = digits
+                    .strip_prefix('x')
+                    .map_or((digits, 10), |hex| (hex, 16));
+                if digits.starts_with('+') {
+                    return None;
+                }
+                let number = u32::from_str_radix(digits, radix).ok()?;
+                char::from_u32(number).filter(|&ch| valid_char(ch))?
+            }
+        };
+        decoded.push(ch);
+        value = rest;
+    }
+    decoded.push_str(value);
+    Some(decoded)
 }
 
 #[cfg(test)]
@@ -849,6 +950,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn build_mime_round_trips_body_bytes_in_each_attachment_layout() {
+        let text = "Olá\nhttps://example.com/?a=3D&b=42\n".repeat(3);
+        let html = r#"<a href="https://example.com/?a=3D&amp;b=42" title="Olá">Résumé</a>"#;
+
+        for (text, html) in [
+            (Some(text.as_str()), None),
+            (None, Some(html)),
+            (Some(text.as_str()), Some(html)),
+        ] {
+            for (inline, regular) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut email = email();
+                email.text_body = text.map(str::to_owned);
+                email.html_body = html.map(str::to_owned);
+                if inline {
+                    email = email.attachment(
+                        Attachment::from_bytes("logo.png", b"image".to_vec())
+                            .inline()
+                            .content_id("logo"),
+                    );
+                }
+                if regular {
+                    email =
+                        email.attachment(Attachment::from_bytes("report.pdf", b"report".to_vec()));
+                }
+                let raw = String::from_utf8(build_mime_message(&email).await.unwrap()).unwrap();
+                for (kind, expected) in [("plain", text), ("html", html)] {
+                    let Some(expected) = expected else { continue };
+                    let headers = format!("Content-Type: text/{kind}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+                    let (_, body) = raw.split_once(&headers).unwrap();
+                    let encoded = body
+                        .split("\r\n--")
+                        .next()
+                        .unwrap()
+                        .trim_end_matches("\r\n");
+                    assert_eq!(encoded.split("\r\n").next().unwrap().len(), 76);
+                    assert!(encoded.split("\r\n").all(|line| line.len() <= 76));
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(encoded.replace("\r\n", ""))
+                        .unwrap();
+                    assert_eq!(decoded, expected.as_bytes());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn build_mime_wraps_attachment_base64_lines() {
         let attachment = Attachment::from_bytes("report.txt", vec![b'a'; 80]);
         let email = email().attachment(attachment);
@@ -864,6 +1011,47 @@ mod tests {
                 panic!("base64 line exceeded 76 characters: {line}");
             }
         }
+    }
+
+    #[test]
+    fn extract_xml_value_decodes_entities_once_and_skips_tag_prefixes() {
+        let xml = r#"<MessageIdOther>not an ID</MessageIdOther>
+            <MessageId attr="x > y">a&amp;&lt;&gt;&quot;&apos;&#233;&#x1f600;&amp;lt;</MessageId>"#;
+
+        assert_eq!(
+            extract_xml_value(xml, "MessageId").as_deref(),
+            Some("a&<>\"'é😀&lt;")
+        );
+        assert_eq!(
+            extract_xml_value("<MessageId attr='x'/>", "MessageId").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            extract_xml_value("<MessageId>&bogus;</MessageId>", "MessageId"),
+            None
+        );
+        assert_eq!(
+            extract_xml_value("<MessageId>&#0;</MessageId>", "MessageId"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_ses_error_limits_decoded_diagnostics() {
+        let code = "A".repeat(200);
+        let message = "&#233;".repeat(600);
+        let xml = format!("<ErrorResponse><Error><Code>{code}</Code><Message>{message}</Message></Error></ErrorResponse>");
+
+        assert_eq!(
+            parse_ses_error(&xml),
+            Some(format!("[{}] {}", "A".repeat(128), "é".repeat(512)))
+        );
+    }
+
+    #[test]
+    fn parse_ses_error_rejects_invalid_xml_declaration() {
+        let xml = "<?xml encoding='UTF-8'?><ErrorResponse><Error><Code>Denied</Code><Message>Denied</Message></Error></ErrorResponse>";
+        assert_eq!(parse_ses_error(xml), None);
     }
 
     #[tokio::test]

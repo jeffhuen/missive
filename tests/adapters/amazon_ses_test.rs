@@ -2,12 +2,13 @@
 //!
 //! Ported from Swoosh's amazonses_test.exs
 //!
-//! Note: AWS Signature v4 generates different signatures each time based on
-//! the current timestamp, so we can't verify exact request bodies. Instead,
-//! we verify the request path, method, and response parsing.
+//! Signatures and MIME boundaries vary, so tests check request fields and decoded parts.
 
+use std::collections::HashMap;
+
+use base64::{engine::general_purpose::STANDARD, Engine};
 use missive::providers::AmazonSesMailer;
-use missive::{Email, Mailer};
+use missive::{Attachment, Email, Mailer};
 use serde_json::json;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -29,10 +30,10 @@ fn success_response() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_string(
         r#"<SendRawEmailResponse>
             <SendRawEmailResult>
-                <MessageId>messageId</MessageId>
+                <MessageId attr="x > y">message&#73;d</MessageId>
             </SendRawEmailResult>
             <ResponseMetadata>
-                <RequestId>requestId</RequestId>
+                <RequestId>request&amp;id</RequestId>
             </ResponseMetadata>
         </SendRawEmailResponse>"#,
     )
@@ -40,11 +41,12 @@ fn success_response() -> ResponseTemplate {
 
 fn error_response() -> ResponseTemplate {
     ResponseTemplate::new(500).set_body_string(
-        r#"<ErrorResponse>
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+        <ErrorResponse xmlns="http://ses.amazonaws.com/doc/2010-12-01/">
             <Error>
                 <Type>ErrorType</Type>
                 <Code>ErrorCode</Code>
-                <Message>Error Message</Message>
+                <Message xmlns="urn:example">Error Message &amp; &quot;details&quot;</Message>
             </Error>
             <RequestId>a97266f7-b062-11e7-b126-6b0f7a9b3379</RequestId>
         </ErrorResponse>"#,
@@ -73,6 +75,60 @@ async fn successful_delivery_returns_ok() {
     assert!(result.is_ok());
     let delivery = result.unwrap();
     assert_eq!(delivery.message_id, "messageId");
+    assert_eq!(
+        delivery.provider_response.unwrap()["request_id"],
+        "request&id"
+    );
+}
+
+#[tokio::test]
+async fn delivery_encodes_bodies_and_attachments_in_raw_message() {
+    let server = MockServer::start().await;
+    let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+    let text = "Olá!\nhttps://example.com/?a=3D&b=42";
+    let html = r#"<a href="https://example.com/?a=3D&amp;b=42">Résumé</a><img src="cid:logo">"#;
+    let email = valid_email()
+        .text_body(text)
+        .html_body(html)
+        .attachment(
+            Attachment::from_bytes("logo.png", b"image".to_vec())
+                .inline()
+                .content_id("logo"),
+        )
+        .attachment(Attachment::from_bytes("report.pdf", b"file".to_vec()));
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let form: HashMap<String, String> = serde_urlencoded::from_bytes(&requests[0].body).unwrap();
+    let mime = String::from_utf8(STANDARD.decode(&form["RawMessage.Data"]).unwrap()).unwrap();
+    for (header, bytes) in [
+        ("Content-Type: text/plain; charset=utf-8", text.as_bytes()),
+        ("Content-Type: text/html; charset=utf-8", html.as_bytes()),
+        (
+            "Content-Disposition: inline; filename=\"logo.png\"",
+            b"image".as_slice(),
+        ),
+        (
+            "Content-Disposition: attachment; filename=\"report.pdf\"",
+            b"file".as_slice(),
+        ),
+    ] {
+        let part = mime
+            .split("\r\n--")
+            .find(|part| part.contains(header))
+            .unwrap();
+        let (headers, body) = part.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("Content-Transfer-Encoding: base64"));
+        assert_eq!(STANDARD.decode(body.replace("\r\n", "")).unwrap(), bytes);
+    }
+    assert!(mime.contains("Content-ID: <logo>\r\n"));
 }
 
 #[tokio::test]
@@ -206,8 +262,60 @@ async fn api_error_parses_correctly() {
     let result = mailer.deliver(&valid_email()).await;
     assert!(result.is_err());
     let err = result.unwrap_err();
-    assert!(err.to_string().contains("ErrorCode"));
-    assert!(err.to_string().contains("Error Message"));
+    assert_eq!(err.provider_status(), Some(500));
+    assert!(err
+        .to_string()
+        .contains("[ErrorCode] Error Message & \"details\""));
+}
+
+#[tokio::test]
+async fn success_without_a_nonempty_message_id_returns_a_provider_error() {
+    for message_id in [
+        "",
+        "<MessageId></MessageId>",
+        "<MessageId attr=\"x\"/>",
+        "<MessageId> &#32; </MessageId>",
+    ] {
+        let server = MockServer::start().await;
+        let mailer =
+            AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<SendRawEmailResponse><SendRawEmailResult>{message_id}</SendRawEmailResult></SendRawEmailResponse>"
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = mailer.deliver(&valid_email()).await.unwrap_err();
+        assert_eq!(err.provider_status(), Some(200));
+        assert!(err.to_string().contains("SES response missing MessageId"));
+    }
+}
+
+#[tokio::test]
+async fn invalid_error_bodies_report_status_without_echoing_response_text() {
+    for body in [
+        "<html><p>Proxy error for private@example.com</p></html>",
+        "<html><ErrorResponse><Error><Code>Failed</Code><Message>private@example.com</Message></Error></ErrorResponse></html>",
+        "<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com</Message></ErrorResponse>",
+        "<ErrorResponse><Error><Code>Failed</Code><Message>private@example.com & malformed</Message></Error></ErrorResponse>",
+    ] {
+        let server = MockServer::start().await;
+        let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(502).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = mailer.deliver(&valid_email()).await.unwrap_err();
+        assert_eq!(err.provider_status(), Some(502));
+        assert!(err.to_string().ends_with("Invalid SES error response (HTTP 502)"));
+        assert!(!err.to_string().contains("private@example.com"));
+    }
 }
 
 // ============================================================================
