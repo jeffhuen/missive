@@ -27,7 +27,8 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
+//! # fn main() -> Result<(), missive::MailError> {
 //! use missive::providers::ProtonBridgeMailer;
 //!
 //! // Using Bridge credentials from the desktop app
@@ -35,9 +36,12 @@
 //!     .build()?;
 //!
 //! // Custom port (default is 1025)
-//! let mailer = ProtonBridgeMailer::new("username", "password")
+//! let custom_mailer = ProtonBridgeMailer::new("username", "password")
 //!     .port(1026)
 //!     .build()?;
+//! # let _ = (mailer, custom_mailer);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Environment Variables
@@ -81,7 +85,10 @@ impl ProtonBridgeMailer {
     /// logging in with your Proton Mail account.
     ///
     /// Uses default host `127.0.0.1` and port `1025`.
-    #[allow(clippy::new_ret_no_self)]
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "ProtonBridgeMailer::new returns ProtonBridgeBuilder as part of the public builder API"
+    )]
     pub fn new(username: &str, password: &str) -> ProtonBridgeBuilder {
         ProtonBridgeBuilder {
             host: "127.0.0.1".to_string(),

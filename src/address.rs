@@ -276,7 +276,7 @@ impl Address {
         }
     }
 
-    /// Format as "Name <email>" or just "email" if no name.
+    /// Format as `Name <email>` or just `email` if no name.
     ///
     /// For simple names without special characters, returns `Name <email>`.
     /// For outbound email headers, use [`Address::formatted_rfc5322_ascii`].
@@ -445,10 +445,10 @@ fn is_valid_address_literal(domain: &str) -> bool {
     if inner.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;
     }
-    if let Some((prefix, addr)) = inner.split_once(':') {
-        if prefix.eq_ignore_ascii_case("IPv6") {
-            return addr.parse::<std::net::Ipv6Addr>().is_ok();
-        }
+    if let Some((prefix, addr)) = inner.split_once(':')
+        && prefix.eq_ignore_ascii_case("IPv6")
+    {
+        return addr.parse::<std::net::Ipv6Addr>().is_ok();
     }
     false
 }
@@ -630,6 +630,7 @@ impl From<(String, &str)> for Address {
 /// // let email = Email::new().to(&user);
 /// ```
 pub trait ToAddress {
+    /// Convert this value into an [`Address`].
     fn to_address(&self) -> Address;
 }
 
@@ -1185,12 +1186,16 @@ mod tests {
 
     #[test]
     fn test_validate_checks_address_and_display_name() {
-        assert!(Address::with_name("Alice", "alice@example.com")
-            .validate()
-            .is_ok());
-        assert!(Address::with_name("José", "user@例え.jp")
-            .validate()
-            .is_ok());
+        assert!(
+            Address::with_name("Alice", "alice@example.com")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            Address::with_name("José", "user@例え.jp")
+                .validate()
+                .is_ok()
+        );
         assert!(matches!(
             Address::new("user@").validate(),
             Err(MailError::InvalidAddress(_))

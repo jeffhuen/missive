@@ -6,14 +6,15 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use missive::providers::LocalMailer;
-//! use missive::InterceptorExt;
+//! ```rust
+//! use missive::providers::LoggerMailer;
+//! use missive::{Email, InterceptorExt};
 //!
-//! let mailer = LocalMailer::new()
-//!     .with_interceptor(|email| {
+//! let mailer = LoggerMailer::new()
+//!     .with_interceptor(|email: Email| {
 //!         Ok(email.header("X-Custom", "value"))
 //!     });
+//! # let _ = mailer;
 //! ```
 
 use std::fmt;
@@ -50,14 +51,23 @@ impl<T> InterceptorThreadSafety for T {}
 ///
 /// For simple cases, use a closure:
 ///
-/// ```rust,ignore
-/// mailer.with_interceptor(|email| Ok(email.header("X-Foo", "bar")))
+/// ```rust
+/// use missive::providers::LoggerMailer;
+/// use missive::{Email, InterceptorExt};
+///
+/// let mailer = LoggerMailer::new()
+///     .with_interceptor(|email: Email| Ok(email.header("X-Foo", "bar")));
+/// # let _ = mailer;
 /// ```
 ///
 /// For complex logic, implement the trait on a struct:
 ///
-/// ```rust,ignore
-/// struct TenantBranding { tenant_id: String }
+/// ```rust
+/// use missive::{Email, Interceptor, MailError};
+///
+/// struct TenantBranding {
+///     tenant_id: String,
+/// }
 ///
 /// impl Interceptor for TenantBranding {
 ///     fn intercept(&self, email: Email) -> Result<Email, MailError> {
@@ -216,25 +226,38 @@ pub trait InterceptorExt: Mailer + Sized {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// use missive::providers::LocalMailer;
+    /// ```rust
     /// use missive::interceptor::InterceptorExt;
+    /// use missive::providers::LoggerMailer;
+    /// use missive::Email;
     ///
-    /// let mailer = LocalMailer::new()
-    ///     .with_interceptor(|email| {
+    /// let mailer = LoggerMailer::new()
+    ///     .with_interceptor(|email: Email| {
     ///         Ok(email.header("X-Debug", "true"))
     ///     });
+    /// # let _ = mailer;
     /// ```
     ///
     /// # Chaining
     ///
     /// Multiple interceptors can be chained:
     ///
-    /// ```rust,ignore
-    /// let mailer = LocalMailer::new()
+    /// ```rust
+    /// use missive::providers::LoggerMailer;
+    /// use missive::{Email, InterceptorExt, MailError};
+    ///
+    /// fn add_tracking(email: Email) -> Result<Email, MailError> {
+    ///     Ok(email.header("X-Tracking", "1"))
+    /// }
+    ///
+    /// fn add_branding(email: Email) -> Result<Email, MailError> {
+    ///     Ok(email.header("X-Brand", "Acme"))
+    /// }
+    ///
+    /// let mailer = LoggerMailer::new()
     ///     .with_interceptor(add_tracking)
-    ///     .with_interceptor(validate_recipients)
     ///     .with_interceptor(add_branding);
+    /// # let _ = mailer;
     /// ```
     #[must_use = "with_interceptor returns a wrapped mailer; chain or assign the returned value"]
     fn with_interceptor<I>(self, interceptor: I) -> WithInterceptor<Self, I>
@@ -704,9 +727,11 @@ mod tests {
 
         let prepared = wrapped.prepare_email(raw.clone(), None).unwrap();
         assert_eq!(prepared.subject_line(), "Msg+i");
-        assert!(wrapped
-            .validate_batch(std::slice::from_ref(&prepared))
-            .is_ok());
+        assert!(
+            wrapped
+                .validate_batch(std::slice::from_ref(&prepared))
+                .is_ok()
+        );
 
         let delivered = wrapped.deliver(&raw).await.unwrap();
         assert_eq!(delivered.message_id, "Msg+i");
@@ -835,12 +860,14 @@ mod tests {
             .take()
             .unwrap();
         deliver_prepared_via(&inner, &prepared_b).await;
-        assert!(blocked_b_err
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .unwrap()
-            .contains("blocked by inner"));
+        assert!(
+            blocked_b_err
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .unwrap()
+                .contains("blocked by inner")
+        );
 
         // Direct owned/borrowed call on concrete WithInterceptor
         outer.deliver_prepared(&make_a()).await.unwrap();

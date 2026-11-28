@@ -13,7 +13,8 @@
 //!
 //! Run the built-in preview server during development with no web framework required:
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! # fn main() -> std::io::Result<()> {
 //! use missive::providers::LocalMailer;
 //! use missive::preview::serve;
 //!
@@ -21,19 +22,24 @@
 //!
 //! // Blocking - runs until error
 //! serve("127.0.0.1:3025", mailer.storage())?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! For background execution:
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! # fn main() -> std::io::Result<()> {
+//! use missive::providers::LocalMailer;
 //! use missive::preview::PreviewServer;
 //!
+//! let mailer = LocalMailer::new();
 //! let server = PreviewServer::new("127.0.0.1:3025", mailer.storage())?;
 //! let handle = server.spawn();
 //!
-//! // ... your app runs ...
-//!
 //! handle.shutdown()?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Custom Web Frameworks
@@ -48,4 +54,4 @@ mod standalone;
 pub use core::PreviewConfig;
 
 // Standalone server API
-pub use standalone::{serve, PreviewServer, PreviewServerHandle};
+pub use standalone::{PreviewServer, PreviewServerHandle, serve};

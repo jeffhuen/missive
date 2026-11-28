@@ -3,9 +3,6 @@
 //! Framework-agnostic types and rendering functions for the standalone preview
 //! server and custom HTTP framework integrations.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -40,39 +37,61 @@ pub struct PreviewConfig {
 /// rejects non-UUID IDs before issuing requests or constructing detail URLs.
 #[derive(Serialize)]
 pub struct EmailListItem {
+    /// Stored email UUID.
     pub id: String,
+    /// Email subject line.
     pub subject: String,
+    /// Formatted sender address, if set.
     pub from: Option<String>,
+    /// Formatted primary recipient addresses.
     pub to: Vec<String>,
+    /// Formatted CC recipient addresses.
     pub cc: Vec<String>,
+    /// Formatted BCC recipient addresses.
     pub bcc: Vec<String>,
+    /// Formatted first reply-to address, if set.
     pub reply_to: Option<String>,
+    /// RFC 3339 timestamp when the email was stored.
     pub sent_at: Option<String>,
+    /// Plain-text body, if present.
     pub text_body: Option<String>,
+    /// HTML body, if present.
     pub html_body: Option<String>,
+    /// Custom email headers in insertion order.
     pub headers: Vec<(String, String)>,
+    /// Provider-specific options with sensitive keys redacted.
     pub provider_options: Vec<ProviderOption>,
+    /// Metadata for each attachment on the email.
     pub attachments: Vec<AttachmentInfo>,
 }
 
 /// Provider option key-value pair.
 #[derive(Serialize)]
 pub struct ProviderOption {
+    /// Option name.
     pub key: String,
+    /// Formatted option value, or `[REDACTED]` for sensitive keys.
     pub value: String,
 }
 
 /// Attachment metadata.
 #[derive(Debug, Serialize)]
 pub struct AttachmentInfo {
+    /// Zero-based attachment index within the email.
     pub index: usize,
+    /// Attachment filename.
     pub filename: String,
+    /// Attachment MIME content type.
     pub content_type: String,
+    /// File path for lazy path-backed attachments, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Attachment disposition (`"inline"` or `"attachment"`).
     #[serde(rename = "type")]
     pub disposition: String,
+    /// Custom attachment headers in insertion order.
     pub headers: Vec<(String, String)>,
+    /// Eagerly loaded byte size (`0` for unloaded lazy attachments).
     pub size: usize,
 }
 
@@ -138,6 +157,7 @@ impl From<&StoredEmail> for EmailListItem {
 /// Wrapper for JSON list response.
 #[derive(Serialize)]
 pub struct EmailListResponse {
+    /// Stored emails ordered newest first.
     pub data: Vec<EmailListItem>,
 }
 
@@ -165,8 +185,11 @@ pub fn get_email_html(storage: &MemoryStorage, id: &str) -> Option<String> {
 
 /// Attachment bytes and metadata returned by [`get_attachment`].
 pub struct AttachmentData {
+    /// Raw attachment payload bytes.
     pub data: Vec<u8>,
+    /// Attachment filename.
     pub filename: String,
+    /// Raw attachment MIME content type.
     pub content_type: String,
 }
 
@@ -271,23 +294,40 @@ pub fn clear_emails(storage: &MemoryStorage) {
 
 /// Replace inline image CID references with attachment URLs.
 fn replace_cid_references(html: &str, email_id: &str, attachments: &[Attachment]) -> String {
-    static CID: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#""cid:([^"]*)""#).expect("static CID pattern is valid"));
+    const CID_PREFIX: &str = "\"cid:";
 
-    CID.replace_all(html, |caps: &regex::Captures| {
-        let cid = &caps[1];
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
 
+    while let Some(start) = rest.find(CID_PREFIX) {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + CID_PREFIX.len()..];
+        let Some(end) = after_prefix.find('"') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+
+        let cid = &after_prefix[..end];
+        let matched = &rest[start..start + CID_PREFIX.len() + end + 1];
         if let Some((idx, _)) = attachments
             .iter()
             .enumerate()
             .find(|(_, att)| att.content_id.as_deref() == Some(cid) || att.filename == cid)
         {
-            format!("\"{}/attachments/{}\"", email_id, idx)
+            out.push('"');
+            out.push_str(email_id);
+            out.push_str("/attachments/");
+            out.push_str(&idx.to_string());
+            out.push('"');
         } else {
-            caps[0].to_string()
+            out.push_str(matched);
         }
-    })
-    .to_string()
+
+        rest = &after_prefix[end + 1..];
+    }
+
+    out.push_str(rest);
+    out
 }
 
 /// Render the index HTML page.

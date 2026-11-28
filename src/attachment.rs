@@ -75,9 +75,15 @@ pub enum AttachmentType {
 /// // Reference in HTML: <img src="cid:company-logo">
 /// ```
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// # fn main() -> Result<(), missive::MailError> {
+/// use missive::Attachment;
+///
 /// // From path (lazy - file read at delivery time)
 /// let attachment = Attachment::from_path_lazy("/path/to/large-file.pdf")?;
+/// # let _ = attachment;
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attachment {
@@ -295,7 +301,25 @@ impl Attachment {
     }
 
     /// Get the attachment data without blocking the async executor.
-    #[cfg(feature = "_async_attachment_io")]
+    #[cfg(any(
+        feature = "resend",
+        feature = "postmark",
+        feature = "sendgrid",
+        feature = "brevo",
+        feature = "amazon_ses",
+        feature = "mailtrap",
+        feature = "mailjet",
+        feature = "socketlabs",
+        feature = "jmap",
+        all(
+            not(all(target_family = "wasm", target_os = "unknown")),
+            any(
+                feature = "smtp",
+                feature = "mailgun",
+                all(feature = "_async_attachment_io", test)
+            )
+        )
+    ))]
     pub(crate) async fn get_data_async(&self) -> Result<Vec<u8>, MailError> {
         if let Some(ref path) = self.path {
             read_attachment_path_async(path).await
@@ -314,7 +338,22 @@ impl Attachment {
     }
 
     /// Get the attachment data as base64 without blocking the async executor.
-    #[cfg(all(feature = "_async_attachment_io", any(feature = "_http", test)))]
+    #[cfg(any(
+        feature = "resend",
+        feature = "postmark",
+        feature = "sendgrid",
+        feature = "brevo",
+        feature = "amazon_ses",
+        feature = "mailtrap",
+        feature = "mailjet",
+        feature = "socketlabs",
+        feature = "jmap",
+        all(
+            feature = "_async_attachment_io",
+            not(all(target_family = "wasm", target_os = "unknown")),
+            test
+        )
+    ))]
     pub(crate) async fn base64_data_async(&self) -> Result<String, MailError> {
         use base64::Engine;
         let data = self.get_data_async().await?;
@@ -360,8 +399,21 @@ fn read_attachment_path(_path: &str) -> Result<Vec<u8>, MailError> {
 }
 
 #[cfg(all(
-    feature = "_async_attachment_io",
-    not(all(target_family = "wasm", target_os = "unknown"))
+    not(all(target_family = "wasm", target_os = "unknown")),
+    any(
+        feature = "smtp",
+        feature = "resend",
+        feature = "postmark",
+        feature = "sendgrid",
+        feature = "brevo",
+        feature = "mailgun",
+        feature = "amazon_ses",
+        feature = "mailtrap",
+        feature = "mailjet",
+        feature = "socketlabs",
+        feature = "jmap",
+        all(feature = "_async_attachment_io", test)
+    )
 ))]
 async fn read_attachment_path_async(path: &str) -> Result<Vec<u8>, MailError> {
     tokio::fs::read(path)
@@ -370,9 +422,19 @@ async fn read_attachment_path_async(path: &str) -> Result<Vec<u8>, MailError> {
 }
 
 #[cfg(all(
-    feature = "_async_attachment_io",
     target_family = "wasm",
-    target_os = "unknown"
+    target_os = "unknown",
+    any(
+        feature = "resend",
+        feature = "postmark",
+        feature = "sendgrid",
+        feature = "brevo",
+        feature = "amazon_ses",
+        feature = "mailtrap",
+        feature = "mailjet",
+        feature = "socketlabs",
+        feature = "jmap"
+    )
 ))]
 async fn read_attachment_path_async(_path: &str) -> Result<Vec<u8>, MailError> {
     Err(path_attachments_unsupported())

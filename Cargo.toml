@@ -1,9 +1,12 @@
 [package]
 name = "missive"
-version = "0.7.0"
-edition = "2021"
+version = "0.8.0"
+edition = "2024"
+rust-version = "1.96"
 description = "Compose, deliver, preview, and test emails in Rust - pluggable providers with zero configuration code"
 license = "MIT"
+readme = "README.md"
+documentation = "https://docs.rs/missive"
 repository = "https://github.com/jeffhuen/missive"
 keywords = ["email", "smtp", "jmap", "ses", "resend"]
 categories = ["email", "web-programming"]
@@ -36,7 +39,7 @@ unsent = ["_http"]
 postmark = ["_http"]
 sendgrid = ["_http", "dep:flate2"]
 brevo = ["_http"]
-mailgun = ["_http"]
+mailgun = ["_http", "reqwest/multipart"]
 amazon_ses = ["_http", "_aws_sig"]
 mailtrap = ["_http"]
 mailjet = ["_http"]
@@ -92,8 +95,7 @@ flate2 = { version = "1.0", optional = true }
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"], optional = true }
-parking_lot = "0.12"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 tiny_http = { version = "0.12", optional = true }
 tokio = { version = "1", default-features = false, features = ["fs", "rt", "time"], optional = true }
 uuid = { version = "1", features = ["v4"] }
@@ -165,3 +167,13 @@ required-features = ["local"]
 [[test]]
 name = "test_assertions_test"
 required-features = ["local"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+allow_attributes = "warn"
+return_self_not_must_use = "warn"

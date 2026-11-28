@@ -24,7 +24,9 @@ async fn send_email(mailer: &LocalMailer) -> Email {
         .html_body("<h1>Some html</h1>")
         .text_body("Some text");
 
-    mailer.deliver(&email).await.unwrap();
+    if let Err(err) = mailer.deliver(&email).await {
+        panic!("failed to deliver test email: {err}");
+    }
     email
 }
 

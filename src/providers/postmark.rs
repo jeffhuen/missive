@@ -2,17 +2,21 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use missive::providers::PostmarkMailer;
 //!
 //! let mailer = PostmarkMailer::new("xxxxx-xxxx-xxxx-xxxx-xxxxxx");
+//! # let _ = mailer;
 //! ```
 //!
 //! ## Provider Options
 //!
 //! Postmark-specific options can be set via `provider_option`:
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//! use serde_json::json;
+//!
 //! let email = Email::new()
 //!     .from("sender@example.com")
 //!     .to("recipient@example.com")
@@ -23,15 +27,19 @@
 //!     .provider_option("message_stream", "outbound")
 //!     .provider_option("metadata", json!({"user_id": "123"}))
 //!     .provider_option("inline_css", true);
+//! # assert_eq!(email.subject_line(), "Hello");
 //! ```
 //!
 //! ## Template Support
 //!
 //! Send emails using Postmark templates:
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//! use serde_json::json;
+//!
 //! // Using template ID
-//! let email = Email::new()
+//! let by_id = Email::new()
 //!     .from("sender@example.com")
 //!     .to("recipient@example.com")
 //!     .provider_option("template_id", 12345)
@@ -41,22 +49,35 @@
 //!     }));
 //!
 //! // Using template alias
-//! let email = Email::new()
+//! let by_alias = Email::new()
 //!     .from("sender@example.com")
 //!     .to("recipient@example.com")
 //!     .provider_option("template_alias", "welcome-email")
 //!     .provider_option("template_model", json!({
 //!         "name": "John"
 //!     }));
+//! # assert!(by_id.provider_options().contains_key("template_id"));
+//! # assert!(by_alias.provider_options().contains_key("template_alias"));
 //! ```
 //!
 //! ## Batch Sending
 //!
 //! Use `deliver_many` for batch sending (up to 500 emails per batch):
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! # async fn example(
+//! #     mailer: &missive::providers::PostmarkMailer,
+//! #     email1: missive::Email,
+//! #     email2: missive::Email,
+//! #     email3: missive::Email,
+//! # ) -> Result<(), missive::MailError> {
+//! use missive::Mailer;
+//!
 //! let emails = vec![email1, email2, email3];
 //! let results = mailer.deliver_many(&emails).await?;
+//! # let _ = results;
+//! # Ok(())
+//! # }
 //! ```
 
 use async_trait::async_trait;

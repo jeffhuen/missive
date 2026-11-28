@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use missive::providers::AmazonSesMailer;
 use missive::{Attachment, Email, Mailer};
 use serde_json::json;

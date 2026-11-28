@@ -1,24 +1,4 @@
 //! Explicit environment configuration helpers.
-#![cfg_attr(
-    not(any(
-        feature = "smtp",
-        feature = "resend",
-        feature = "unsent",
-        feature = "postmark",
-        feature = "sendgrid",
-        feature = "brevo",
-        feature = "mailgun",
-        feature = "amazon_ses",
-        feature = "mailtrap",
-        feature = "mailjet",
-        feature = "socketlabs",
-        feature = "gmail",
-        feature = "protonbridge",
-        feature = "jmap",
-        feature = "local"
-    )),
-    allow(dead_code, unused_variables)
-)]
 
 use std::borrow::Cow;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -95,49 +75,66 @@ macro_rules! impl_redacted_debug {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum MailerConfig {
+    /// SMTP transport configuration.
     #[cfg(all(
         feature = "smtp",
         not(all(target_family = "wasm", target_os = "unknown"))
     ))]
     Smtp(SmtpConfig),
+    /// Resend API configuration.
     #[cfg(feature = "resend")]
     Resend(ResendConfig),
+    /// Unsent API configuration.
     #[cfg(feature = "unsent")]
     Unsent(ApiKeyConfig),
+    /// Postmark API configuration.
     #[cfg(feature = "postmark")]
     Postmark(ApiKeyConfig),
+    /// SendGrid API configuration.
     #[cfg(feature = "sendgrid")]
     SendGrid(ApiKeyConfig),
+    /// Brevo API configuration.
     #[cfg(feature = "brevo")]
     Brevo(ApiKeyConfig),
+    /// Mailgun API configuration.
     #[cfg(all(
         feature = "mailgun",
         not(all(target_family = "wasm", target_os = "unknown"))
     ))]
     Mailgun(MailgunConfig),
+    /// Amazon SES API configuration.
     #[cfg(feature = "amazon_ses")]
     AmazonSes(AmazonSesConfig),
+    /// Mailtrap API configuration.
     #[cfg(feature = "mailtrap")]
     Mailtrap(MailtrapConfig),
+    /// Mailjet API configuration.
     #[cfg(feature = "mailjet")]
     Mailjet(MailjetConfig),
+    /// SocketLabs Injection API configuration.
     #[cfg(feature = "socketlabs")]
     SocketLabs(SocketLabsConfig),
+    /// Gmail API configuration.
     #[cfg(all(
         feature = "gmail",
         not(all(target_family = "wasm", target_os = "unknown"))
     ))]
     Gmail(ApiKeyConfig),
+    /// Proton Mail Bridge SMTP configuration.
     #[cfg(all(
         feature = "protonbridge",
         not(all(target_family = "wasm", target_os = "unknown"))
     ))]
     ProtonBridge(ProtonBridgeConfig),
+    /// JMAP submission configuration.
     #[cfg(feature = "jmap")]
     Jmap(JmapConfig),
+    /// In-memory local mailer configuration.
     #[cfg(feature = "local")]
     Local,
+    /// Tracing logger mailer configuration.
     Logger {
+        /// Logging detail level emitted by [`providers::LoggerMailer`].
         verbosity: LoggerVerbosity,
     },
 }
@@ -150,16 +147,15 @@ impl MailerConfig {
     /// Brevo, Mailgun, Amazon SES, Mailtrap, Mailjet, SocketLabs, Gmail,
     /// Proton Bridge, JMAP, SMTP, Local.
     pub fn from_env() -> Result<Self, MailError> {
-        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-        {
-            Err(MailError::UnsupportedFeature(
-                "MailerConfig::from_env() requires process environment variables; use MailerConfig::from_env_with() on wasm32-unknown-unknown".into(),
-            ))
-        }
-
-        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-        {
-            Self::from_env_with(|key| env::var(key).ok())
+        cfg_select! {
+            all(target_family = "wasm", target_os = "unknown") => {
+                Err(MailError::UnsupportedFeature(
+                    "MailerConfig::from_env() requires process environment variables; use MailerConfig::from_env_with() on wasm32-unknown-unknown".into(),
+                ))
+            }
+            _ => {
+                Self::from_env_with(|key| env::var(key).ok())
+            }
         }
     }
 
@@ -190,11 +186,11 @@ impl MailerConfig {
         Self::for_provider_from_env(provider.as_ref(), get)
     }
 
-    #[allow(unused_variables)]
     fn for_provider_from_env<F>(provider: &str, get: &mut F) -> Result<Self, MailError>
     where
         F: FnMut(&str) -> Option<String> + ?Sized,
     {
+        let _ = &get;
         match provider {
             #[cfg(all(
                 feature = "smtp",
@@ -251,11 +247,7 @@ impl MailerConfig {
             "mailgun" => Ok(Self::Mailgun(MailgunConfig::from_env_with_ref(get)?)),
             #[cfg(any(
                 not(feature = "mailgun"),
-                all(
-                    feature = "mailgun",
-                    target_family = "wasm",
-                    target_os = "unknown"
-                )
+                all(feature = "mailgun", target_family = "wasm", target_os = "unknown")
             ))]
             "mailgun" => Err(feature_disabled("mailgun")),
 
@@ -453,7 +445,10 @@ pub struct ApiKeyConfig {
                 not(all(target_family = "wasm", target_os = "unknown"))
             )
         )),
-        allow(dead_code)
+        expect(
+            dead_code,
+            reason = "ApiKeyConfig stores the validated key even when no single-key provider feature is enabled"
+        )
     )]
     api_key: String,
 }
@@ -1337,11 +1332,11 @@ where
     })
 }
 
-#[allow(unused_variables)]
 fn detect_provider_with<F>(get: &mut F) -> Option<&'static str>
 where
     F: FnMut(&str) -> Option<String> + ?Sized,
 {
+    let _ = &get;
     #[cfg(feature = "resend")]
     if optional_var(get, "RESEND_API_KEY").is_some() {
         return Some("resend");
@@ -1425,12 +1420,10 @@ where
     if optional_var(get, "SMTP_HOST").is_some() {
         return Some("smtp");
     }
-    #[cfg(feature = "local")]
-    {
-        return Some("local");
+    cfg_select! {
+        feature = "local" => Some("local"),
+        _ => None,
     }
-    #[allow(unreachable_code)]
-    None
 }
 
 fn optional_var<F>(get: &mut F, name: &str) -> Option<String>
@@ -1576,7 +1569,24 @@ fn parse_port(name: &'static str, value: &str) -> Result<u16, MailError> {
     })
 }
 
-#[allow(dead_code)]
+#[cfg(not(all(
+    not(all(target_family = "wasm", target_os = "unknown")),
+    feature = "smtp",
+    feature = "resend",
+    feature = "unsent",
+    feature = "postmark",
+    feature = "sendgrid",
+    feature = "brevo",
+    feature = "mailgun",
+    feature = "amazon_ses",
+    feature = "mailtrap",
+    feature = "mailjet",
+    feature = "socketlabs",
+    feature = "gmail",
+    feature = "protonbridge",
+    feature = "jmap",
+    feature = "local"
+)))]
 fn feature_disabled(provider: &'static str) -> MailError {
     MailError::Configuration(format!(
         "EMAIL_PROVIDER={provider} but '{provider}' feature is not enabled. Add `features = [\"{provider}\"]` to Cargo.toml"

@@ -4,9 +4,12 @@
 //!
 //! # Example
 //!
+//! Enable `askama = { version = "0.16", default-features = false, features = ["std", "derive"] }`
+//! in your application's `Cargo.toml`:
+//!
 //! ```rust,ignore
 //! use askama::Template;
-//! use missive::{Email, EmailTemplate, Address};
+//! use missive::{Address, Email, EmailClient, EmailTemplate};
 //!
 //! #[derive(Template)]
 //! #[template(path = "emails/welcome.html")]
@@ -21,7 +24,7 @@
 //!     }
 //!
 //!     fn to(&self) -> Address {
-//!         self.to_email.as_str().into()
+//!         Address::new(&self.to_email)
 //!     }
 //! }
 //!
@@ -29,9 +32,10 @@
 //! let email: Email = WelcomeEmail {
 //!     user_name: "Alice".to_string(),
 //!     to_email: "alice@example.com".to_string(),
-//! }.into_email()?;
+//! }
+//! .into_email()?;
 //!
-//! mailer.deliver(&email).await?;
+//! client.deliver(email).await?;
 //! ```
 
 use askama::Template;

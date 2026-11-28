@@ -130,9 +130,11 @@ fn batch_failure_computes_counts_kind_and_results() {
     }
 
     assert!(MailError::NotConfigured.batch_results().is_none());
-    assert!(MailError::provider("postmark", "boom")
-        .batch_results()
-        .is_none());
+    assert!(
+        MailError::provider("postmark", "boom")
+            .batch_results()
+            .is_none()
+    );
 }
 
 #[test]

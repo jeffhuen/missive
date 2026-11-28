@@ -1,12 +1,13 @@
 //! # Missive
 //!
 //! Compose, deliver, and test emails in Rust. Plug and play.
-#![warn(clippy::return_self_not_must_use)]
 //!
 //! ## Quick Start
 //!
 //! Create a client and pass it through your application state:
-//! ```rust,ignore
+//! ```rust,no_run
+//! # #[cfg(feature = "resend")]
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! use missive::{Email, EmailClient};
 //! use missive::providers::ResendMailer;
 //!
@@ -20,6 +21,8 @@
 //!     .text_body("Hello");
 //!
 //! client.deliver(email).await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! The legacy `deliver(&email)` global facade remains available for small apps
@@ -28,7 +31,9 @@
 //!
 //! ## Multiple Clients
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! # #[cfg(feature = "resend")]
+//! # async fn example(receipt_email: missive::Email, newsletter_email: missive::Email) -> Result<(), missive::MailError> {
 //! use missive::{Email, EmailClient};
 //! use missive::providers::ResendMailer;
 //!
@@ -39,6 +44,8 @@
 //!
 //! transactional.deliver(receipt_email).await?;
 //! marketing.deliver(newsletter_email).await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! ## Environment Variables
@@ -164,9 +171,8 @@ use std::cell::RefCell;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::env;
 use std::sync::Arc;
-
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use parking_lot::RwLock;
+use std::sync::{PoisonError, RwLock};
 
 // Re-exports
 pub use address::{Address, ToAddress};
@@ -264,7 +270,7 @@ fn get_mailer() -> Result<Arc<dyn Mailer>, MailError> {
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn configured_mailer() -> Option<Arc<dyn Mailer>> {
-    let guard = MAILER.read();
+    let guard = MAILER.read().unwrap_or_else(PoisonError::into_inner);
     guard.as_ref().cloned()
 }
 
@@ -275,7 +281,7 @@ fn configured_mailer() -> Option<Arc<dyn Mailer>> {
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn configure_if_missing(mailer: Arc<dyn Mailer>) -> Arc<dyn Mailer> {
-    let mut guard = MAILER.write();
+    let mut guard = MAILER.write().unwrap_or_else(PoisonError::into_inner);
     if guard.is_none() {
         *guard = Some(Arc::clone(&mailer));
     }
@@ -296,7 +302,7 @@ fn configure_if_missing(mailer: Arc<dyn Mailer>) -> Arc<dyn Mailer> {
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn replace_configured_mailer(mailer: Arc<dyn Mailer>) -> Option<Arc<dyn Mailer>> {
-    let mut guard = MAILER.write();
+    let mut guard = MAILER.write().unwrap_or_else(PoisonError::into_inner);
     guard.replace(mailer)
 }
 
@@ -318,7 +324,7 @@ fn set_configured_mailer(mailer: Arc<dyn Mailer>) {
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn try_install_configured_mailer(mailer: Arc<dyn Mailer>) -> Result<(), Arc<dyn Mailer>> {
-    let mut guard = MAILER.write();
+    let mut guard = MAILER.write().unwrap_or_else(PoisonError::into_inner);
     if let Some(existing) = guard.as_ref() {
         return Err(Arc::clone(existing));
     }
@@ -350,7 +356,7 @@ fn try_set_configured_mailer(mailer: Arc<dyn Mailer>) -> Result<(), MailError> {
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn clear_configured_mailer() {
-    let mut guard = MAILER.write();
+    let mut guard = MAILER.write().unwrap_or_else(PoisonError::into_inner);
     *guard = None;
 }
 
@@ -380,9 +386,9 @@ pub fn is_configured() -> bool {
 /// Call this at startup if you need early initialization (e.g., for preview UI).
 /// Returns Ok if successful, Err if configuration is invalid.
 ///
-/// ```rust,ignore
+/// ```rust,no_run
 /// // In main.rs
-/// missive::init().ok(); // Ignore error if email not configured
+/// let _ = missive::init();
 /// ```
 pub fn init() -> Result<(), MailError> {
     if !is_configured() {
@@ -398,7 +404,8 @@ pub fn init() -> Result<(), MailError> {
 /// Validates required fields (`from`, `to`) before sending.
 /// Adds default `from` address from `EMAIL_FROM` if not set on email.
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// # async fn example() -> Result<(), missive::MailError> {
 /// use missive::{Email, deliver};
 ///
 /// let email = Email::new()
@@ -407,6 +414,8 @@ pub fn init() -> Result<(), MailError> {
 ///     .text_body("Hi there");
 ///
 /// deliver(&email).await?;
+/// # Ok(())
+/// # }
 /// ```
 pub async fn deliver(email: &Email) -> Result<DeliveryResult, MailError> {
     let mailer = get_mailer()?;
@@ -420,7 +429,9 @@ pub async fn deliver(email: &Email) -> Result<DeliveryResult, MailError> {
 ///
 /// Useful for testing or sending via a different provider.
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// # #[cfg(feature = "resend")]
+/// # async fn example() -> Result<(), missive::MailError> {
 /// use missive::{Email, deliver_with};
 /// use missive::providers::ResendMailer;
 ///
@@ -430,6 +441,8 @@ pub async fn deliver(email: &Email) -> Result<DeliveryResult, MailError> {
 ///     .subject("Hello!");
 ///
 /// deliver_with(&email, &mailer).await?;
+/// # Ok(())
+/// # }
 /// ```
 pub async fn deliver_with<M: Mailer>(
     email: &Email,
@@ -446,7 +459,7 @@ pub async fn deliver_many(emails: &[Email]) -> Result<Vec<DeliveryResult>, MailE
     let mailer = get_mailer()?;
     EmailClient::new(mailer)
         .with_optional_default_from(default_from())
-        .deliver_many(emails.to_vec())
+        .deliver_many(emails.iter().cloned())
         .await
 }
 
@@ -462,10 +475,13 @@ pub async fn deliver_many(emails: &[Email]) -> Result<Vec<DeliveryResult>, MailE
 /// [`try_configure`] to fail instead of overwriting, or [`EmailClient`] for
 /// independent mailer instances.
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// # #[cfg(feature = "local")]
+/// # fn example() {
 /// use missive::{configure, providers::LocalMailer};
 ///
 /// configure(LocalMailer::new());
+/// # }
 /// ```
 pub fn configure<M: Mailer + 'static>(mailer: M) {
     set_configured_mailer(Arc::new(mailer));
@@ -532,12 +548,22 @@ mod tests {
 
     #[test]
     fn default_from_with_ignores_empty_values() {
+        let missing = config::default_from_with(&mut |_| None);
+        assert_eq!(missing, None);
+
         let empty_from = config::default_from_with(&mut |key| match key {
             "EMAIL_FROM" => Some(String::new()),
             "EMAIL_FROM_NAME" => Some("Sender".to_string()),
             _ => None,
         });
         assert_eq!(empty_from, None);
+
+        let blank_from = config::default_from_with(&mut |key| match key {
+            "EMAIL_FROM" => Some("   ".to_string()),
+            "EMAIL_FROM_NAME" => Some("Sender".to_string()),
+            _ => None,
+        });
+        assert_eq!(blank_from, None);
 
         let empty_name = config::default_from_with(&mut |key| match key {
             "EMAIL_FROM" => Some("noreply@example.com".to_string()),
@@ -546,6 +572,13 @@ mod tests {
         });
         assert_eq!(empty_name, Some(Address::new("noreply@example.com")));
 
+        let blank_name = config::default_from_with(&mut |key| match key {
+            "EMAIL_FROM" => Some("noreply@example.com".to_string()),
+            "EMAIL_FROM_NAME" => Some(" \t ".to_string()),
+            _ => None,
+        });
+        assert_eq!(blank_name, Some(Address::new("noreply@example.com")));
+
         let both = config::default_from_with(&mut |key| match key {
             "EMAIL_FROM" => Some("noreply@example.com".to_string()),
             "EMAIL_FROM_NAME" => Some("Missive".to_string()),
@@ -553,52 +586,6 @@ mod tests {
         });
         assert_eq!(
             both,
-            Some(Address::with_name("Missive", "noreply@example.com"))
-        );
-    }
-
-    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    #[test]
-    fn default_from_ignores_empty_env_vars() {
-        use std::sync::Mutex;
-
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _lock = ENV_LOCK.lock().unwrap();
-
-        struct EnvRestore {
-            from: Option<String>,
-            name: Option<String>,
-        }
-
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                match &self.from {
-                    Some(v) => env::set_var("EMAIL_FROM", v),
-                    None => env::remove_var("EMAIL_FROM"),
-                }
-                match &self.name {
-                    Some(v) => env::set_var("EMAIL_FROM_NAME", v),
-                    None => env::remove_var("EMAIL_FROM_NAME"),
-                }
-            }
-        }
-
-        let _restore = EnvRestore {
-            from: env::var("EMAIL_FROM").ok(),
-            name: env::var("EMAIL_FROM_NAME").ok(),
-        };
-
-        env::set_var("EMAIL_FROM", "");
-        env::set_var("EMAIL_FROM_NAME", "Ignored");
-        assert_eq!(default_from(), None);
-
-        env::set_var("EMAIL_FROM", "noreply@example.com");
-        env::set_var("EMAIL_FROM_NAME", "");
-        assert_eq!(default_from(), Some(Address::new("noreply@example.com")));
-
-        env::set_var("EMAIL_FROM_NAME", "Missive");
-        assert_eq!(
-            default_from(),
             Some(Address::with_name("Missive", "noreply@example.com"))
         );
     }

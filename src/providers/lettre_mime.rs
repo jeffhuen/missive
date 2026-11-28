@@ -4,12 +4,12 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use lettre::{
+    Message,
     message::{
-        header::{ContentType, HeaderName, HeaderValue},
         Attachment as LettreAttachment, Mailbox, Mailboxes, MultiPart, MultiPartBuilder,
         SinglePart,
+        header::{ContentType, HeaderName, HeaderValue},
     },
-    Message,
 };
 
 use crate::address::Address;
@@ -1191,8 +1191,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_message_keep_bcc_encodes_non_ascii_raw_bcc_with_punycode_and_rfc2047_display_name(
-    ) {
+    async fn build_message_keep_bcc_encodes_non_ascii_raw_bcc_with_punycode_and_rfc2047_display_name()
+     {
         let unicode_name_and_idn = Email::new()
             .from("sender@example.com")
             .to("alice@example.com")

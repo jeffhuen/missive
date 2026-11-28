@@ -4,25 +4,35 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::{Email, EmailClient};
 //! use missive::providers::LocalMailer;
 //! use missive::testing::*;
 //!
-//! #[tokio::test]
-//! async fn test_welcome_flow() {
-//!     let mailer = LocalMailer::new();
+//! # tokio::runtime::Builder::new_current_thread()
+//! #     .enable_all()
+//! #     .build()
+//! #     .unwrap()
+//! #     .block_on(async {
+//! let mailer = LocalMailer::new();
+//! let client = EmailClient::new(mailer.clone())
+//!     .with_default_from("noreply@example.com");
 //!
-//!     // ... trigger email sending ...
+//! let email = Email::new()
+//!     .to("user@example.com")
+//!     .subject("Welcome aboard!")
+//!     .html_body("<h1>Welcome</h1>");
+//! client.deliver(email).await.unwrap();
 //!
-//!     assert_email_sent(&mailer);
-//!     assert_email_to(&mailer, "user@example.com");
-//!     assert_email_subject_contains(&mailer, "Welcome");
-//!     refute_email_to(&mailer, "admin@example.com");
+//! assert_email_sent(&mailer);
+//! assert_email_to(&mailer, "user@example.com");
+//! assert_email_subject_contains(&mailer, "Welcome");
+//! refute_email_to(&mailer, "admin@example.com");
 //!
-//!     // Regex matching
-//!     assert_email_subject_matches(&mailer, r"Welcome.*!");
-//!     assert_email_html_matches(&mailer, r"<h1>.*</h1>");
-//! }
+//! // Regex matching
+//! assert_email_subject_matches(&mailer, r"Welcome.*!");
+//! assert_email_html_matches(&mailer, r"<h1>.*</h1>");
+//! # });
 //! ```
 
 use regex::Regex;
@@ -33,6 +43,20 @@ use crate::storage::StoredEmail;
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+fn last_email_or_panic(emails: &[StoredEmail]) -> &StoredEmail {
+    let Some(last) = emails.first() else {
+        panic!("Expected at least one email to be sent, but none were sent");
+    };
+    last
+}
+
+fn compile_regex_or_panic(pattern: &str) -> Regex {
+    match Regex::new(pattern) {
+        Ok(re) => re,
+        Err(err) => panic!("Invalid regex pattern '{pattern}': {err}"),
+    }
+}
 
 /// Format a list of emails for error messages.
 fn format_email_summary(emails: &[StoredEmail]) -> String {
@@ -157,7 +181,12 @@ pub fn assert_no_emails_to(mailer: &LocalMailer, email: &str) {
             "Expected no email to be sent to '{}', but found one.\n\nMatching email:\n  Subject: \"{}\"\n  From: {}\n\nAll emails:\n{}",
             email,
             found_email.email.subject,
-            found_email.email.from.as_ref().map(|a| a.email.as_str()).unwrap_or("<none>"),
+            found_email
+                .email
+                .from
+                .as_ref()
+                .map(|a| a.email.as_str())
+                .unwrap_or("<none>"),
             format_email_summary(&emails)
         );
     }
@@ -222,9 +251,10 @@ where
 ///
 /// Panics if no emails were sent.
 pub fn get_last_email(mailer: &LocalMailer) -> StoredEmail {
-    mailer
-        .last_email()
-        .expect("Expected at least one email to be sent, but none were sent")
+    let Some(last) = mailer.last_email() else {
+        panic!("Expected at least one email to be sent, but none were sent");
+    };
+    last
 }
 
 /// Flush and return all emails from the mailer.
@@ -279,9 +309,7 @@ pub fn assert_email_from(mailer: &LocalMailer, from_email: &str) {
 /// Panics if no email was sent or HTML body doesn't contain text.
 pub fn assert_email_html_contains(mailer: &LocalMailer, text: &str) {
     let emails = mailer.emails();
-    let last = emails
-        .first()
-        .expect("Expected at least one email to be sent, but none were sent");
+    let last = last_email_or_panic(&emails);
     let html = last.email.html_body.as_deref().unwrap_or("");
 
     assert!(
@@ -300,9 +328,7 @@ pub fn assert_email_html_contains(mailer: &LocalMailer, text: &str) {
 /// Panics if no email was sent or text body doesn't contain text.
 pub fn assert_email_text_contains(mailer: &LocalMailer, text: &str) {
     let emails = mailer.emails();
-    let last = emails
-        .first()
-        .expect("Expected at least one email to be sent, but none were sent");
+    let last = last_email_or_panic(&emails);
     let body = last.email.text_body.as_deref().unwrap_or("");
 
     assert!(
@@ -321,9 +347,7 @@ pub fn assert_email_text_contains(mailer: &LocalMailer, text: &str) {
 /// Panics if no email was sent or no attachment with that name exists.
 pub fn assert_email_has_attachment(mailer: &LocalMailer, filename: &str) {
     let emails = mailer.emails();
-    let last = emails
-        .first()
-        .expect("Expected at least one email to be sent, but none were sent");
+    let last = last_email_or_panic(&emails);
     let has_attachment = last
         .email
         .attachments
@@ -358,10 +382,8 @@ pub fn assert_email_has_attachment(mailer: &LocalMailer, filename: &str) {
 /// Panics if no email was sent or subject doesn't match.
 pub fn assert_email_subject_matches(mailer: &LocalMailer, pattern: &str) {
     let emails = mailer.emails();
-    let last = emails
-        .first()
-        .expect("Expected at least one email to be sent, but none were sent");
-    let re = Regex::new(pattern).expect("Invalid regex pattern");
+    let last = last_email_or_panic(&emails);
+    let re = compile_regex_or_panic(pattern);
 
     assert!(
         re.is_match(&last.email.subject),
@@ -379,11 +401,9 @@ pub fn assert_email_subject_matches(mailer: &LocalMailer, pattern: &str) {
 /// Panics if no email was sent or HTML body doesn't match.
 pub fn assert_email_html_matches(mailer: &LocalMailer, pattern: &str) {
     let emails = mailer.emails();
-    let last = emails
-        .first()
-        .expect("Expected at least one email to be sent, but none were sent");
+    let last = last_email_or_panic(&emails);
     let html = last.email.html_body.as_deref().unwrap_or("");
-    let re = Regex::new(pattern).expect("Invalid regex pattern");
+    let re = compile_regex_or_panic(pattern);
 
     assert!(
         re.is_match(html),
@@ -401,11 +421,9 @@ pub fn assert_email_html_matches(mailer: &LocalMailer, pattern: &str) {
 /// Panics if no email was sent or text body doesn't match.
 pub fn assert_email_text_matches(mailer: &LocalMailer, pattern: &str) {
     let emails = mailer.emails();
-    let last = emails
-        .first()
-        .expect("Expected at least one email to be sent, but none were sent");
+    let last = last_email_or_panic(&emails);
     let text = last.email.text_body.as_deref().unwrap_or("");
-    let re = Regex::new(pattern).expect("Invalid regex pattern");
+    let re = compile_regex_or_panic(pattern);
 
     assert!(
         re.is_match(text),
@@ -451,8 +469,19 @@ pub fn refute_email_subject(mailer: &LocalMailer, subject: &str) {
         panic!(
             "Expected no email with subject '{}', but found one.\n\nMatching email:\n  To: [{}]\n  From: {}\n\nAll emails:\n{}",
             subject,
-            found_email.email.to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", "),
-            found_email.email.from.as_ref().map(|a| a.email.as_str()).unwrap_or("<none>"),
+            found_email
+                .email
+                .to
+                .iter()
+                .map(|a| a.email.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            found_email
+                .email
+                .from
+                .as_ref()
+                .map(|a| a.email.as_str())
+                .unwrap_or("<none>"),
             format_email_summary(&emails)
         );
     }

@@ -29,8 +29,13 @@ fn create_test_storage() -> Arc<MemoryStorage> {
 
 /// Find an available port for testing.
 fn get_test_addr() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+        panic!("failed to bind ephemeral loopback port for test");
+    };
+    let Ok(addr) = listener.local_addr() else {
+        panic!("failed to inspect ephemeral loopback port for test");
+    };
+    let port = addr.port();
     drop(listener);
     format!("127.0.0.1:{}", port)
 }

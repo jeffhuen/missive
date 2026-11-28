@@ -7,10 +7,11 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use missive::providers::AmazonSesMailer;
 //!
 //! let mailer = AmazonSesMailer::new("us-east-1", "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+//! # let _ = mailer;
 //! ```
 //!
 //! ## Configuration
@@ -21,7 +22,10 @@
 //!
 //! ## Provider Options
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//! use serde_json::json;
+//!
 //! let email = Email::new()
 //!     .from("sender@example.com")
 //!     .to("recipient@example.com")
@@ -32,6 +36,7 @@
 //!     ])
 //!     .provider_option("configuration_set_name", "my-config-set")
 //!     .provider_option("security_token", "session-token-for-iam-role");
+//! # assert_eq!(email.subject_line(), "Hello");
 //! ```
 //!
 //! ## Provider Options Reference
@@ -45,10 +50,16 @@
 //! When using IAM roles (e.g., on EC2 or ECS), fetch temporary credentials and pass
 //! the security token via provider options:
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//!
+//! let temporary_session_token = "IQoJb3JpZ2luX2VjE...";
 //! let email = Email::new()
-//!     // ...
+//!     .from("sender@example.com")
+//!     .to("recipient@example.com")
+//!     .subject("Hello")
 //!     .provider_option("security_token", temporary_session_token);
+//! # assert!(email.provider_options().contains_key("security_token"));
 //! ```
 
 use std::collections::HashSet;
@@ -229,7 +240,7 @@ impl AmazonSesMailer {
         body: &str,
         date_time: Timestamp,
         security_token: Option<&str>,
-    ) -> Vec<(String, String)> {
+    ) -> Result<Vec<(String, String)>, MailError> {
         let host = self.host_header();
         let amz_date_str = amz_datetime(date_time);
         let date = amz_date(date_time);
@@ -286,7 +297,7 @@ impl AmazonSesMailer {
         );
 
         // Generate signature
-        let signature = self.generate_signature(&string_to_sign, date_time);
+        let signature = self.generate_signature(&string_to_sign, date_time)?;
 
         // Build authorization header
         let authorization = format!(
@@ -296,38 +307,43 @@ impl AmazonSesMailer {
 
         headers.push(("Authorization".to_string(), authorization));
 
-        headers
+        Ok(headers)
     }
 
-    fn generate_signature(&self, string_to_sign: &str, date_time: Timestamp) -> String {
+    fn generate_signature(
+        &self,
+        string_to_sign: &str,
+        date_time: Timestamp,
+    ) -> Result<String, MailError> {
         let date = amz_date(date_time);
 
         // AWS4 + secret
         let k_secret = format!("AWS4{}", self.secret);
 
         // Sign date
-        let k_date = hmac_sha256(k_secret.as_bytes(), date.as_bytes());
+        let k_date = hmac_sha256(k_secret.as_bytes(), date.as_bytes())?;
 
         // Sign region
-        let k_region = hmac_sha256(&k_date, self.region.as_bytes());
+        let k_region = hmac_sha256(&k_date, self.region.as_bytes())?;
 
         // Sign service
-        let k_service = hmac_sha256(&k_region, SERVICE_NAME.as_bytes());
+        let k_service = hmac_sha256(&k_region, SERVICE_NAME.as_bytes())?;
 
         // Sign "aws4_request"
-        let k_signing = hmac_sha256(&k_service, b"aws4_request");
+        let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
 
         // Sign the string to sign
-        let signature = hmac_sha256(&k_signing, string_to_sign.as_bytes());
+        let signature = hmac_sha256(&k_signing, string_to_sign.as_bytes())?;
 
-        hex::encode(signature)
+        Ok(hex::encode(signature))
     }
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any size");
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, MailError> {
+    let mut mac = HmacSha256::new_from_slice(key)
+        .map_err(|_| MailError::Internal("HMAC-SHA256 key initialization failed".into()))?;
     mac.update(data);
-    mac.finalize().into_bytes().to_vec()
+    Ok(mac.finalize().into_bytes().to_vec())
 }
 
 fn hex_sha256(data: &[u8]) -> String {
@@ -787,7 +803,7 @@ impl Mailer for AmazonSesMailer {
         let body = self.build_body(raw).await?;
         let date_time = Timestamp::now();
 
-        let headers = self.sign_request(&body, date_time, security_token);
+        let headers = self.sign_request(&body, date_time, security_token)?;
         let url = self.base_url();
 
         let mut request = self.client.post(&url);
@@ -1250,7 +1266,9 @@ mod tests {
                 let raw = String::from_utf8(build_mime_message(&email).await.unwrap()).unwrap();
                 for (kind, expected) in [("plain", text), ("html", html)] {
                     let Some(expected) = expected else { continue };
-                    let headers = format!("Content-Type: text/{kind}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+                    let headers = format!(
+                        "Content-Type: text/{kind}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+                    );
                     let (_, body) = raw.split_once(&headers).unwrap();
                     let encoded = body
                         .split("\r\n--")
@@ -1425,7 +1443,9 @@ mod tests {
     fn sign_request_sets_sigv4_date_headers_and_credential_scope() {
         let mailer = AmazonSesMailer::new("us-east-1", "AKIAIOSFODNN7EXAMPLE", "secret");
         let ts: Timestamp = "2026-11-28T04:50:00Z".parse().unwrap();
-        let headers = mailer.sign_request("Action=SendRawEmail", ts, None);
+        let headers = mailer
+            .sign_request("Action=SendRawEmail", ts, None)
+            .unwrap();
 
         let amz_date_header = headers
             .iter()

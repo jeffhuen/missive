@@ -841,8 +841,8 @@ async fn deliver_rejects_invalid_from_subject_headers_and_personalization_addres
 
 #[tokio::test]
 async fn sendgrid_prepared_personalizations_rejected_by_other_providers() {
-    use missive::providers::{BrevoMailer, LocalMailer, ResendMailer};
     use missive::MailError;
+    use missive::providers::{BrevoMailer, LocalMailer, ResendMailer};
 
     let sendgrid = SendGridMailer::new("SG.test-api-key");
     let email = Email::new()

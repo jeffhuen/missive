@@ -32,9 +32,16 @@
 //!
 //! Users who want to avoid boxing can call methods directly on concrete types:
 //!
-//! ```ignore
-//! let mailer = ResendMailer::new(api_key);
-//! mailer.deliver(&email).await?;  // No dynamic dispatch
+//! ```rust,no_run
+//! # #[cfg(feature = "resend")]
+//! # async fn example(email: missive::Email) -> Result<(), missive::MailError> {
+//! use missive::Mailer;
+//! use missive::providers::ResendMailer;
+//!
+//! let mailer = ResendMailer::new("re_xxxxx");
+//! mailer.deliver(&email).await?; // No dynamic dispatch
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! The boxing only occurs when using `Arc<dyn Mailer>` (global mailer, runtime
@@ -96,7 +103,9 @@ impl DeliveryResult {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```rust,no_run
+/// # #[cfg(feature = "smtp")]
+/// # async fn example() -> Result<(), missive::MailError> {
 /// use missive::{Email, Mailer};
 /// use missive::providers::SmtpMailer;
 ///
@@ -112,6 +121,8 @@ impl DeliveryResult {
 ///
 /// let result = mailer.deliver(&email).await?;
 /// println!("Sent with ID: {}", result.message_id);
+/// # Ok(())
+/// # }
 /// ```
 #[cfg_attr(
     all(target_family = "wasm", target_os = "unknown"),
@@ -180,16 +191,33 @@ pub trait Mailer: MailerThreadSafety {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
-    ///     for email in emails {
-    ///         if !email.attachments().is_empty() {
-    ///             return Err(MailError::UnsupportedFeature(
-    ///                 "attachments not supported in batch sends".into()
-    ///             ));
-    ///         }
+    /// ```rust
+    /// use async_trait::async_trait;
+    /// use missive::{DeliveryResult, MailError, Mailer, PreparedEmail};
+    ///
+    /// struct NoAttachmentBatchMailer;
+    ///
+    /// #[async_trait]
+    /// impl Mailer for NoAttachmentBatchMailer {
+    ///     async fn deliver_prepared(
+    ///         &self,
+    ///         email: &PreparedEmail,
+    ///     ) -> Result<DeliveryResult, MailError> {
+    ///         email.ensure_provider(self.provider_name())?;
+    ///         Ok(DeliveryResult::new("msg-1"))
     ///     }
-    ///     Ok(())
+    ///
+    ///     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+    ///         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+    ///         for email in emails {
+    ///             if !email.attachments().is_empty() {
+    ///                 return Err(MailError::UnsupportedFeature(
+    ///                     "attachments not supported in batch sends".into(),
+    ///                 ));
+    ///             }
+    ///         }
+    ///         Ok(())
+    ///     }
     /// }
     /// ```
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {

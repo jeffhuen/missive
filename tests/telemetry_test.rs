@@ -1,8 +1,10 @@
+//! Integration tests for tracing spans, events, and metrics.
+
 #![cfg(feature = "local")]
 
 use missive::providers::{LocalMailer, LoggerMailer};
-use missive::{configure, deliver, deliver_with, mailer, reset, try_configure, Email, MailError};
-use std::sync::{Arc, Mutex};
+use missive::{Email, MailError, configure, deliver, deliver_with, mailer, reset, try_configure};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -32,7 +34,7 @@ impl Subscriber for CapturingSubscriber {
         let mut visitor = FieldVisitor::default();
         attrs.record(&mut visitor);
 
-        let mut spans = self.spans.lock().unwrap();
+        let mut spans = self.spans.lock().unwrap_or_else(PoisonError::into_inner);
         spans.push(CapturedTelemetry {
             name: attrs.metadata().name().to_string(),
             level: Some(*attrs.metadata().level()),
@@ -47,7 +49,12 @@ impl Subscriber for CapturingSubscriber {
         values.record(&mut visitor);
 
         let span_index = span.clone().into_u64() as usize - 1;
-        if let Some(captured) = self.spans.lock().unwrap().get_mut(span_index) {
+        if let Some(captured) = self
+            .spans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(span_index)
+        {
             captured.fields.extend(visitor.fields);
         }
     }
@@ -58,11 +65,14 @@ impl Subscriber for CapturingSubscriber {
         let mut visitor = FieldVisitor::default();
         event.record(&mut visitor);
 
-        self.events.lock().unwrap().push(CapturedTelemetry {
-            name: event.metadata().name().to_string(),
-            level: Some(*event.metadata().level()),
-            fields: visitor.fields,
-        });
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(CapturedTelemetry {
+                name: event.metadata().name().to_string(),
+                level: Some(*event.metadata().level()),
+                fields: visitor.fields,
+            });
     }
 
     fn enter(&self, _span: &Id) {}
@@ -207,11 +217,13 @@ async fn configure_overwrite_emits_warning_and_try_configure_preserves_existing(
     let err = try_configure(LoggerMailer::new()).unwrap_err();
     assert!(matches!(err, MailError::Configuration(_)));
     assert_eq!(mailer().unwrap().provider_name(), "local");
-    assert!(events
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|event| event.level != Some(Level::WARN)));
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| event.level != Some(Level::WARN))
+    );
 
     configure(LoggerMailer::new());
     assert_eq!(mailer().unwrap().provider_name(), "logger");
@@ -241,7 +253,7 @@ async fn configure_overwrite_emits_warning_and_try_configure_preserves_existing(
 #[cfg(feature = "metrics")]
 mod metrics_tests {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     use async_trait::async_trait;
     use metrics::{
@@ -265,7 +277,7 @@ mod metrics_tests {
             key_labels.sort();
             self.values
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .get(&(name.to_string(), key_labels))
                 .copied()
                 .unwrap_or(0)
@@ -279,12 +291,20 @@ mod metrics_tests {
 
     impl CounterFn for MapCounter {
         fn increment(&self, value: u64) {
-            let mut values = self.store.values.lock().unwrap();
+            let mut values = self
+                .store
+                .values
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             *values.entry(self.key.clone()).or_insert(0) += value;
         }
 
         fn absolute(&self, value: u64) {
-            let mut values = self.store.values.lock().unwrap();
+            let mut values = self
+                .store
+                .values
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             values.insert(self.key.clone(), value);
         }
     }

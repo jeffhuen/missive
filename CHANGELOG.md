@@ -1,126 +1,85 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
 
-### Changed
+## [0.8.0] - 2026-11-28
 
-- **Breaking:** Marked `MailError::ProviderError` and
-  `MailError::AttachmentReadError` struct variants as `#[non_exhaustive]` so
-  downstream pattern matches require `..`.
-- **Breaking:** Replaced `chrono::DateTime<chrono::Utc>` with `jiff::Timestamp`
-  in `StoredEmail::sent_at` and `ResendEmailExt::resend_scheduled_at`, and
-  migrated Amazon SES SigV4 timestamps from `chrono` to `jiff`.
-- **Breaking:** Upgraded `askama` from `0.13` to `0.16` for the `templates`
-  feature.
-- **Breaking:** Changed the `full` feature bundle to enable `preview` instead of
-  `preview-axum`.
-- **Breaking:** Changed `Email::headers()` (and internal `Email.headers` JSON
-  serialization) from `HashMap<String, String>` to `Vec<(String, String)>`
-  (matching `Attachment::headers()`), and changed `EmailListItem.headers` and
-  `AttachmentInfo.headers` in `missive::preview::core` to
-  `Vec<(String, String)>`. `Email::header()` now appends headers in
-  deterministic insertion order and preserves repeated header names (such as
-  `X-*` or `Received`) instead of overwriting previous values. Postmark,
-  SocketLabs, Mailgun, and Amazon SES preserve insertion order and repeatable
-  headers (Amazon SES rejects duplicate AWS-restricted single-occurrence
-  headers such as `References`, `List-Unsubscribe`, `List-Id`, `Comments`,
-  `Keywords`, `Accept-Language`, `DKIM-Signature`, `From`, `To`, `Subject`, or
-  `Message-ID` with `MailError::UnsupportedFeature`). JMAP emits RFC 8621
-  section 4.1.3 `header:<name>` and `header:<name>:all` properties on
-  `Email/set.create`, preserving per-name value order while cross-name
-  interleaving order is controlled by the JMAP server; JMAP rejects top-level
-  `Content-*` custom headers, custom headers that collide with emitted
-  structured `Email` fields (`from`, `to`, `subject`, `cc`, `bcc`, `replyTo`),
-  and duplicate RFC 5322 / RFC 8621 singleton headers (`Date`, `From`,
-  `Sender`, `Reply-To`, `To`, `Cc`, `Bcc`, `Message-ID`, `In-Reply-To`,
-  `References`, `Subject`, `MIME-Version`) with
-  `MailError::UnsupportedFeature` before delivery. Single-value providers
-  (Resend, SendGrid, Brevo, Mailjet, Mailtrap, SMTP, Proton Bridge, Gmail)
-  serialize unique headers in insertion order and reject ASCII
-  case-insensitive duplicate header names with `MailError::UnsupportedFeature`
-  before delivery. On `lettre`-backed transports (SMTP, Proton Bridge, Gmail),
-  custom headers that override a prebuilt MIME header (`From`, `Subject`, or a
-  structured `Reply-To`) replace that prebuilt header in place at its generated
-  position (body-managed `Content-Type` and `MIME-Version` are applied by
-  `lettre` after custom headers and are excluded from this guarantee), while
-  all other unique custom headers and raw `To`/`Cc`/`Bcc` overrides preserve
-  exact insertion order.
-- **Breaking:** Removed `impl Deref<Target = Email>` from `PreparedEmail`. Read
-  fields directly through `PreparedEmail` accessors (`from_address()`,
-  `to_addresses()`, `cc_addresses()`, `bcc_addresses()`,
-  `reply_to_addresses()`, `subject_line()`, `text_body_content()`,
-  `html_body_content()`, `attachments()`, `headers()`, `header_value()`,
-  `header_values()`, `assigns()`, `private()`, `provider_options()`,
-  `all_recipients()`, `unique_recipients()`) or `as_email()`.
-- **Breaking:** Encapsulated fields on all provider configuration structs
-  (`ApiKeyConfig`, `ResendConfig`, `SmtpConfig`, `MailgunConfig`,
-  `AmazonSesConfig`, `MailtrapConfig`, `MailjetConfig`, `SocketLabsConfig`,
-  `ProtonBridgeConfig`, `JmapConfig`) behind validated constructors, builder
-  methods, and non-secret read accessors. Replaced `JmapAuthConfig` with
-  non-secret `JmapAuthKind` inspected through `JmapConfig::auth_kind()`.
-- **Breaking:** Replaced `SendGridMailer::compress(bool)` with
-  `SendGridMailer::compression(SendGridCompression)` and
-  `SendGridMailer::with_gzip()`.
-- **Breaking:** Replaced `LoggerMailer::log_full(bool)` with
-  `LoggerMailer::verbosity(LoggerVerbosity)` and changed
-  `MailerConfig::Logger { full: bool }` to
-  `MailerConfig::Logger { verbosity: LoggerVerbosity }`.
-- **Breaking:** Replaced `pub use config::*;` in `src/lib.rs` with explicit
-  feature-gated re-exports.
-- Moved internal interceptor tracking off `Email` onto `PreparedEmail` and
-  routed all `WithInterceptor` deliveries through `Mailer`'s single
-  `prepare_email` -> `deliver_prepared` / `deliver_many_prepared` pipeline.
-- Updated `missive::configure` and `missive::configure_arc` to emit a
-  `tracing::warn!` event naming both the previous and replacement providers when
-  overwriting an already-configured global mailer.
+### Breaking changes
 
-### Added
+- Raised the Rust edition to `2024` and declared `rust-version = "1.96"` in `Cargo.toml`.
+- Removed infallible `From<&str>` and `From<String>` implementations for `Address`. Parse addresses with `Address::parse`, `Address::parse_with_name`, `FromStr`, or `TryFrom`.
+- Removed `impl Deref<Target = Email>` from `PreparedEmail`. Read fields through `PreparedEmail` accessors (`from_address()`, `to_addresses()`, `cc_addresses()`, `bcc_addresses()`, `reply_to_addresses()`, `subject_line()`, `text_body_content()`, `html_body_content()`, `attachments()`, `headers()`, `header_value()`, `header_values()`, `assigns()`, `private()`, `provider_options()`, `all_recipients()`, `unique_recipients()`) or `as_email()`.
+- Changed `Email::headers()` (and serialized `Email.headers` JSON) from `HashMap<String, String>` to `Vec<(String, String)>`, matching `Attachment::headers()`. Changed `EmailListItem.headers` and `AttachmentInfo.headers` in `missive::preview::core` to `Vec<(String, String)>`. `Email::header()` appends headers in deterministic insertion order and preserves repeated header names instead of overwriting earlier values. Single-value providers (Resend, SendGrid, Brevo, Mailjet, Mailtrap, SMTP, Proton Bridge, and Gmail) reject ASCII case-insensitive duplicate header names with `MailError::UnsupportedFeature` before delivery. Amazon SES rejects duplicate AWS-restricted single-occurrence headers, and JMAP rejects top-level `Content-*` headers, custom headers that collide with emitted structured `Email` fields, and duplicate RFC 5322 or RFC 8621 singleton headers with `MailError::UnsupportedFeature`.
+- Marked `MailError::ProviderError`, `MailError::AttachmentReadError`, and `MailError::BatchFailure` struct variants as `#[non_exhaustive]`, so downstream pattern matches require `..`.
+- Encapsulated all fields on provider configuration structs (`ApiKeyConfig`, `ResendConfig`, `SmtpConfig`, `MailgunConfig`, `AmazonSesConfig`, `MailtrapConfig`, `MailjetConfig`, `SocketLabsConfig`, `ProtonBridgeConfig`, and `JmapConfig`) behind validated constructors, builders, and non-secret accessors. Replaced `JmapAuthConfig` with non-secret `JmapAuthKind` read through `JmapConfig::auth_kind()`.
+- Replaced `SendGridMailer::compress(bool)` with `SendGridMailer::compression(SendGridCompression)` and `SendGridMailer::with_gzip()`.
+- Replaced `LoggerMailer::log_full(bool)` with `LoggerMailer::verbosity(LoggerVerbosity)` and changed `MailerConfig::Logger { full: bool }` to `MailerConfig::Logger { verbosity: LoggerVerbosity }`.
+- Replaced `pub use config::*;` in `src/lib.rs` with explicit feature-gated re-exports.
+- Replaced `chrono::DateTime<chrono::Utc>` with `jiff::Timestamp` in `StoredEmail::sent_at` and `ResendEmailExt::resend_scheduled_at`.
+- Upgraded `askama` from `0.13` to `0.16` for the `templates` feature (with `default-features = false, features = ["std"]`).
+- Changed `JmapBuilder::build()` to return `Result<JmapMailer, MailError>` and reject missing or blank credentials at build time.
+- Changed `SmtpMailer::new` and `SmtpConfig::new` to default port `465` to implicit TLS (`TlsMode::Tls`) instead of STARTTLS, and added a 30-second default network timeout.
+- Changed the `full` feature bundle to enable standalone `preview` instead of `preview-axum`.
+- Removed the `preview-axum` and `preview-actix` features along with `mailbox_router`, `mailbox_router_with_config`, `ActixAppState`, `actix_configure`, and direct `axum`, `actix-web`, and `tower-http` dependencies.
+- Removed the deprecated `missive::local_storage()` function.
 
-- Added `missive::try_configure` and `missive::try_configure_arc` to fail with
-  `MailError::Configuration` when a global mailer is already set without
-  replacing it.
-- Added opaque `PrepareContext` and `Mailer::prepare_with_context` (with a
-  default implementation delegating to `prepare_email`) so custom `Mailer`
-  middleware wrapping an inner mailer can forward preparation while preserving
-  crate-internal interceptor tracking state across partial-stack `PreparedEmail`
-  delivery.
-- Added `SendGridCompression`, `LoggerVerbosity`, and `JmapAuthKind` enums, and
-  exposed direct read accessors on `PreparedEmail`.
-- Added `Email::replace_header()`, `Email::header_value()`, and
-  `Email::header_values()` for case-insensitive header replacement and lookup.
-- Added an optional structured `code: Option<String>` field to
-  `MailError::ProviderError`, along with `MailError::provider_with_code(...)`
-  and `MailError::provider_code()`.
-- Exposed `missive::preview::core` publicly (including `delete_email`,
-  `get_attachment`, `AttachmentError`, `safe_content_type`, and
-  `content_disposition_attachment`) so callers can wire mailbox preview routes
-  into any HTTP framework.
+### Security
 
-### Removed
-
-- **Breaking:** Removed the deprecated `missive::local_storage()` function.
-  Create `LocalMailer` explicitly and pass `mailer.storage()` to preview APIs
-  instead.
-- **Breaking:** Removed the `preview-axum` and `preview-actix` features along
-  with `mailbox_router`, `mailbox_router_with_config`, `ActixAppState`,
-  `actix_configure`, and their direct `axum`, `actix-web`, and `tower-http`
-  dependencies. Use the standalone `preview` server or build custom routes with
-  `missive::preview::core`.
+- Redacted provider credentials and custom endpoint URLs from configuration `Debug` output.
+- Redacted provider error diagnostics across all HTTP adapters with per-provider static error-code allowlists so raw response bodies, PII, and credential-shaped tokens are not echoed into `MailError`.
+- Added a 30-second default timeout to HTTP requests made by default provider clients and to SMTP delivery connections, with a separate bounded timeout for SMTP `QUIT` cleanup after `DATA 250`.
+- Bounded all HTTP provider response body reads to 1 MiB, including incremental streaming on `wasm32-unknown-unknown`, while preserving HTTP status codes on post-header body read errors.
+- Hardened the preview UI and `missive::preview::core`: added `Content-Security-Policy: sandbox` to rendered HTML previews, escaped attachment download `Content-Disposition` filenames, sanitized `Content-Type` headers, redacted sensitive `provider_options` keys, and validated email UUIDs and attachment indices in the preview script.
+- Rejected lone or blank SMTP credentials, invalid `provider_options` types and nested schemas, and unescaped URL path segments in provider endpoints such as the Mailgun domain.
+- Enforced `unsafe_code = "forbid"` in `Cargo.toml` `[lints.rust]`.
 
 ### Fixed
 
-- Redacted provider credentials from configuration `Debug` output.
-- Added a 30-second timeout to HTTP requests made by default provider clients.
-- Bounded all HTTP provider response body reads to 1 MiB (including incremental
-  streaming on `wasm32-unknown-unknown`) and preserved known HTTP status codes
-  when post-header body reads fail.
-- Redacted provider error diagnostics across all HTTP adapters using
-  per-provider static error-code allowlists, avoiding echoing raw response
-  bodies, PII, or credential-shaped tokens.
-- Centralized `User-Agent` attachment and native `reqwest` auth/JSON helpers on
-  the shared HTTP client.
-- Fixed `MailtrapMailer` returning a fabricated UUID when a 2xx response omits
-  `message_ids`; it now returns `MailError::ProviderError`.
+- Fixed `MailtrapMailer` returning a fabricated UUID when a 2xx response omits `message_ids`. It now returns `MailError::ProviderError`.
+- Fixed Amazon SES raw MIME body encoding and XML response parsing to validate XML declarations, quoted attributes, UTF-8, and US-ASCII byte rules.
+- Fixed JMAP session handling to cache identity and drafts mailbox IDs, refresh discovery after stale ID rejections, and preserve the first delivery error.
+- Fixed SMTP and Gmail inline attachments by sharing MIME assembly in `lettre_mime`, setting the `multipart/related` root type, validating inline content IDs, and preserving the `Bcc` header in `GmailMailer` RFC 2822 payloads.
+- Fixed `lettre`-backed custom header handling so overriding a prebuilt `From`, `Subject`, or structured `Reply-To` header replaces it in place while unique custom headers and raw `To`, `Cc`, and `Bcc` overrides preserve insertion order.
+- Fixed RFC 2047 encoded-word detection to run in linear O(n) time and avoided double-encoding verbatim raw recipient headers.
+- Fixed standalone preview server responsiveness during slow attachment downloads by offloading up to eight concurrent downloads to background workers and keeping pipelined requests off the receive loop.
+- Fixed single-provider `dead_code` warnings in `src/attachment.rs` under `unsent`, `mailgun`, and `gmail`.
+- Fixed all `missing_docs` and rustdoc warnings so `RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps` builds clean.
+- Fixed avoidable hot-path allocations in `src/client.rs` (counting recipients without allocating a temporary `Vec`) and `src/lib.rs::deliver_many` (passing `emails.iter().cloned()` directly instead of `emails.to_vec()`).
+
+### Added
+
+- Added `MailError::BatchFailure` with `MailError::batch_failure()` and `MailError::batch_results()` to report per-message partial batch outcomes in input order.
+- Added structured `code: Option<String>` to `MailError::ProviderError`, along with `MailError::provider_with_code()` and `MailError::provider_code()`.
+- Added `Email::replace_header()`, `Email::header_value()`, and `Email::header_values()` for case-insensitive header replacement and lookup.
+- Added `Email::unique_recipients()` and `PreparedEmail::unique_recipients()` implementing RFC 5321 duplicate-recipient deduplication with `To > Cc > Bcc` precedence, case-sensitive local parts, and ASCII-lowercased IDN domains.
+- Added `PreparedEmail::provider_scope()`, `PreparedEmail::ensure_provider()`, and `PreparedEmail::ensure_all_for_provider()` to keep provider-scoped prepared messages isolated to their owning provider.
+- Added opaque `PrepareContext` and `Mailer::prepare_with_context()` so custom `Mailer` middleware can forward preparation while preserving crate-internal interceptor tracking state.
+- Added `missive::try_configure()` and `missive::try_configure_arc()` to fail with `MailError::Configuration` when a global mailer is already set.
+- Added `SmtpBuilder::timeout()` and `SmtpBuilder::no_timeout()` for explicit SMTP timeout control.
+- Added `SendGridCompression`, `LoggerVerbosity`, and `JmapAuthKind` enums.
+- Added public `missive::preview::core` helpers (`delete_email`, `get_attachment`, `AttachmentError`, `safe_content_type`, and `content_disposition_attachment`) for integrating preview routes into custom HTTP frameworks.
+- Added RFC 5321 IPv4 and IPv6 address literal support in `Address` validation.
+- Added `docs/migration-v0.8.md` covering every v0.7 to v0.8 breaking change.
+- Added central `[lints.rust]` and `[lints.clippy]` configuration in `Cargo.toml`, `clippy.toml` test exemptions, and expanded CI checks covering `--no-default-features`, every single feature under `-D warnings`, MSRV `1.96`, and `cargo doc`.
+
+### Changed
+
+- Unified validation around `PreparedEmail` so direct mailer calls, `EmailClient`, batch delivery, and `WithInterceptor` all pass through one preparation and delivery pipeline.
+- Moved internal interceptor tracking off `Email` onto `PreparedEmail` and routed `WithInterceptor` through `prepare_with_context`, `deliver_prepared`, and `deliver_many_prepared`.
+- Updated `missive::configure()` and `missive::configure_arc()` to emit a `tracing::warn!` event naming both the previous and replacement providers when overwriting an existing global mailer.
+- Centralized `User-Agent` attachment and HTTP helpers on the shared `HttpClient`.
+- Replaced `parking_lot` with `std::sync::RwLock` and `std::sync::Mutex` with explicit poison handling.
+- Narrowed `reqwest`'s `multipart` feature to the `mailgun` feature only so other HTTP providers do not compile multipart support.
+- Migrated Amazon SES SigV4 timestamps from `chrono` to `jiff`.
+- Converted `src/` doctests from `rust,ignore` to runnable and `rust,no_run` compile-checked examples.
+- Added `readme` and `documentation` package metadata to `Cargo.toml`.
+
+### Removed
+
+- Removed the `parking_lot` dependency.
+- Removed the `chrono` dependency.
+- Removed the `preview-axum` and `preview-actix` features and their `axum`, `actix-web`, and `tower-http` dependencies.
+- Removed the deprecated `missive::local_storage()` function.
 
 ## [0.7.0] - 2026-05-28
 
@@ -275,3 +234,15 @@
   `ToAddress` trait.
 - Added local testing helpers and in-memory mail storage.
 - Added mailbox preview UI for development.
+
+[Unreleased]: https://github.com/jeffhuen/missive/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/jeffhuen/missive/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/jeffhuen/missive/compare/v0.6.2...v0.7.0
+[0.6.2]: https://github.com/jeffhuen/missive/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/jeffhuen/missive/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/jeffhuen/missive/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/jeffhuen/missive/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/jeffhuen/missive/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/jeffhuen/missive/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/jeffhuen/missive/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/jeffhuen/missive/releases/tag/v0.1.0

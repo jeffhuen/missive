@@ -1,7 +1,9 @@
+//! Integration tests for EmailClient and global delivery facades.
+
 #![cfg(feature = "local")]
 
 use missive::providers::LocalMailer;
-use missive::{deliver_with, Email, EmailClient, MailError, Mailer, Storage};
+use missive::{Email, EmailClient, MailError, Mailer, Storage, deliver_with};
 
 #[tokio::test]
 async fn email_client_delivers_with_default_sender() {

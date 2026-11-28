@@ -122,10 +122,12 @@ async fn can_simulate_failure() {
 
     let result = mailer.deliver(&email).await;
     assert!(result.is_err());
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("SMTP connection refused"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("SMTP connection refused")
+    );
 
     // Clear failure
     mailer.clear_failure();

@@ -1,3 +1,5 @@
+//! Integration tests for public field accessors.
+
 use missive::{Address, Attachment, AttachmentType, Email, PreparedEmail};
 
 #[test]

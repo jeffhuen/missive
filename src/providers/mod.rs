@@ -662,11 +662,12 @@ fn map_optional_addresses<T>(
     }
 }
 
-#[cfg(all(test, feature = "_http"))]
+#[cfg(test)]
+#[cfg(feature = "_http")]
 mod tests {
     use super::{
-        default_http_client, read_bounded_bytes, read_bounded_json, read_bounded_stream,
-        unparseable_json_error, HttpClient, DEFAULT_HTTP_TIMEOUT, MAX_RESPONSE_BYTES, USER_AGENT,
+        DEFAULT_HTTP_TIMEOUT, HttpClient, MAX_RESPONSE_BYTES, USER_AGENT, default_http_client,
+        read_bounded_bytes, read_bounded_json, read_bounded_stream, unparseable_json_error,
     };
 
     #[test]
@@ -715,8 +716,8 @@ mod tests {
     #[tokio::test]
     async fn read_bounded_stream_aborts_immediately_on_overflow_without_polling_further() {
         use std::pin::Pin;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::{Context, Poll};
 
         struct InfiniteChunkStream {
@@ -977,8 +978,8 @@ mod option_and_path_tests {
     use serde_json::json;
 
     use super::{
-        encode_url_path_segment, ensure_unique_header_names, option_bool, option_i64,
-        option_name_value_list, option_object, option_str, option_string_list, OrderedHeaders,
+        OrderedHeaders, encode_url_path_segment, ensure_unique_header_names, option_bool,
+        option_i64, option_name_value_list, option_object, option_str, option_string_list,
     };
     use crate::{Email, MailError};
 
@@ -1147,9 +1148,11 @@ mod option_and_path_tests {
 
         assert!(ensure_unique_header_names(&[], "TestProvider").is_ok());
         assert!(ensure_unique_header_names(&headers[..1], "TestProvider").is_ok());
-        assert!(OrderedHeaders::from_unique_headers(&[], "TestProvider")
-            .unwrap()
-            .is_none());
+        assert!(
+            OrderedHeaders::from_unique_headers(&[], "TestProvider")
+                .unwrap()
+                .is_none()
+        );
 
         let ordered = OrderedHeaders::from_unique_headers(&headers, "TestProvider")
             .unwrap()

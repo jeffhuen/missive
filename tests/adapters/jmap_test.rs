@@ -2,7 +2,7 @@
 
 use missive::providers::JmapMailer;
 use missive::{Email, MailError, Mailer};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 

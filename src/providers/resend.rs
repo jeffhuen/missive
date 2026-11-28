@@ -2,18 +2,20 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use missive::providers::ResendMailer;
 //!
 //! let mailer = ResendMailer::new("re_xxxxx");
+//! # let _ = mailer;
 //! ```
 //!
 //! ## Provider Options
 //!
 //! Resend-specific options should be set via [`ResendEmailExt`]:
 //!
-//! ```rust,ignore
+//! ```rust
 //! use jiff::Timestamp;
+//! use missive::Email;
 //! use missive::providers::ResendEmailExt;
 //!
 //! let email = Email::new()
@@ -23,21 +25,25 @@
 //!     .resend_tag("category", "welcome")
 //!     .resend_scheduled_at(Timestamp::now())
 //!     .resend_idempotency_key("unique-key-123");
+//! # assert_eq!(email.subject_line(), "Hello");
 //! ```
 //!
 //! ## Template Support
 //!
 //! Send emails using Resend templates:
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//! use serde_json::json;
+//!
 //! // Template without variables
-//! let email = Email::new()
+//! let simple = Email::new()
 //!     .from("sender@example.com")
 //!     .to("recipient@example.com")
 //!     .provider_option("template", json!({"id": "welcome-template"}));
 //!
 //! // Template with variables
-//! let email = Email::new()
+//! let with_vars = Email::new()
 //!     .from("sender@example.com")
 //!     .to("recipient@example.com")
 //!     .provider_option("template", json!({
@@ -47,6 +53,8 @@
 //!             "action_url": "https://example.com/activate"
 //!         }
 //!     }));
+//! # assert!(simple.provider_options().contains_key("template"));
+//! # assert!(with_vars.provider_options().contains_key("template"));
 //! ```
 
 use async_trait::async_trait;
@@ -247,8 +255,7 @@ fn is_resend_template_var_map(value: &Value) -> bool {
 fn parse_resend_template(
     email: &Email,
 ) -> Result<Option<serde_json::Map<String, Value>>, MailError> {
-    const EXPECTED: &str =
-        "JSON object with non-empty string `id` and optional `variables` mapping to strings or numbers";
+    const EXPECTED: &str = "JSON object with non-empty string `id` and optional `variables` mapping to strings or numbers";
     let Some(map) = super::option_object(email, "template")? else {
         return Ok(None);
     };
@@ -258,15 +265,15 @@ fn parse_resend_template(
     if id.is_empty() {
         return Err(super::invalid_provider_option("template", EXPECTED));
     }
-    if let Some(variables) = map.get("variables") {
-        if !is_resend_template_var_map(variables) {
-            return Err(super::invalid_provider_option("template", EXPECTED));
-        }
+    if let Some(variables) = map.get("variables")
+        && !is_resend_template_var_map(variables)
+    {
+        return Err(super::invalid_provider_option("template", EXPECTED));
     }
-    if let Some(data) = map.get("data") {
-        if !is_resend_template_var_map(data) {
-            return Err(super::invalid_provider_option("template", EXPECTED));
-        }
+    if let Some(data) = map.get("data")
+        && !is_resend_template_var_map(data)
+    {
+        return Err(super::invalid_provider_option("template", EXPECTED));
     }
     Ok(Some(map.clone()))
 }
@@ -430,9 +437,12 @@ struct ResendAttachment {
     content_id: Option<String>,
 }
 
+/// Key-value analytics tag attached to a Resend message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResendTag {
+    /// Tag name.
     pub name: String,
+    /// Tag value.
     pub value: String,
 }
 

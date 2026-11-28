@@ -18,7 +18,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
 
   clippy:
     name: Clippy
@@ -40,18 +40,68 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features
 
-  feature-checks:
-    name: Feature Check (${{ matrix.feature }})
+  doc:
+    name: Rustdoc
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        feature: [preview, dev, metrics, templates]
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --no-default-features --features "${{ matrix.feature }}"
+      - name: Check rustdoc warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --all-features --no-deps
+
+  msrv:
+    name: MSRV (1.96)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.96
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-features --all-targets
+
+  feature-checks:
+    name: Feature Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check no-default-features and every single feature
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          set -euo pipefail
+          echo "::group::no-default-features"
+          cargo check --no-default-features
+          echo "::endgroup::"
+          for feature in \
+            smtp \
+            resend \
+            unsent \
+            postmark \
+            sendgrid \
+            brevo \
+            mailgun \
+            amazon_ses \
+            mailtrap \
+            mailjet \
+            socketlabs \
+            gmail \
+            protonbridge \
+            jmap \
+            local \
+            preview \
+            dev \
+            metrics \
+            templates \
+            full
+          do
+            echo "::group::feature=${feature}"
+            cargo check --no-default-features --features "${feature}"
+            echo "::endgroup::"
+          done
 
   package:
     name: Package
@@ -70,8 +120,12 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --target wasm32-unknown-unknown --no-default-features --features wasm
-      - run: cargo check --target wasm32-unknown-unknown --no-default-features --features "wasm,resend,unsent,postmark,sendgrid,brevo,amazon_ses,mailtrap,mailjet,socketlabs,jmap,local"
+      - env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --target wasm32-unknown-unknown --no-default-features --features wasm
+      - env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --target wasm32-unknown-unknown --no-default-features --features "wasm,resend,unsent,postmark,sendgrid,brevo,amazon_ses,mailtrap,mailjet,socketlabs,jmap,local"
       - name: Native-only feature diagnostics
         run: |
           set +e
@@ -81,10 +135,11 @@ jobs:
           test "$rc" -ne 0
           printf '%s\n' "$output" | grep -F "native-only on wasm32-unknown-unknown"
           ! printf '%s\n' "$output" | grep -F "unresolved module or unlinked crate"
-      - name: Supported WASM providers avoid Tokio
+      - name: Supported WASM providers avoid Tokio and parking_lot
         run: |
           tree=$(cargo tree --target wasm32-unknown-unknown --no-default-features --features "wasm,resend" --edges normal)
           ! printf '%s\n' "$tree" | grep -F "tokio v"
+          ! printf '%s\n' "$tree" | grep -F "parking_lot"
 
   audit:
     name: Security Audit

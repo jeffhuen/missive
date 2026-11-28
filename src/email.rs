@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::address::{validate_header_component, validate_no_control_chars, Address, ToAddress};
+use crate::address::{Address, ToAddress, validate_header_component, validate_no_control_chars};
 use crate::attachment::Attachment;
 use crate::error::MailError;
 
@@ -444,12 +444,12 @@ impl PreparedEmail {
     /// [`deliver_prepared`](crate::Mailer::deliver_prepared) and any overridden
     /// [`deliver_many_prepared`](crate::Mailer::deliver_many_prepared).
     pub fn ensure_provider(&self, provider: &'static str) -> Result<(), MailError> {
-        if let Some(expected) = self.provider_scope {
-            if expected != provider {
-                return Err(MailError::BuildError(format!(
-                    "prepared email is scoped to provider '{expected}' and cannot be delivered by '{provider}'"
-                )));
-            }
+        if let Some(expected) = self.provider_scope
+            && expected != provider
+        {
+            return Err(MailError::BuildError(format!(
+                "prepared email is scoped to provider '{expected}' and cannot be delivered by '{provider}'"
+            )));
         }
         Ok(())
     }
@@ -779,10 +779,16 @@ impl Email {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// Email::new()
+    /// ```rust
+    /// use missive::Email;
+    ///
+    /// let email = Email::new()
     ///     .provider_option("template_id", "welcome-email")
-    ///     .provider_option("tags", vec!["signup", "welcome"])
+    ///     .provider_option("tags", vec!["signup", "welcome"]);
+    /// assert_eq!(
+    ///     email.provider_options().get("template_id").and_then(|v| v.as_str()),
+    ///     Some("welcome-email")
+    /// );
     /// ```
     #[must_use = "provider_option returns a modified email; chain or assign the returned value"]
     pub fn provider_option(
@@ -798,10 +804,16 @@ impl Email {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// Email::new()
+    /// ```rust
+    /// use missive::Email;
+    ///
+    /// let email = Email::new()
     ///     .assign("username", "alice")
-    ///     .assign("action_url", "https://example.com/verify")
+    ///     .assign("action_url", "https://example.com/verify");
+    /// assert_eq!(
+    ///     email.assigns().get("username").and_then(|v| v.as_str()),
+    ///     Some("alice")
+    /// );
     /// ```
     #[must_use = "assign returns a modified email; chain or assign the returned value"]
     pub fn assign(mut self, key: impl Into<String>, value: impl Into<serde_json::Value>) -> Self {
@@ -815,10 +827,16 @@ impl Email {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// Email::new()
+    /// ```rust
+    /// use missive::Email;
+    ///
+    /// let email = Email::new()
     ///     .put_private("template_path", "emails/welcome.html")
-    ///     .put_private("sent_at", jiff::Timestamp::now().to_string())
+    ///     .put_private("sent_at", jiff::Timestamp::now().to_string());
+    /// assert_eq!(
+    ///     email.private().get("template_path").and_then(|v| v.as_str()),
+    ///     Some("emails/welcome.html")
+    /// );
     /// ```
     #[must_use = "put_private returns a modified email; chain or assign the returned value"]
     pub fn put_private(

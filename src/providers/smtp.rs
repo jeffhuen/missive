@@ -2,7 +2,8 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! # fn main() -> Result<(), missive::MailError> {
 //! use missive::providers::SmtpMailer;
 //!
 //! // With authentication
@@ -11,7 +12,10 @@
 //!     .build()?;
 //!
 //! // Without authentication (local relay)
-//! let mailer = SmtpMailer::localhost();
+//! let local_mailer = SmtpMailer::localhost();
+//! # let _ = (mailer, local_mailer);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! ## Inline attachments
@@ -37,7 +41,7 @@ use crate::email::PreparedEmail;
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
-use super::lettre_mime::{build_message, validate_headers, BccHeader};
+use super::lettre_mime::{BccHeader, build_message, validate_headers};
 
 /// Default network timeout for SMTP delivery (connect, TLS, auth, and DATA).
 pub(crate) const DEFAULT_SMTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -65,7 +69,10 @@ impl SmtpMailer {
     /// Defaults to implicit TLS ([`TlsMode::Tls`]) on port 465 and STARTTLS
     /// ([`TlsMode::StartTls`]) on all other ports (such as 587), with a
     /// 30-second network timeout.
-    #[allow(clippy::new_ret_no_self)]
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "SmtpMailer::new returns SmtpBuilder as part of the public builder API"
+    )]
     pub fn new(host: &str, port: u16) -> SmtpBuilder {
         SmtpBuilder {
             host: host.to_string(),

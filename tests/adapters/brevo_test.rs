@@ -558,10 +558,12 @@ async fn deliver_many_with_400_response() {
 
     let result = mailer.deliver_many(&[valid_email()]).await;
     assert!(result.is_err());
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("missing_parameter"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("missing_parameter")
+    );
 }
 
 // ============================================================================
@@ -659,8 +661,8 @@ async fn deliver_with_template_sender_still_runs_shared_validation() {
 
 #[tokio::test]
 async fn brevo_prepared_template_sender_rejected_by_other_providers() {
-    use missive::providers::{LocalMailer, SendGridMailer};
     use missive::MailError;
+    use missive::providers::{LocalMailer, SendGridMailer};
 
     let brevo = BrevoMailer::new("test-api-key");
     let email = Email::new()

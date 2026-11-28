@@ -1,3 +1,5 @@
+//! Integration tests for environment and provider configuration.
+
 #![cfg(feature = "full")]
 
 use std::collections::HashMap;

@@ -476,8 +476,13 @@ async fn deliver_deduplicates_mime_recipient_headers_with_to_cc_bcc_precedence()
 }
 
 fn unfolded_headers(raw_body: &[u8]) -> String {
-    let raw = std::str::from_utf8(raw_body).unwrap();
-    raw.split_once("\r\n\r\n").unwrap().0.replace("\r\n ", " ")
+    let Ok(raw) = std::str::from_utf8(raw_body) else {
+        panic!("expected UTF-8 raw MIME body");
+    };
+    let Some((headers, _)) = raw.split_once("\r\n\r\n") else {
+        panic!("expected CRLF header/body separator in raw MIME body");
+    };
+    headers.replace("\r\n ", " ")
 }
 
 fn header_line<'a>(headers: &'a str, name: &str) -> Option<&'a str> {

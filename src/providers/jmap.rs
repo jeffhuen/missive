@@ -54,18 +54,22 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
+//! # fn main() -> Result<(), missive::MailError> {
 //! use missive::providers::JmapMailer;
 //!
 //! // Basic auth
-//! let mailer = JmapMailer::new("https://jmap.example.com")
+//! let basic_mailer = JmapMailer::new("https://jmap.example.com")
 //!     .credentials("username", "password")
 //!     .build()?;
 //!
 //! // Bearer token (OAuth2)
-//! let mailer = JmapMailer::new("https://jmap.example.com")
+//! let bearer_mailer = JmapMailer::new("https://jmap.example.com")
 //!     .bearer_token("your-oauth-token")
 //!     .build()?;
+//! # let _ = (basic_mailer, bearer_mailer);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Environment Variables
@@ -85,7 +89,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::address::Address;
 use crate::email::{Email, PreparedEmail};
@@ -219,7 +223,10 @@ impl JmapMailer {
     /// The URL should be either:
     /// - The JMAP session URL directly (e.g., `https://jmap.example.com/session`)
     /// - The server base URL (will append `/.well-known/jmap`)
-    #[allow(clippy::new_ret_no_self)]
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "JmapMailer::new returns JmapBuilder as part of the public builder API"
+    )]
     pub fn new(url: &str) -> JmapBuilder {
         // Normalize URL to session endpoint
         let session_url = if url.ends_with("/session") || url.contains("/.well-known/jmap") {
@@ -275,10 +282,10 @@ impl JmapMailer {
         response: reqwest::Response,
     ) -> Result<JmapResponse, MailError> {
         let response: JmapResponse = super::read_bounded_json(response, "jmap").await?;
-        if let (Some(expected), Some(actual)) = (&session.state, &response.session_state) {
-            if expected != actual {
-                self.invalidate_session(session)?;
-            }
+        if let (Some(expected), Some(actual)) = (&session.state, &response.session_state)
+            && expected != actual
+        {
+            self.invalidate_session(session)?;
         }
         Ok(response)
     }
@@ -437,24 +444,24 @@ impl JmapMailer {
 
         // Find drafts mailbox (role = "drafts") or fall back to first mailbox
         for (method, result, _) in jmap_response.method_responses {
-            if method == "Mailbox/get" {
-                if let Some(list) = result.get("list").and_then(|l| l.as_array()) {
-                    let find_by_role = |role| {
-                        list.iter()
-                            .filter(|mailbox| mailbox["role"].as_str() == Some(role))
-                            .filter_map(|mailbox| mailbox["id"].as_str())
-                            .find(|id| !id.is_empty())
-                    };
-                    if let Some(id) = find_by_role("drafts")
-                        .or_else(|| find_by_role("inbox"))
-                        .or_else(|| {
-                            list.first()
-                                .and_then(|mailbox| mailbox["id"].as_str())
-                                .filter(|id| !id.is_empty())
-                        })
-                    {
-                        return Ok(session.drafts_mailbox_id.get_or_init(|| id.to_owned()));
-                    }
+            if method == "Mailbox/get"
+                && let Some(list) = result.get("list").and_then(|l| l.as_array())
+            {
+                let find_by_role = |role| {
+                    list.iter()
+                        .filter(|mailbox| mailbox["role"].as_str() == Some(role))
+                        .filter_map(|mailbox| mailbox["id"].as_str())
+                        .find(|id| !id.is_empty())
+                };
+                if let Some(id) = find_by_role("drafts")
+                    .or_else(|| find_by_role("inbox"))
+                    .or_else(|| {
+                        list.first()
+                            .and_then(|mailbox| mailbox["id"].as_str())
+                            .filter(|id| !id.is_empty())
+                    })
+                {
+                    return Ok(session.drafts_mailbox_id.get_or_init(|| id.to_owned()));
                 }
             }
         }
@@ -829,13 +836,11 @@ impl Mailer for JmapMailer {
                 };
                 if let (Some(id_property), Some(properties)) =
                     (id_property, result["properties"].as_array())
-                {
-                    if properties
+                    && properties
                         .iter()
                         .any(|property| property.as_str() == Some(id_property))
-                    {
-                        invalidate_cache = true;
-                    }
+                {
+                    invalidate_cache = true;
                 }
             }
         }

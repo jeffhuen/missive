@@ -5,7 +5,9 @@
 //!
 //! # Development Usage
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! # #[cfg(feature = "preview")]
+//! # fn example() -> std::io::Result<()> {
 //! use missive::providers::LocalMailer;
 //! use missive::preview::PreviewServer;
 //!
@@ -14,26 +16,37 @@
 //!
 //! // Start the standalone preview server
 //! let handle = PreviewServer::new("127.0.0.1:3025", storage)?.spawn();
+//! # handle.shutdown()?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Testing Usage
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::{Email, EmailClient};
 //! use missive::providers::LocalMailer;
 //! use missive::testing::*;
 //!
-//! #[tokio::test]
-//! async fn test_sends_welcome_email() {
-//!     let mailer = LocalMailer::new();
+//! # tokio::runtime::Builder::new_current_thread()
+//! #     .enable_all()
+//! #     .build()
+//! #     .unwrap()
+//! #     .block_on(async {
+//! let mailer = LocalMailer::new();
+//! let client = EmailClient::new(mailer.clone())
+//!     .with_default_from("noreply@example.com");
 //!
-//!     // Code under test
-//!     send_welcome_email(&mailer, "user@example.com").await;
+//! let email = Email::new()
+//!     .to("user@example.com")
+//!     .subject("Welcome!");
+//! client.deliver(email).await.unwrap();
 //!
-//!     // Assertions
-//!     assert_email_sent(&mailer);
-//!     assert_email_to(&mailer, "user@example.com");
-//!     assert_email_subject_contains(&mailer, "Welcome");
-//! }
+//! // Assertions
+//! assert_email_sent(&mailer);
+//! assert_email_to(&mailer, "user@example.com");
+//! assert_email_subject_contains(&mailer, "Welcome");
+//! # });
 //! ```
 
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -103,12 +116,27 @@ impl LocalMailer {
     ///
     /// Useful for testing error handling paths. Clones share the failure state.
     ///
-    /// ```rust,ignore
+    /// ```rust
+    /// use missive::{Email, EmailClient};
+    /// use missive::providers::LocalMailer;
+    ///
+    /// # tokio::runtime::Builder::new_current_thread()
+    /// #     .enable_all()
+    /// #     .build()
+    /// #     .unwrap()
+    /// #     .block_on(async {
     /// let mailer = LocalMailer::new();
     /// mailer.set_failure("SMTP connection refused");
     ///
-    /// let result = deliver_with(&email, &mailer).await;
+    /// let client = EmailClient::new(mailer)
+    ///     .with_default_from("noreply@example.com");
+    /// let email = Email::new()
+    ///     .to("user@example.com")
+    ///     .subject("Test");
+    ///
+    /// let result = client.deliver(email).await;
     /// assert!(result.is_err());
+    /// # });
     /// ```
     pub fn set_failure(&self, message: impl Into<String>) {
         let message = message.into();
@@ -296,10 +324,12 @@ mod tests {
         let result = mailer.deliver(&email).await;
 
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Simulated failure"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Simulated failure")
+        );
 
         // Clear failure and try again
         mailer.clear_failure();
@@ -362,11 +392,13 @@ mod tests {
 
         let welcome_emails = mailer.find_emails(|e| e.subject.contains("Welcome"));
         assert_eq!(welcome_emails.len(), 1);
-        assert!(welcome_emails[0]
-            .email
-            .to
-            .iter()
-            .any(|a| a.email == "a@example.com"));
+        assert!(
+            welcome_emails[0]
+                .email
+                .to
+                .iter()
+                .any(|a| a.email == "a@example.com")
+        );
     }
 
     #[tokio::test]

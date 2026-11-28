@@ -4,10 +4,11 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use missive::providers::MailgunMailer;
 //!
 //! let mailer = MailgunMailer::new("your-api-key", "mg.yourdomain.com");
+//! # let _ = mailer;
 //! ```
 //!
 //! ## Configuration
@@ -21,7 +22,10 @@
 //!
 //! Mailgun-specific options can be set via `provider_option`:
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//! use serde_json::json;
+//!
 //! let email = Email::new()
 //!     .from("sender@example.com")
 //!     .to("recipient@example.com")
@@ -35,6 +39,7 @@
 //!     .provider_option("tags", vec!["welcome", "onboarding"])
 //!     .provider_option("template_name", "welcome-template")
 //!     .provider_option("template_options", json!({"version": "v2", "text": "yes"}));
+//! # assert_eq!(email.subject_line(), "Hello");
 //! ```
 //!
 //! ## Provider Options Reference
@@ -48,8 +53,8 @@
 
 use async_trait::async_trait;
 use reqwest::{
-    multipart::{Form, Part},
     Client,
+    multipart::{Form, Part},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -94,7 +99,7 @@ impl MailgunMailer {
         }
     }
 
-    /// Set a custom base URL (e.g., for EU: "https://api.eu.mailgun.net/v3").
+    /// Set a custom base URL (for example, `https://api.eu.mailgun.net/v3` for EU domains).
     pub fn base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
         self

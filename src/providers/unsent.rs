@@ -2,10 +2,11 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use missive::providers::UnsentMailer;
 //!
 //! let mailer = UnsentMailer::new("unsent_xxxxx");
+//! # let _ = mailer;
 //! ```
 
 use async_trait::async_trait;

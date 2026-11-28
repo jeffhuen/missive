@@ -4,11 +4,12 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use missive::providers::GmailMailer;
 //!
 //! // Create with OAuth2 access token
 //! let mailer = GmailMailer::new("your-access-token");
+//! # let _ = mailer;
 //! ```
 //!
 //! ## Authentication
@@ -47,7 +48,7 @@ use crate::email::PreparedEmail;
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
-use super::lettre_mime::{build_message, validate_headers, BccHeader};
+use super::lettre_mime::{BccHeader, build_message, validate_headers};
 
 const GMAIL_API_URL: &str =
     "https://www.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=media";

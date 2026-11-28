@@ -148,7 +148,8 @@ async fn deliver_prepared<M: Mailer>(
     email: &PreparedEmail,
 ) -> Result<DeliveryResult, MailError> {
     let provider = mailer.provider_name();
-    let recipient_count = email.all_recipients().len();
+    let recipient_count =
+        email.to_addresses().len() + email.cc_addresses().len() + email.bcc_addresses().len();
     let attachment_count = email.attachments().len();
 
     let span = tracing::info_span!(

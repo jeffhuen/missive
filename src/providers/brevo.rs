@@ -4,18 +4,21 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use missive::providers::BrevoMailer;
 //!
 //! let mailer = BrevoMailer::new("your-api-key");
+//! # let _ = mailer;
 //! ```
 //!
 //! ## Provider Options
 //!
 //! Brevo-specific options can be set via `provider_option`:
 //!
-//! ```rust,ignore
+//! ```rust
 //! use jiff::{SignedDuration, Timestamp};
+//! use missive::Email;
+//! use serde_json::json;
 //!
 //! let email = Email::new()
 //!     .from("sender@example.com")
@@ -26,6 +29,7 @@
 //!     .provider_option("params", json!({"name": "John", "order_id": 456}))
 //!     .provider_option("tags", vec!["welcome", "onboarding"])
 //!     .provider_option("schedule_at", (Timestamp::now() + SignedDuration::from_hours(1)).to_string());
+//! # assert_eq!(email.subject_line(), "Hello");
 //! ```
 //!
 //! Brevo attachments expose only a filename and content; inline disposition and
@@ -44,11 +48,14 @@
 //! When using a template, you can omit the sender and use the template's
 //! default sender by setting the from email to "TEMPLATE":
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//!
 //! let email = Email::new()
-//!     .from(("", "TEMPLATE"))  // Uses template's default sender
+//!     .from(("", "TEMPLATE")) // Uses template's default sender
 //!     .to("recipient@example.com")
 //!     .provider_option("template_id", 123);
+//! # assert_eq!(email.from_address().unwrap().email(), "TEMPLATE");
 //! ```
 
 use async_trait::async_trait;
@@ -326,21 +333,21 @@ impl Mailer for BrevoMailer {
                     idx + 1
                 )));
             }
-            if let Some(ref tags) = email_tags {
-                if first_tags.as_ref() != Some(tags) {
-                    return Err(MailError::UnsupportedFeature(format!(
-                        "Brevo batch sends do not support per-email tags differing from the first email (email {})",
-                        idx + 1
-                    )));
-                }
+            if let Some(ref tags) = email_tags
+                && first_tags.as_ref() != Some(tags)
+            {
+                return Err(MailError::UnsupportedFeature(format!(
+                    "Brevo batch sends do not support per-email tags differing from the first email (email {})",
+                    idx + 1
+                )));
             }
-            if let Some(schedule_at) = email_schedule_at {
-                if first_schedule_at != Some(schedule_at) {
-                    return Err(MailError::UnsupportedFeature(format!(
-                        "Brevo batch sends do not support per-email schedule_at differing from the first email (email {})",
-                        idx + 1
-                    )));
-                }
+            if let Some(schedule_at) = email_schedule_at
+                && first_schedule_at != Some(schedule_at)
+            {
+                return Err(MailError::UnsupportedFeature(format!(
+                    "Brevo batch sends do not support per-email schedule_at differing from the first email (email {})",
+                    idx + 1
+                )));
             }
         }
 

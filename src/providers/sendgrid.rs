@@ -2,10 +2,11 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use missive::providers::SendGridMailer;
 //!
 //! let mailer = SendGridMailer::new("SG.xxxxx");
+//! # let _ = mailer;
 //! ```
 //!
 //! ## Provider Options
@@ -14,7 +15,10 @@
 //!
 //! ### Personalization Options
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//! use serde_json::json;
+//!
 //! let email = Email::new()
 //!     .from("sender@example.com")
 //!     .to("recipient@example.com")
@@ -22,11 +26,15 @@
 //!     .provider_option("dynamic_template_data", json!({"name": "John"}))
 //!     .provider_option("custom_args", json!({"campaign_id": "123"}))
 //!     .provider_option("substitutions", json!({"-name-": "John"}));
+//! # assert_eq!(email.subject_line(), "Hello");
 //! ```
 //!
 //! ### Body Options
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//! use serde_json::json;
+//!
 //! let email = Email::new()
 //!     .from("sender@example.com")
 //!     .to("recipient@example.com")
@@ -39,13 +47,17 @@
 //!     .provider_option("send_at", 1617260400)
 //!     .provider_option("batch_id", "batch-123")
 //!     .provider_option("ip_pool_name", "my-pool");
+//! # assert_eq!(email.subject_line(), "Hello");
 //! ```
 //!
 //! ### Custom Personalizations
 //!
 //! For advanced use cases, you can override the entire personalizations array:
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//! use serde_json::json;
+//!
 //! let email = Email::new()
 //!     .from("sender@example.com")
 //!     .subject("Hello")
@@ -53,6 +65,7 @@
 //!         {"to": [{"email": "user1@example.com"}], "subject": "Custom 1"},
 //!         {"to": [{"email": "user2@example.com"}], "subject": "Custom 2"}
 //!     ]));
+//! # assert!(email.provider_options().contains_key("personalizations"));
 //! ```
 
 use std::borrow::Cow;
@@ -61,14 +74,14 @@ use std::io::Write;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use flate2::write::GzEncoder;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::address::{normalize_email_to_ascii, validate_header_component, Address};
-use crate::email::{validate_header_name, Email, PreparedEmail};
+use crate::address::{Address, normalize_email_to_ascii, validate_header_component};
+use crate::email::{Email, PreparedEmail, validate_header_name};
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
@@ -1061,9 +1074,11 @@ mod tests {
             .prepare_email(personalization_only_email(), None)
             .unwrap();
 
-        assert!(prepared
-            .provider_state::<Vec<SendGridPersonalization>>()
-            .is_some());
+        assert!(
+            prepared
+                .provider_state::<Vec<SendGridPersonalization>>()
+                .is_some()
+        );
 
         let request = mailer.build_request(&prepared).await.unwrap();
         assert!(matches!(request.personalizations, Cow::Borrowed(_)));
@@ -1093,9 +1108,11 @@ mod tests {
         )
         .unwrap();
 
-        assert!(generic
-            .provider_state::<Vec<SendGridPersonalization>>()
-            .is_none());
+        assert!(
+            generic
+                .provider_state::<Vec<SendGridPersonalization>>()
+                .is_none()
+        );
 
         let request = mailer.build_request(&generic).await.unwrap();
         assert!(matches!(request.personalizations, Cow::Owned(_)));

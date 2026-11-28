@@ -4,17 +4,21 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use missive::providers::MailjetMailer;
 //!
 //! let mailer = MailjetMailer::new("api_key", "secret_key");
+//! # let _ = mailer;
 //! ```
 //!
 //! ## Provider Options
 //!
 //! Mailjet-specific options can be set via `provider_option`:
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//! use serde_json::json;
+//!
 //! let email = Email::new()
 //!     .from("sender@example.com")
 //!     .to("recipient@example.com")
@@ -28,6 +32,7 @@
 //!     .provider_option("track_opens", false)
 //!     .provider_option("track_clicks", false)
 //!     .provider_option("url_tags", "utm_source=transactional");
+//! # assert_eq!(email.subject_line(), "Hello");
 //! ```
 //!
 //! ## Provider Options Reference
@@ -289,19 +294,16 @@ impl MailjetMailer {
 
     fn parse_error_response(body: &MailjetResponse, status_code: u16) -> MailError {
         for msg in body.messages.as_deref().unwrap_or(&[]) {
-            if let Some(errors) = msg.errors.as_deref() {
-                if !errors.is_empty() {
-                    let message = format_mailjet_errors(errors);
-                    return match first_mailjet_error_code(errors) {
-                        Some(code) => MailError::provider_with_code(
-                            "mailjet",
-                            code,
-                            message,
-                            Some(status_code),
-                        ),
-                        None => MailError::provider_with_status("mailjet", message, status_code),
-                    };
-                }
+            if let Some(errors) = msg.errors.as_deref()
+                && !errors.is_empty()
+            {
+                let message = format_mailjet_errors(errors);
+                return match first_mailjet_error_code(errors) {
+                    Some(code) => {
+                        MailError::provider_with_code("mailjet", code, message, Some(status_code))
+                    }
+                    None => MailError::provider_with_status("mailjet", message, status_code),
+                };
             }
         }
 

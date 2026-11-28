@@ -4,7 +4,8 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! # fn main() -> std::io::Result<()> {
 //! use missive::providers::LocalMailer;
 //! use missive::preview::serve;
 //!
@@ -13,16 +14,17 @@
 //!
 //! // Blocking - runs until error or shutdown
 //! serve("127.0.0.1:3025", storage)?;
+//! # Ok(())
+//! # }
 //! ```
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use parking_lot::Mutex;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::storage::MemoryStorage;
@@ -39,12 +41,15 @@ use super::core::{self, AttachmentData, AttachmentError, EmailListResponse, Prev
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// # fn main() -> std::io::Result<()> {
 /// use missive::providers::LocalMailer;
 /// use missive::preview::serve;
 ///
 /// let mailer = LocalMailer::new();
 /// serve("127.0.0.1:3025", mailer.storage())?;
+/// # Ok(())
+/// # }
 /// ```
 pub fn serve(addr: &str, storage: Arc<MemoryStorage>) -> io::Result<()> {
     PreviewServer::new(addr, storage)?.run()
@@ -57,7 +62,8 @@ pub fn serve(addr: &str, storage: Arc<MemoryStorage>) -> io::Result<()> {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// # fn main() -> std::io::Result<()> {
 /// use missive::providers::LocalMailer;
 /// use missive::preview::PreviewServer;
 ///
@@ -67,10 +73,10 @@ pub fn serve(addr: &str, storage: Arc<MemoryStorage>) -> io::Result<()> {
 /// // Run in background
 /// let handle = server.spawn();
 ///
-/// // ... do other work ...
-///
 /// // Shutdown when done
 /// handle.shutdown()?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct PreviewServer {
     server: Arc<Server>,
@@ -218,7 +224,11 @@ fn enqueue_if_active(
 ) -> Option<Request> {
     // tiny_http writes responses in request order on each socket. Let the worker
     // send later responses so the receive loop never waits for its earlier response.
-    if let Some(queue) = queues.lock().get_mut(&peer) {
+    if let Some(queue) = queues
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&peer)
+    {
         queue.push_back(request);
         None
     } else {
@@ -246,7 +256,10 @@ fn dispatch_request(
         // No unfinished response on this connection, so this 503 can be sent inline.
         let _ = request.respond(Response::empty(503));
     } else {
-        queues.lock().insert(peer, VecDeque::new());
+        queues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer, VecDeque::new());
         let worker_queues = Arc::clone(queues);
         let storage = Arc::clone(storage);
         let config = config.clone();
@@ -254,7 +267,7 @@ fn dispatch_request(
             let mut request = request;
             loop {
                 handle_request(request, &storage, &config);
-                let mut queues = worker_queues.lock();
+                let mut queues = worker_queues.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(next) = queues.get_mut(&peer).and_then(VecDeque::pop_front) {
                     request = next;
                 } else {
@@ -265,7 +278,10 @@ fn dispatch_request(
         }) {
             Ok(worker) => workers.push(worker),
             Err(error) => {
-                queues.lock().remove(&peer);
+                queues
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&peer);
                 // tiny_http sends a 500 when the unhandled Request is dropped.
                 tracing::warn!(
                     error_kind = ?error.kind(),
@@ -307,10 +323,10 @@ fn handle_dynamic_route(path: &str, storage: &Arc<MemoryStorage>) -> Response<io
     let path = path.strip_prefix('/').unwrap_or(path);
 
     // Check for /{uuid}/html
-    if let Some(id) = path.strip_suffix("/html") {
-        if is_uuid(id) {
-            return handle_email_html(id, storage);
-        }
+    if let Some(id) = path.strip_suffix("/html")
+        && is_uuid(id)
+    {
+        return handle_email_html(id, storage);
     }
 
     // Check for /{uuid} (single email)
@@ -409,9 +425,10 @@ fn handle_clear(storage: &Arc<MemoryStorage>) -> Response<io::Cursor<Vec<u8>>> {
 // ============================================================================
 
 fn html_response(body: String) -> Response<io::Cursor<Vec<u8>>> {
-    let header = Header::from_bytes("Content-Type", "text/html; charset=utf-8")
-        .expect("static content-type header is valid");
-    Response::from_data(body.into_bytes()).with_header(header)
+    match Header::from_bytes("Content-Type", "text/html; charset=utf-8") {
+        Ok(header) => Response::from_data(body.into_bytes()).with_header(header),
+        Err(()) => internal_server_error(),
+    }
 }
 
 fn json_response<T: serde::Serialize>(data: &T) -> Response<io::Cursor<Vec<u8>>> {
@@ -419,9 +436,10 @@ fn json_response<T: serde::Serialize>(data: &T) -> Response<io::Cursor<Vec<u8>>>
         Ok(body) => body,
         Err(_) => return internal_server_error(),
     };
-    let header =
-        Header::from_bytes("Content-Type", "application/json").expect("static header is valid");
-    Response::from_data(body).with_header(header)
+    match Header::from_bytes("Content-Type", "application/json") {
+        Ok(header) => Response::from_data(body).with_header(header),
+        Err(()) => internal_server_error(),
+    }
 }
 
 fn not_found() -> Response<io::Cursor<Vec<u8>>> {
@@ -526,11 +544,13 @@ mod tests {
         use crate::{Attachment, Email, Storage};
 
         let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        assert!(Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
 
         let attachment = Attachment::from_path_lazy(&path).unwrap();
         let storage = MemoryStorage::shared();

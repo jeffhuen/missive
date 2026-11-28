@@ -4,18 +4,20 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use missive::providers::SocketLabsMailer;
 //!
 //! // The API key from SocketLabs dashboard is used as a Bearer token
 //! let mailer = SocketLabsMailer::new("12345", "your-api-key");
+//! # let _ = mailer;
 //! ```
 //!
 //! ## Provider Options
 //!
 //! SocketLabs-specific options can be set via `provider_option`:
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
 //! use serde_json::json;
 //!
 //! let email = Email::new()
@@ -31,6 +33,7 @@
 //!         "PerMessage": [{"key": "value"}],
 //!         "Global": {"global_key": "global_value"}
 //!     }));
+//! # assert_eq!(email.subject_line(), "Hello");
 //! ```
 //!
 //! ## Provider Options Reference

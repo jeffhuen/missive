@@ -4,26 +4,33 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
+//! ```rust
 //! use missive::providers::MailtrapMailer;
 //!
 //! let mailer = MailtrapMailer::new("your-api-key");
+//! # let _ = mailer;
 //! ```
 //!
 //! ## Sandbox Mode
 //!
 //! For [sandbox mode](https://api-docs.mailtrap.io/docs/mailtrap-api-docs/bcf61cdc1547e-send-email-early-access):
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::providers::MailtrapMailer;
+//!
 //! let mailer = MailtrapMailer::new("your-api-key")
 //!     .sandbox_inbox_id("111111");
+//! # let _ = mailer;
 //! ```
 //!
 //! ## Provider Options
 //!
 //! Mailtrap-specific options can be set via `provider_option`:
 //!
-//! ```rust,ignore
+//! ```rust
+//! use missive::Email;
+//! use serde_json::json;
+//!
 //! let email = Email::new()
 //!     .from("sender@example.com")
 //!     .to("recipient@example.com")
@@ -33,6 +40,7 @@
 //!         "my_var": {"my_message_id": 123},
 //!         "my_other_var": {"my_other_id": 1}
 //!     }));
+//! # assert_eq!(email.subject_line(), "Hello");
 //! ```
 //!
 //! ## Provider Options Reference
