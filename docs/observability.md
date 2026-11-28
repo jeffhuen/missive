@@ -1,100 +1,95 @@
 # Observability
 
-Missive provides built-in support for monitoring email delivery through tracing (telemetry) and metrics.
+Monitor Missive deliveries with structured [`tracing`](https://docs.rs/tracing) spans and optional [`metrics`](https://docs.rs/metrics) counters and histograms.
 
-## Table of Contents
+## Contents
 
-- [Telemetry (Tracing)](#telemetry-tracing)
-  - [Setup](#setup)
-  - [Emitted Spans](#emitted-spans)
-  - [Log Levels](#log-levels)
-  - [Filtering](#filtering)
-  - [JSON Logging](#json-logging)
-  - [OpenTelemetry Integration](#opentelemetry-integration)
-  - [Custom Spans](#custom-spans)
+- [Telemetry with tracing](#telemetry-with-tracing)
+  - [Configure a subscriber](#configure-a-subscriber)
+  - [Emitted spans](#emitted-spans)
+  - [Log levels](#log-levels)
+  - [Filter logs with `RUST_LOG`](#filter-logs-with-rust_log)
+  - [Emit JSON logs](#emit-json-logs)
+  - [Export traces with OpenTelemetry](#export-traces-with-opentelemetry)
+  - [Wrap deliveries in custom spans](#wrap-deliveries-in-custom-spans)
 - [Metrics](#metrics)
-  - [Setup](#metrics-setup)
-  - [Available Metrics](#available-metrics)
-  - [Prometheus](#prometheus)
-  - [StatsD](#statsd)
-  - [Grafana Dashboards](#grafana-dashboards)
-  - [Alerting](#alerting)
-- [Production Setup](#production-setup)
-- [Distributed Tracing](#distributed-tracing)
+  - [Enable the `metrics` feature](#enable-the-metrics-feature)
+  - [Emitted metrics](#emitted-metrics)
+  - [Export to Prometheus](#export-to-prometheus)
+  - [Export to StatsD](#export-to-statsd)
+  - [PromQL queries for Grafana](#promql-queries-for-grafana)
+  - [Alert rules](#alert-rules)
+- [Production setup](#production-setup)
+- [Propagate distributed trace context](#propagate-distributed-trace-context)
 
----
+## Telemetry with tracing
 
-## Telemetry (Tracing)
-
-Missive uses the [`tracing`](https://docs.rs/tracing) crate for structured logging and distributed tracing.
-
-Every email delivery creates a span with relevant context:
+`EmailClient` emits a `tracing` span for every single and batch delivery. Default `INFO` and `ERROR` logs record counts, provider name, status, and duration without logging recipient addresses, subjects, or message bodies.
 
 ```
-missive.deliver { provider="resend", to=["user@example.com"], subject="Welcome!" }
+missive.deliver { provider="resend", recipient_count=1, attachment_count=0, status="success", duration_ms=142 }
   ├── DEBUG: Delivering email
-  └── INFO: Email delivered { message_id="abc123" }
+  ├── INFO: Email delivered { provider="resend", status="success", recipient_count=1, attachment_count=0, duration_ms=142 }
+  └── DEBUG: Provider message id { message_id="abc123" }
 ```
 
-### Setup
+### Configure a subscriber
 
-Add a tracing subscriber to your application:
+Install a `tracing_subscriber` at application startup:
 
 ```rust
-use tracing_subscriber;
-
 fn main() {
-    // Simple console logging
     tracing_subscriber::fmt::init();
-
-    // Now all missive operations are logged
 }
 ```
 
-### Emitted Spans
+### Emitted spans
 
 | Span | Level | Fields | Description |
 |------|-------|--------|-------------|
-| `missive.deliver` | INFO | provider, to, subject | Single email delivery |
-| `missive.deliver_many` | INFO | provider, count | Batch delivery |
+| `missive.deliver` | `INFO` | `provider`, `recipient_count`, `attachment_count`, `status`, `duration_ms` | Single email delivery |
+| `missive.deliver_many` | `INFO` | `provider`, `count` | Batch email delivery |
 
-**Span Fields:**
+**Span and event fields:**
 
-- `provider` - The mailer being used (resend, sendgrid, smtp, etc.)
-- `to` - List of recipient email addresses
-- `subject` - Email subject line
-- `count` - Number of emails (batch only)
-- `message_id` - Provider's message ID (on success)
+- **`provider`.** Mailer identifier such as `resend`, `sendgrid`, or `smtp`.
+- **`recipient_count`.** Total number of `to`, `cc`, and `bcc` addresses on the email.
+- **`attachment_count`.** Number of attachments on the email.
+- **`count`.** Number of emails in a batch (`missive.deliver_many`).
+- **`status`.** `"success"` or `"error"`.
+- **`duration_ms`.** Delivery time in milliseconds.
+- **`error_kind`.** Low-cardinality error category from `MailError::kind()` on `ERROR` events.
+- **`message_id`.** Provider message ID logged at `DEBUG` level after single-email success.
 
-### Log Levels
+### Log levels
 
-| Level | What's Logged |
-|-------|---------------|
-| ERROR | Delivery failures with error details |
-| INFO | Successful deliveries with message ID |
-| DEBUG | Pre-delivery details |
+| Level | Events |
+|-------|--------|
+| `ERROR` | Failed single and batch deliveries with `provider`, `status`, counts, `duration_ms`, and `error_kind` |
+| `INFO` | Successful single and batch deliveries with `provider`, `status`, counts, and `duration_ms` |
+| `DEBUG` | Pre-delivery marker (`"Delivering email"`), `message_id` on single-email success, and redacted `error` details on single-email failure |
 
-### Filtering
+### Filter logs with `RUST_LOG`
 
-Control verbosity with `RUST_LOG`:
+Control log verbosity with `RUST_LOG`:
 
 ```bash
-# Only errors
+# Errors only
 RUST_LOG=missive=error cargo run
 
-# Info and above (recommended)
+# Info and above (recommended for production)
 RUST_LOG=missive=info cargo run
 
-# Full debug output
+# Include debug details such as message_id and error Display text
 RUST_LOG=missive=debug cargo run
 
-# Combined with other crates
+# Combine with other crates
 RUST_LOG=info,missive=debug cargo run
 ```
 
-### JSON Logging
+### Emit JSON logs
 
-For production log aggregation (ELK, Loki, etc.):
+For structured log aggregators such as ELK or Loki, enable `tracing-subscriber`'s `json` feature:
 
 ```toml
 [dependencies]
@@ -109,14 +104,15 @@ fn main() {
 }
 ```
 
-Output:
+Example output:
+
 ```json
-{"timestamp":"2024-01-15T10:30:00Z","level":"INFO","target":"missive","span":{"name":"missive.deliver","provider":"resend","to":["user@example.com"],"subject":"Welcome!"},"message":"Email delivered","message_id":"abc123"}
+{"timestamp":"2026-11-28T10:30:00Z","level":"INFO","target":"missive::client","span":{"name":"missive.deliver","provider":"resend","recipient_count":1,"attachment_count":0,"status":"success","duration_ms":142},"fields":{"provider":"resend","status":"success","recipient_count":1,"attachment_count":0,"duration_ms":142,"message":"Email delivered"}}
 ```
 
-### OpenTelemetry Integration
+### Export traces with OpenTelemetry
 
-Export traces to Jaeger, Zipkin, or other backends:
+Export `tracing` spans to Jaeger, Zipkin, or an OpenTelemetry collector:
 
 ```toml
 [dependencies]
@@ -128,82 +124,79 @@ opentelemetry-jaeger = "0.20"
 ```
 
 ```rust
-use opentelemetry::global;
 use tracing_subscriber::prelude::*;
 
 fn main() {
-    // Initialize Jaeger exporter
     let tracer = opentelemetry_jaeger::new_agent_pipeline()
         .with_service_name("my-app")
         .install_simple()
-        .expect("Failed to install Jaeger exporter");
+        .expect("failed to install Jaeger exporter");
 
-    // Create OpenTelemetry layer
     let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
 
-    // Combine with fmt layer
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer())
         .with(telemetry)
         .init();
-
-    // Email deliveries now appear in Jaeger
 }
 ```
 
-### Custom Spans
+### Wrap deliveries in custom spans
 
-Wrap email operations in your own spans for additional context:
+Attach application context by instrumenting your calling function:
 
 ```rust
-use tracing::{instrument, info_span};
+use missive::{Email, EmailClient, MailError, Mailer};
+use tracing::instrument;
 
-#[instrument(skip(user), fields(user_id = %user.id))]
-async fn send_welcome_email(user: &User) -> Result<(), missive::MailError> {
+#[instrument(skip(client, user), fields(user_id = %user.id))]
+async fn send_welcome_email<M: Mailer>(
+    client: &EmailClient<M>,
+    user: &User,
+) -> Result<(), MailError> {
     let email = Email::new()
         .to(&user.email)
         .subject("Welcome!");
 
-    missive::deliver(&email).await
+    client.deliver(email).await?;
+    Ok(())
 }
 ```
 
-Result:
+Span hierarchy:
+
 ```
 send_welcome_email { user_id=42 }
-  └── missive.deliver { provider="resend", to=["user@example.com"], subject="Welcome!" }
+  └── missive.deliver { provider="resend", recipient_count=1, attachment_count=0, status="success", duration_ms=142 }
 ```
-
----
 
 ## Metrics
 
-Missive can emit Prometheus-style metrics for dashboards and alerting.
+Missive emits counters and histograms through the `metrics` facade when the `metrics` feature is enabled.
 
-### Metrics Setup
-
-Enable the `metrics` feature:
+### Enable the `metrics` feature
 
 ```toml
 [dependencies]
-missive = { version = "0.7.0", features = ["resend", "metrics"] }
+missive = { version = "0.8.0", features = ["resend", "metrics"] }
 ```
 
-### Available Metrics
+### Emitted metrics
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `missive_emails_total` | Counter | `provider`, `status` | Total emails sent |
-| `missive_delivery_duration_seconds` | Histogram | `provider` | Time to deliver email |
-| `missive_batch_total` | Counter | `provider`, `status` | Batch operations count |
-| `missive_batch_size` | Histogram | `provider` | Emails per batch |
+| `missive_emails_total` | Counter | `provider`, `status` | Total individual emails processed |
+| `missive_delivery_duration_seconds` | Histogram | `provider` (plus `batch="true"` for `deliver_many`) | Delivery latency in seconds |
+| `missive_batch_total` | Counter | `provider`, `status` | Total `deliver_many` calls |
+| `missive_batch_size` | Histogram | `provider` | Number of emails per `deliver_many` call |
 
-**Labels:**
+**Labels and batch accounting:**
 
-- `provider`: The email provider used (`resend`, `sendgrid`, `smtp`, etc.)
-- `status`: Either `success` or `error`
+- **`provider`.** Provider name such as `resend`, `sendgrid`, or `smtp`.
+- **`status`.** `"success"` or `"error"`.
+- **Partial batch failures.** When `deliver_many` returns `MailError::BatchFailure`, `missive_emails_total` increments `status="success"` by the count of succeeded messages and `status="error"` by the count of failed messages. `missive_batch_total` increments `status="error"` by `1`.
 
-### Prometheus
+### Export to Prometheus
 
 Install a Prometheus recorder:
 
@@ -222,7 +215,7 @@ fn main() {
 }
 ```
 
-With Axum:
+Expose a `/metrics` route in Axum:
 
 ```rust
 use axum::{Router, routing::get};
@@ -239,11 +232,11 @@ async fn main() {
             std::future::ready(recorder.render())
         }));
 
-    // Start server...
+    // Bind and serve app here.
 }
 ```
 
-Example output:
+Example scrape output:
 
 ```
 # HELP missive_emails_total Total emails sent
@@ -258,7 +251,7 @@ missive_delivery_duration_seconds_bucket{provider="resend",le="0.5"} 140
 missive_delivery_duration_seconds_bucket{provider="resend",le="+Inf"} 142
 ```
 
-### StatsD
+### Export to StatsD
 
 ```toml
 [dependencies]
@@ -275,9 +268,7 @@ fn main() {
 }
 ```
 
-### Grafana Dashboards
-
-Example PromQL queries:
+### PromQL queries for Grafana
 
 ```promql
 # Emails sent per minute
@@ -298,12 +289,11 @@ histogram_quantile(0.95, rate(missive_delivery_duration_seconds_bucket[5m]))
 sum by (provider) (rate(missive_emails_total{status="error"}[5m]))
 ```
 
-### Alerting
+### Alert rules
 
 Example Prometheus alert rules:
 
 ```yaml
-# Alert on high error rate
 - alert: EmailDeliveryErrors
   expr: |
     sum(rate(missive_emails_total{status="error"}[5m])) /
@@ -314,7 +304,6 @@ Example Prometheus alert rules:
   annotations:
     summary: "Email delivery error rate above 5%"
 
-# Alert on slow delivery
 - alert: SlowEmailDelivery
   expr: |
     histogram_quantile(0.95, rate(missive_delivery_duration_seconds_bucket[5m])) > 5
@@ -325,20 +314,18 @@ Example Prometheus alert rules:
     summary: "95th percentile email delivery time above 5 seconds"
 ```
 
-### Zero-Cost When Disabled
+### Overhead when disabled
 
-- If you don't enable the `metrics` feature, metric calls are not compiled into your binary
-- If you enable `metrics` but don't install a recorder, metric calls are no-ops with negligible overhead
+- If you omit the `metrics` feature, Cargo excludes the `metrics` crate and compiles no metric calls.
+- If you enable `metrics` without installing a recorder, metric calls become no-ops.
 
----
+## Production setup
 
-## Production Setup
-
-Combine tracing and metrics for full observability:
+Combine JSON tracing logs with Prometheus metrics:
 
 ```toml
 [dependencies]
-missive = { version = "0.7.0", features = ["resend", "metrics"] }
+missive = { version = "0.8.0", features = ["resend", "metrics"] }
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 metrics-exporter-prometheus = "0.16"
 ```
@@ -348,53 +335,50 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use tracing_subscriber::EnvFilter;
 
 fn setup_observability() {
-    // JSON logging for ELK/Loki
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(EnvFilter::new("info,missive=info"))
         .init();
 
-    // Prometheus metrics for Grafana
     PrometheusBuilder::new()
         .install()
         .expect("failed to install metrics");
 }
 ```
 
-**Recommendations:**
+**Production recommendations:**
 
-1. **Use INFO level** - DEBUG is verbose, ERROR misses successful deliveries
-2. **Enable JSON logging** - Easier to parse in log aggregators
-3. **Add OpenTelemetry** - For distributed tracing across services
-4. **Use both tracing and metrics** - Tracing for debugging, metrics for alerting
+1. **Run at `INFO` level.** `DEBUG` logs per-message IDs and error details, while `ERROR` omits successful deliveries.
+2. **Emit JSON logs.** Log aggregators such as ELK and Loki index JSON fields directly.
+3. **Export OpenTelemetry spans.** Connect email deliveries to upstream HTTP request traces.
+4. **Collect both traces and metrics.** Use metrics for dashboards and alerts, and use traces to debug individual failures.
 
----
+## Propagate distributed trace context
 
-## Distributed Tracing
-
-For microservices, propagate trace context so email deliveries appear in the same trace as the originating request:
+Attach the parent trace context from incoming requests so email deliveries appear inside the same trace:
 
 ```rust
+use opentelemetry::global;
+use tracing::{Instrument, info_span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use opentelemetry::propagation::Extractor;
 
-async fn handle_request(headers: HeaderMap) -> Response {
-    // Extract trace context from incoming request
+async fn handle_request<M: missive::Mailer>(
+    client: &missive::EmailClient<M>,
+    headers: HeaderMap,
+    email: missive::Email,
+) -> Result<(), missive::MailError> {
     let parent_cx = global::get_text_map_propagator(|propagator| {
         propagator.extract(&HeaderExtractor(&headers))
     });
 
-    // Create span with parent context
     let span = info_span!("handle_request");
     span.set_parent(parent_cx);
 
-    // Email delivery inherits the trace context
     async move {
-        missive::deliver(&email).await
+        client.deliver(email).await?;
+        Ok(())
     }
     .instrument(span)
     .await
 }
 ```
-
-Now your email deliveries appear in the same trace as the HTTP request that triggered them, providing end-to-end visibility across your system.

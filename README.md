@@ -214,7 +214,7 @@ let client = EmailClient::from_env_with(|key| match key {
 })?;
 ```
 
-Byte-backed attachments (`Attachment::from_bytes`) work in WASM. Path-based attachment methods return `MailError::UnsupportedFeature`.
+Byte-backed attachments (`Attachment::from_bytes`) work in WASM. Path-based attachment methods return `MailError::UnsupportedFeature`. HTTP transport failures on `wasm32-unknown-unknown` return redacted `MailError::SendError` values with no retained JavaScript error source so browser Fetch exceptions cannot expose URL credentials.
 
 ### Available features
 

@@ -1,20 +1,20 @@
 # Interceptors
 
-Interceptors allow you to modify or block emails before they are sent to a provider.
+Interceptors modify or block emails before a mailer sends them.
 
 ## Overview
 
-An interceptor sits between your code and the mailer, transforming every email that passes through:
+An interceptor wraps a mailer and runs on every email that passes through it:
 
 ```
-Email → Interceptor → Mailer → Provider
+Email -> Interceptor -> Mailer -> Provider
 ```
 
-## Use Cases
+## Common patterns
 
 ### Redirect emails in development
 
-Prevent accidentally emailing real users during development:
+Route every outgoing message to one development address so real users never receive test mail:
 
 ```rust
 use missive::{Address, Email, EmailClient, InterceptorExt};
@@ -23,20 +23,19 @@ use missive::providers::ResendMailer;
 let mailer = ResendMailer::new(api_key)
     .with_interceptor(|email: Email| {
         Ok(email
-            .put_to(vec![Address::new("[email protected]")])
+            .put_to(vec![Address::new("dev@example.com")])
             .put_cc(vec![])
             .put_bcc(vec![]))
     });
 let client = EmailClient::new(mailer)
     .with_default_from("noreply@example.com");
 
-// All emails now go to the test address
 client.deliver(email).await?;
 ```
 
 ### Add tracking headers
 
-Inject correlation IDs or debug info into every email:
+Attach a correlation ID to every outgoing email:
 
 ```rust
 let mailer = ResendMailer::new(api_key)
@@ -45,9 +44,9 @@ let mailer = ResendMailer::new(api_key)
     });
 ```
 
-### Block emails to certain domains
+### Block restricted domains
 
-Prevent sending to competitors or restricted addresses:
+Return an error from the interceptor to stop delivery:
 
 ```rust
 use missive::MailError;
@@ -65,11 +64,13 @@ let mailer = ResendMailer::new(api_key)
     });
 ```
 
-### Multi-tenant branding
+### Add multi-tenant branding
 
-Automatically add tenant-specific footers:
+Implement the `Interceptor` trait on a struct when you need configuration state:
 
 ```rust
+use missive::{Email, Interceptor, MailError};
+
 struct TenantBranding {
     tenant_id: String,
     footer_html: String,
@@ -78,7 +79,7 @@ struct TenantBranding {
 impl Interceptor for TenantBranding {
     fn intercept(&self, email: Email) -> Result<Email, MailError> {
         let html = email.html_body_content()
-            .map(|h| format!("{}\n{}", h, self.footer_html));
+            .map(|h| format!("{h}\n{}", self.footer_html));
 
         let email = email.header("X-Tenant-ID", &self.tenant_id);
         Ok(match html {
@@ -95,7 +96,7 @@ let mailer = ResendMailer::new(api_key)
     });
 ```
 
-## API Reference
+## API reference
 
 ### `Interceptor` trait
 
@@ -103,8 +104,8 @@ let mailer = ResendMailer::new(api_key)
 pub trait Interceptor: Send + Sync {
     /// Transform an email before delivery.
     ///
-    /// Return `Ok(email)` to continue with the (possibly modified) email.
-    /// Return `Err(...)` to block the email from being sent.
+    /// Return `Ok(email)` to continue with the modified email.
+    /// Return `Err(...)` to block delivery.
     fn intercept(&self, email: Email) -> Result<Email, MailError>;
 }
 ```
@@ -120,15 +121,15 @@ pub trait InterceptorExt: Mailer + Sized {
 
 ### Closure support
 
-Any closure matching `Fn(Email) -> Result<Email, MailError>` automatically implements `Interceptor`:
+Any closure matching `Fn(Email) -> Result<Email, MailError> + Send + Sync` implements `Interceptor`:
 
 ```rust
 mailer.with_interceptor(|email| Ok(email.header("X-Foo", "bar")))
 ```
 
-## Chaining Interceptors
+## Chain multiple interceptors
 
-Multiple interceptors can be chained:
+Chain `.with_interceptor(...)` calls to apply several transformations:
 
 ```rust
 let mailer = ResendMailer::new(api_key)
@@ -137,21 +138,20 @@ let mailer = ResendMailer::new(api_key)
     .with_interceptor(AddTenantFooter);
 ```
 
-All interceptors run once per email in outer-to-inner order before delivery across `EmailClient::deliver`, `EmailClient::deliver_many`, `Mailer::deliver`, `Mailer::deliver_many`, `Mailer::deliver_prepared`, and `Mailer::deliver_many_prepared`.
+Interceptors run once per email in outer-to-inner order before delivery across `EmailClient::deliver`, `EmailClient::deliver_many`, `Mailer::deliver`, `Mailer::deliver_many`, `Mailer::deliver_prepared`, and `Mailer::deliver_many_prepared`.
 
-When you deliver a `PreparedEmail` that was already prepared by part of a shared interceptor stack (for example, prepared with `Inner` and then delivered through `Outer(Inner)`), already-applied interceptors are not re-run. Only the missing interceptors run in outer-to-inner order, while earlier transformations stay in their original order (for example, `Inner` appends `"I"` during preparation and `Outer` appends `"O"` during delivery, producing `"HiIO"` instead of `"HiOI"`).
+If you deliver a `PreparedEmail` that was already prepared by part of a shared stack (for example, prepared with `Inner` and later delivered through `Outer(Inner)`), Missive skips the already-applied interceptors. Only the missing interceptors run in outer-to-inner order, and earlier transformations keep their original order.
 
-## Best Practices
+## Guidelines
 
 ### Keep interceptors independent
 
-Each interceptor should do one thing and not depend on other interceptors. If you find yourself writing an interceptor that checks for a header added by another interceptor, consolidate them into one:
+Give each interceptor one job that does not depend on headers or mutations added by another interceptor:
 
 ```rust
-// Bad: coupled interceptors
+// Avoid: coupled interceptors
 .with_interceptor(|e| Ok(e.header("X-Priority", "high")))
 .with_interceptor(|e| {
-    // Depends on previous interceptor's header
     if e.header_value("X-Priority") == Some("high") {
         Ok(e.header("X-Route", "fast"))
     } else {
@@ -159,7 +159,7 @@ Each interceptor should do one thing and not depend on other interceptors. If yo
     }
 })
 
-// Good: single interceptor with related logic
+// Prefer: one interceptor holding related rules
 .with_interceptor(|e| {
     Ok(e.header("X-Priority", "high")
        .header("X-Route", "fast"))
@@ -168,14 +168,14 @@ Each interceptor should do one thing and not depend on other interceptors. If yo
 
 ### Keep order-sensitive rules in one interceptor
 
-For raw `Email` inputs and freshly constructed `PreparedEmail` values, chained interceptors run in outer-to-inner order (the last `.with_interceptor(...)` added runs first, followed by inner layers, before the underlying mailer prepares and sends the email). When a `PreparedEmail` already passed through an inner subset of the stack, only the missing outer interceptors run on top of the earlier result. Putting coupled rules in a single interceptor avoids ordering surprises in both cases:
+For raw `Email` inputs and freshly prepared messages, chained interceptors run in outer-to-inner order: the last `.with_interceptor(...)` added runs first. When a `PreparedEmail` already passed through an inner subset of the stack, only the missing outer interceptors run on top of that prepared result. Combine order-sensitive rules in one interceptor to avoid ordering surprises in both paths:
 
 ```rust
-// Bad: order-dependent logic split across interceptors
-.with_interceptor(redirect_to_test)  // Must run before block check?
-.with_interceptor(block_production)  // Confusing interaction
+// Avoid: order-dependent checks split across two layers
+.with_interceptor(redirect_to_test)
+.with_interceptor(block_production)
 
-// Good: clear, self-contained logic
+// Prefer: explicit order in one interceptor
 .with_interceptor(|email| {
     if is_development() {
         Ok(email.put_to(vec![test_address()]))
@@ -187,9 +187,9 @@ For raw `Email` inputs and freshly constructed `PreparedEmail` values, chained i
 })
 ```
 
-### Custom `Mailer` middleware forwarding
+### Forward `prepare_with_context` in custom `Mailer` middleware
 
-If you write a custom `Mailer` wrapper that delegates `prepare_email` and `deliver_prepared` to an inner mailer, also forward `Mailer::prepare_with_context(context: PrepareContext)` to the inner mailer. Forwarding `PrepareContext` preserves crate-internal interceptor tracking state when a `PreparedEmail` prepared by an inner subset of a shared stack is later delivered through an outer wrapper:
+If you write a custom `Mailer` wrapper that delegates `prepare_email` and `deliver_prepared` to an inner mailer, forward `Mailer::prepare_with_context(context: PrepareContext)` as well. Forwarding `PrepareContext` keeps internal interceptor tracking intact when a `PreparedEmail` prepared by an inner subset of a shared stack is later delivered through an outer wrapper:
 
 ```rust
 use async_trait::async_trait;
@@ -240,41 +240,22 @@ impl<M: Mailer> Mailer for LoggingWrapper<M> {
 }
 ```
 
-### One concern per interceptor
+### Keep one concern per interceptor
 
-Good interceptors are focused and reusable:
+Focused interceptors are easier to test and reuse:
 
-- `AddRequestId` - adds X-Request-ID header
-- `BlockCompetitors` - prevents sending to competitor domains  
-- `DevRedirect` - redirects all emails in development
-- `TenantBranding` - adds tenant-specific headers/footers
+- **`AddRequestId`.** Appends an `X-Request-ID` header.
+- **`BlockCompetitors`.** Rejects restricted recipient domains.
+- **`DevRedirect`.** Routes every email to a development inbox.
+- **`TenantBranding`.** Appends tenant headers and HTML footers.
 
-Each handles one cross-cutting concern independently.
+## When to skip interceptors
 
-## Interaction with Observers
-
-Interceptors run **before** delivery. Observers run **after** delivery.
-
-```
-Email
-  → Interceptor (can modify/block)
-    → Mailer.deliver()
-      → Observer (can only observe result)
-```
-
-If an interceptor returns `Err(...)`, the email is not sent and observers are not called.
-
-## When NOT to use Interceptors
-
-For simple cases, modify the email before calling `client.deliver(...)`:
+For one-off changes, modify the `Email` before calling `client.deliver(...)`:
 
 ```rust
-// This is fine for one-off modifications
 let email = email.header("X-Campaign", "welcome");
 client.deliver(email).await?;
 ```
 
-Use interceptors when:
-- You want the behavior to apply to **all** emails through a mailer
-- You're building reusable components
-- You have multiple call sites and want consistent behavior
+Use an interceptor when you want one rule to apply across every call site that shares a mailer.

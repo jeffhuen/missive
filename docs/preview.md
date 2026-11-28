@@ -1,43 +1,41 @@
-# Mailbox Preview
+# Mailbox preview
 
-View sent emails in your browser during development. Emails are stored in memory and displayed through a web UI.
+Inspect captured emails in your browser during development. `LocalMailer` stores emails in memory, and the preview server renders them over HTTP.
 
 ## Requirements
 
 The preview UI requires `LocalMailer`, which stores emails in `MemoryStorage`.
 
-| Mailer | Storage | Works with Preview |
+| Mailer | Storage | Works with preview |
 |--------|---------|-------------------|
 | `LocalMailer` | `MemoryStorage` | Yes |
 | `LoggerMailer` | None (console only) | No |
-| `ResendMailer`, etc. | Sends to provider | No |
+| Production providers | Sends to remote server | No |
 
-## Quick Start
+## Quick start
 
-Enable the `preview` feature (or the `dev` bundle):
+Enable the `preview` feature or the `dev` bundle:
 
-| Feature | Use Case | Enables |
+| Feature | Use case | Enables |
 |---------|----------|---------|
 | `preview` | Standalone server and `preview::core` helpers | `local`, `tiny_http` |
 | `dev` | Development bundle | `local`, `preview` |
 
 ```toml
 # Standalone server and framework-agnostic preview::core helpers
-missive = { version = "0.7.0", features = ["preview"] }
+missive = { version = "0.8.0", features = ["preview"] }
 
 # Development bundle (local + preview)
-missive = { version = "0.7.0", features = ["dev"] }
+missive = { version = "0.8.0", features = ["dev"] }
 ```
 
----
+## Standalone server
 
-## Standalone Server
+The standalone server runs a `tiny_http` server on its own port without adding a web framework dependency.
 
-The standalone server runs a lightweight HTTP server on a separate port with no web framework dependency.
+### How shared storage works
 
-### How It Works
-
-The standalone preview server and your mailer share the same in-memory storage:
+`LocalMailer` and `PreviewServer` share one `MemoryStorage` instance:
 
 ```
 Your App                          Preview Server
@@ -49,19 +47,19 @@ LocalMailer ──► MemoryStorage ◄── PreviewServer
 client.deliver()                 http://127.0.0.1:3025
 ```
 
-When you send an email with `LocalMailer`, it is stored in `MemoryStorage`. The preview server reads from the same storage to display emails in the browser.
+When `LocalMailer` delivers an email, it writes the message to `MemoryStorage`. `PreviewServer` reads from that same storage to render the inbox.
 
-### Default Sender
+### Set a default sender
 
-If your preview emails omit a `from` address, pass `.with_default_from(...)` on `EmailClient` or set `EMAIL_FROM` in your environment:
+If your preview emails omit `from`, call `.with_default_from(...)` on `EmailClient` or set `EMAIL_FROM`:
 
 ```bash
 EMAIL_FROM=noreply@example.com
 ```
 
-### Background Server Example
+### Run the preview server in the background
 
-Start the preview server in a background thread alongside your application and shut it down cleanly when done:
+Start `PreviewServer` on a background thread alongside your application and call `handle.shutdown()` on exit:
 
 ```rust
 use missive::{Email, EmailClient};
@@ -70,21 +68,18 @@ use missive::providers::LocalMailer;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Create the local mailer and keep its preview storage
     let mailer = LocalMailer::new();
     let storage = mailer.storage();
     let client = EmailClient::new(mailer)
         .with_default_from("noreply@example.com");
 
-    // 2. Start preview server with the same storage
     let handle = PreviewServer::new("127.0.0.1:3025", storage)?.spawn();
     println!("Preview UI at http://127.0.0.1:3025");
 
-    // 3. Deliver an email from your app
     let email = Email::new()
         .to("user@example.com")
         .subject("Test Email")
-        .text_body("This will appear in the preview UI!");
+        .text_body("This appears in the preview UI.");
     client.deliver(email).await?;
 
     // Run your app here, then stop the preview server on exit.
@@ -93,11 +88,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Visit `http://127.0.0.1:3025` to inspect captured emails.
+Open `http://127.0.0.1:3025` to inspect captured emails.
 
-### Blocking Mode
+### Run in blocking mode
 
-For a dedicated preview server binary (blocks until an error occurs):
+For a dedicated preview binary, call `serve()`, which blocks until an I/O error occurs:
 
 ```rust
 use missive::preview::serve;
@@ -113,9 +108,9 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-### With CSP Nonces
+### Configure CSP nonces
 
-If your environment requires Content Security Policy nonces:
+Pass `PreviewConfig` to attach Content Security Policy nonces to inline `<script>` and `<style>` tags:
 
 ```rust
 use missive::preview::{PreviewConfig, PreviewServer};
@@ -128,29 +123,27 @@ let config = PreviewConfig {
 let handle = PreviewServer::with_config("127.0.0.1:3025", storage, config)?.spawn();
 ```
 
-### Key Points
+### Operational details
 
-| Concept | Explanation |
-|---------|-------------|
-| **Shared storage** | `LocalMailer` and `PreviewServer` must use the same `MemoryStorage` instance |
-| **Background server** | Keep the `PreviewServerHandle` returned by `spawn()` to call `handle.shutdown()`. Dropping the handle detaches the server. |
-| **Attachment downloads** | The standalone server runs up to eight downloads at a time and returns HTTP 503 when all download workers are busy. Shutdown waits for active downloads. |
-| **Port separation** | Preview runs on a different port (for example, 3025) from your app (for example, 3000) |
-| **Development only** | Do not run the preview server in production |
+| Topic | Behavior |
+|-------|----------|
+| **Shared storage** | `LocalMailer` and `PreviewServer` must share the same `MemoryStorage` instance. |
+| **Shutdown handle** | Keep the `PreviewServerHandle` returned by `spawn()` to call `handle.shutdown()`. Dropping the handle detaches the server. |
+| **Attachment downloads** | The standalone server runs up to eight downloads at a time and returns HTTP 503 when all eight workers are busy. Shutdown waits for active downloads. |
+| **Port separation** | Run the preview server on its own port, such as `3025`, separate from your app port. |
+| **Development only** | Do not enable or start the preview server in production. |
 
----
+## Custom web framework integration
 
-## Custom Web Framework Integration
+Missive does not bundle HTTP framework adapters. To mount the preview UI inside an existing web server, wire your routes directly to `missive::preview::core`:
 
-Missive does not bundle HTTP framework adapters. If you want to mount the preview UI inside your existing web server, wire routes directly to `missive::preview::core`:
-
-| Route | Core Helper | Response Notes |
-|-------|-------------|----------------|
-| `GET /` | `core::list_emails(&storage)` + `core::render_index(&emails, script_nonce, style_nonce)` | `text/html; charset=utf-8` |
+| Route | Core helper | Response requirements |
+|-------|-------------|-----------------------|
+| `GET /` | `core::list_emails(&storage)` and `core::render_index(&emails, script_nonce, style_nonce)` | `text/html; charset=utf-8` |
 | `GET /json` | `EmailListResponse { data: core::list_emails(&storage) }` | `application/json` |
 | `GET /{id}` | `core::get_email(&storage, &id)` | `application/json`, or `404` when `None` |
-| `GET /{id}/html` | `core::get_email_html(&storage, &id)` | `text/html; charset=utf-8` with header `Content-Security-Policy: sandbox`, or `404` when `None` |
-| `GET /{id}/attachments/{idx}` | `core::get_attachment(&storage, &id, idx)` | Set `Content-Type` from `attachment.safe_content_type()` (or `core::safe_content_type(...)`, which rejects empty, non-ASCII, or control-character values and falls back to `application/octet-stream`) and `Content-Disposition` via `core::content_disposition_attachment(&attachment.filename)`. Map `AttachmentError::NotFound` to `404` and `AttachmentError::Read(_)` to `500`. |
+| `GET /{id}/html` | `core::get_email_html(&storage, &id)` | `text/html; charset=utf-8` with `Content-Security-Policy: sandbox`, or `404` when `None` |
+| `GET /{id}/attachments/{idx}` | `core::get_attachment(&storage, &id, idx)` | Set `Content-Type` from `attachment.safe_content_type()` (or `core::safe_content_type(...)`, which falls back to `application/octet-stream` for empty, non-ASCII, or control-character values) and `Content-Disposition` from `core::content_disposition_attachment(&attachment.filename)`. Map `AttachmentError::NotFound` to `404` and `AttachmentError::Read(_)` to `500`. |
 | `DELETE /{id}` (optional) | `core::delete_email(&storage, &id)` | Returns `true` if the email existed |
 | `POST /clear` | `core::clear_emails(&storage)` | `204 No Content` |
 
@@ -189,80 +182,72 @@ fn load_download(
 }
 ```
 
-In an async runtime, run `core::get_attachment` on a blocking thread pool (for example, `tokio::task::spawn_blocking`) when serving lazy path-backed attachments so file reads do not block executor threads.
+In an async runtime, run `core::get_attachment` on a blocking thread pool such as `tokio::task::spawn_blocking` so lazy path-backed attachment reads do not block executor threads.
 
-Email IDs must be UUID strings (as generated by `MemoryStorage`). The preview UI HTML-escapes `data-id` attributes and validates UUID syntax before fetching `/{id}` or rendering `/{id}/html` and `/{id}/attachments/{idx}` links, so non-UUID IDs are ignored by the browser client.
+Email IDs must be UUID strings matching the format generated by `MemoryStorage`. The preview UI HTML-escapes `data-id` attributes and validates UUID syntax before fetching `/{id}` or rendering `/{id}/html` and `/{id}/attachments/{idx}` links, so the browser script ignores non-UUID IDs.
 
----
+## UI features
 
-## Features
+- **Email list.** View all captured emails with sender, recipients, and subject.
+- **HTML preview.** Inspect rendered HTML inside a sandboxed iframe with inline `cid:` image rewriting.
+- **Plain text view.** Inspect text bodies directly.
+- **Headers and options.** Inspect custom email headers and redacted provider options.
+- **Attachments.** Download attachments with escaped `Content-Disposition` filenames.
+- **Clear and delete.** Remove single emails through `core::delete_email` or clear the mailbox through `POST /clear`.
+- **Dark mode.** Toggle between light and dark themes.
+- **JSON API.** Fetch stored emails programmatically.
 
-- **Email list**: View all sent emails with sender, recipient, and subject
-- **HTML preview**: Rendered HTML body in a sandboxed iframe with inline `cid:` image rewriting
-- **Plain text view**: Inspect text bodies
-- **Headers**: Inspect custom email headers and provider options
-- **Attachments**: Download attachments with escaped filenames
-- **Clear**: Remove individual emails via `core::delete_email` or clear all emails via `POST /clear`
-- **Dark mode**: Toggle between light and dark themes
-- **JSON API**: Programmatic access to stored emails
-
-## Routes
+## HTTP routes
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/` | HTML UI listing all emails |
-| GET | `/json` | JSON API - list all emails |
-| GET | `/{id}` | View single email as JSON |
-| GET | `/{id}/html` | Raw HTML body (for iframe) |
-| GET | `/{id}/attachments/{idx}` | Download attachment |
-| POST | `/clear` | Delete all emails |
+| `GET` | `/` | HTML UI listing all emails |
+| `GET` | `/json` | JSON list of all emails |
+| `GET` | `/{id}` | Single email as JSON |
+| `GET` | `/{id}/html` | Raw HTML body for iframe preview |
+| `GET` | `/{id}/attachments/{idx}` | Download attachment by index |
+| `POST` | `/clear` | Delete all stored emails |
 
----
-
-## JSON API
+## JSON API commands
 
 ```bash
 # List all emails
 curl http://localhost:3025/json
 
-# Get specific email
+# Get one email
 curl http://localhost:3025/{id}
 
-# Get HTML body (for iframe embedding)
+# Get the HTML body
 curl http://localhost:3025/{id}/html
 
-# Download attachment
+# Download an attachment
 curl http://localhost:3025/{id}/attachments/{index}
 
 # Clear all emails
 curl -X POST http://localhost:3025/clear
 ```
 
----
+## Share storage explicitly
 
-## Shared Storage
-
-`LocalMailer` and the preview server share storage via `Arc`:
+Create storage either from `LocalMailer` or beforehand with `MemoryStorage::shared()`:
 
 ```rust
 use std::sync::Arc;
 use missive::MemoryStorage;
 use missive::providers::LocalMailer;
 
-// Option 1: Get storage from mailer
+// Option 1: read storage from LocalMailer
 let mailer = LocalMailer::new();
 let storage = mailer.storage();
 
-// Option 2: Create shared storage first
+// Option 2: create shared storage first
 let storage = MemoryStorage::shared();
 let mailer = LocalMailer::with_storage(Arc::clone(&storage));
 ```
 
----
+## Start only in development
 
-## Development-Only Startup
-
-### Using Conditional Compilation
+### Gate by `debug_assertions`
 
 ```rust
 #[cfg(debug_assertions)]
@@ -270,7 +255,7 @@ let _preview = missive::preview::PreviewServer::new("127.0.0.1:3025", mailer.sto
     .spawn();
 ```
 
-### Using Environment Variables
+### Gate by environment variable
 
 ```rust
 if std::env::var("ENABLE_MAILBOX_PREVIEW").is_ok() {
@@ -279,14 +264,11 @@ if std::env::var("ENABLE_MAILBOX_PREVIEW").is_ok() {
 }
 ```
 
----
+## Bound storage size
 
-## Storage Limits
-
-By default, `MemoryStorage` keeps all emails. For long-running dev servers:
+`MemoryStorage` keeps every email until cleared. For long-running development servers, clear old messages on an interval:
 
 ```rust
-// Periodically clear old emails
 tokio::spawn(async move {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
     loop {
@@ -298,12 +280,10 @@ tokio::spawn(async move {
 });
 ```
 
----
+## Production checklist
 
-## Production Warning
+Do not expose mailbox preview in production:
 
-The mailbox preview is for development only. In production:
-
-1. Use a real email provider (`resend`, `sendgrid`, etc.)
-2. Do not mount custom preview routes or start the preview server
-3. Disable the `preview` feature in production builds
+1. Configure a production provider such as `resend`, `sendgrid`, or `smtp`.
+2. Do not start `PreviewServer` or mount `preview::core` routes.
+3. Omit the `preview` and `dev` features from production builds.

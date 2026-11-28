@@ -1,21 +1,19 @@
-# JMAP Testing with Stalwart
+# JMAP testing with Stalwart
 
-This guide documents how to set up a local JMAP server for testing the missive JMAP provider.
+Follow this guide to run a local [Stalwart](https://stalw.art/) JMAP server in Docker for smoke testing Missive's `jmap` provider.
 
-## Important Disclaimers
+## Development scope
 
-> **Development Environment Only**
+> **Development use only.** This Docker setup is for local smoke testing of the JMAP adapter:
 >
-> This guide describes a minimal Docker-based Stalwart configuration intended solely for local development and smoke testing of the JMAP adapter. This setup:
+> - Do not use it for QA or production deployments.
+> - It uses `lvh.me`, a public domain that resolves to `127.0.0.1`, as a local DNS convenience rather than a hardened network configuration.
+> - It disables sender verification (`must-match-sender = false`).
+> - It omits TLS, DKIM, SPF, and DMARC.
 >
-> - **Is not suitable for integration testing, QA, or production use**
-> - **Uses `lvh.me`**, a public domain that resolves to `127.0.0.1` — this is a convenience workaround, not a security best practice
-> - **Disables sender verification** (`must-match-sender = false`), which would be inappropriate in any secured environment
-> - **Lacks TLS, DKIM, SPF, and DMARC configuration**
->
-> For proper testing environments, deploy Stalwart with appropriate DNS records, TLS certificates, and authentication policies per your organization's security requirements. Refer to the [official Stalwart documentation](https://stalw.art/docs/) for production deployment guidance.
+> For production deployments, follow the [Stalwart documentation](https://stalw.art/docs/) with your own DNS records, TLS certificates, and authentication policies.
 
-## Quick Start
+## Start a local Stalwart server
 
 ```bash
 # 1. Start Stalwart
@@ -23,11 +21,11 @@ docker run -d --name stalwart-test -p 8080:8080 -p 25:25 -p 587:587 \
   -v /tmp/stalwart-data:/opt/stalwart \
   stalwartlabs/stalwart:latest
 
-# 2. Get admin password
+# 2. Read the generated admin password
 docker logs stalwart-test 2>&1 | grep password
-# Output: 🔑 Your administrator account is 'admin' with password 'XXXXXX'
+# Output: Your administrator account is 'admin' with password 'XXXXXX'
 
-# 3. Configure hostname and sender settings
+# 3. Configure hostname and sender matching
 docker exec stalwart-test sh -c 'cat >> /opt/stalwart/etc/config.toml << EOF
 
 [server]
@@ -37,10 +35,10 @@ hostname = "lvh.me"
 must-match-sender = false
 EOF'
 
-# 4. Restart to apply config
+# 4. Restart Stalwart to apply the configuration
 docker restart stalwart-test
 
-# 5. Create domain and user via API (replace ADMIN_PASS with actual password)
+# 5. Create a test domain and user (replace ADMIN_PASS with the password from step 2)
 curl -u admin:ADMIN_PASS -X POST -H "Content-Type: application/json" \
   http://localhost:8080/api/principal \
   -d '{"type": "domain", "name": "lvh.me", "description": "Test domain"}'
@@ -49,24 +47,17 @@ curl -u admin:ADMIN_PASS -X POST -H "Content-Type: application/json" \
   http://localhost:8080/api/principal \
   -d '{"type": "individual", "name": "demo", "secrets": ["demopass"], "emails": ["demo@lvh.me"], "roles": ["user"]}'
 
-# 6. Run the integration test
+# 6. Run the JMAP example
 cargo run --example jmap_integration --features jmap
 ```
 
-## Why lvh.me?
+## Why this guide uses `lvh.me`
 
-Stalwart validates email addresses against resolvable domains. Using non-existent TLDs like `test.local` will fail validation during email submission.
+Stalwart checks that recipient domains resolve in DNS, so non-existent TLDs such as `test.local` fail submission. `lvh.me` resolves to `127.0.0.1` without editing `/etc/hosts` or running a local DNS server.
 
-We use `lvh.me` as a pragmatic workaround because:
-- It is a publicly registered domain that resolves to `127.0.0.1`
-- It requires no local DNS configuration or `/etc/hosts` modifications
-- It allows the JMAP submission flow to complete without DNS-related errors
+Because `lvh.me` is an external domain, environments that require offline or deterministic resolution should run a local DNS resolver or use a domain you control.
 
-**Trade-offs:** This approach relies on a third-party domain outside your control. For environments requiring deterministic behavior or network isolation, consider configuring a local DNS resolver or using a domain you control with appropriate A records.
-
-## Configuration Details
-
-### Required Settings
+## Required configuration settings
 
 ```toml
 [server]
@@ -76,54 +67,49 @@ hostname = "lvh.me"
 must-match-sender = false
 ```
 
-**`server.hostname`**: Stalwart returns this in the JMAP session response as the `apiUrl`. Without it, the Docker container's internal hostname is returned, which isn't accessible from the host.
+- **`server.hostname`.** Stalwart returns this hostname in the JMAP session response as `apiUrl`. Without it, Stalwart returns the Docker container's internal hostname, which the host cannot reach.
+- **`session.auth.must-match-sender`.** When `true` (the default), Stalwart requires the `From` address to match the authenticated user's email address. Setting `false` lets tests send from arbitrary addresses.
 
-**`session.auth.must-match-sender`**: When `true` (default), Stalwart requires the sender address to match the authenticated user's email exactly. Setting to `false` allows more flexibility during testing.
+### Identity creation
 
-### Identity Auto-Creation
+JMAP email submission requires an `identityId` per RFC 8621. Stalwart creates identities automatically after you restart the container with the configuration above, configure an email address on the user, and call `Identity/get`.
 
-JMAP requires an `identityId` for email submission (per RFC 8621). Stalwart auto-creates identities when:
+## JMAP submission flow
 
-1. The config is properly set (especially `must-match-sender`)
-2. `Identity/get` is called via JMAP
-3. The user has an email address configured
+Missive follows the five-step RFC 8621 submission flow, caching the session, identity ID, and drafts mailbox ID across sends:
 
-Identities are NOT created until after a restart with proper config. If `Identity/get` returns an empty list, check your configuration and restart Stalwart.
-
-## JMAP Submission Flow
-
-Per RFC 8621, sending an email via JMAP requires:
-
-1. **Session discovery**: `GET /.well-known/jmap` or `/jmap/session`
-2. **Fetch mailboxes**: `Mailbox/get` to find the drafts mailbox
-3. **Fetch identity**: `Identity/get` to get the sender identity
-4. **Create email**: `Email/set` with `mailboxIds` pointing to drafts
-5. **Submit**: `EmailSubmission/set` with `emailId` and `identityId`
-
-The email MUST belong to at least one mailbox (RFC 8621 Section 4). We use the drafts mailbox and set `onSuccessDestroyEmail` to clean up after sending.
+1. **Session discovery.** Fetch account metadata from `/.well-known/jmap` or `/jmap/session`.
+2. **Fetch mailboxes.** Call `Mailbox/get` to locate the drafts mailbox.
+3. **Fetch identity.** Call `Identity/get` to obtain the sender identity.
+4. **Create draft.** Call `Email/set` with `mailboxIds` pointing to the drafts mailbox.
+5. **Submit.** Call `EmailSubmission/set` with `emailId`, `identityId`, and `onSuccessDestroyEmail` so the draft is deleted after delivery.
 
 ## Troubleshooting
 
 ### "Invalid e-mail address"
-- Ensure the domain exists and resolves (use `lvh.me` not `test.local`)
-- Check that the user's email matches the domain
 
-### Empty Identity/get response
-- Restart Stalwart after config changes
-- Verify `must-match-sender = false` is set
-- Check user has `email-send` permission
+- Confirm that the domain resolves in DNS (use `lvh.me` instead of `test.local`).
+- Confirm that the user's email belongs to the created domain.
+
+### Empty `Identity/get` response
+
+- Restart Stalwart after modifying `config.toml`.
+- Verify that `must-match-sender = false` is set.
+- Confirm that the user has `email-send` permission.
 
 ### "noRecipients" error
-- The recipient domain must be valid/resolvable
-- Use `lvh.me` for local testing
 
-### API URL points to container hostname
-- Set `server.hostname = "lvh.me"` in config
-- Restart Stalwart
+- Confirm that every recipient domain resolves in DNS.
+- Use `lvh.me` for local testing.
 
-## Manual JMAP Testing
+### `apiUrl` points to the container hostname
 
-Test the JMAP API directly with curl:
+- Set `server.hostname = "lvh.me"` in `config.toml`.
+- Restart Stalwart.
+
+## Manual `curl` requests
+
+Test the JMAP endpoints directly with `curl`:
 
 ```bash
 # Get session
@@ -143,7 +129,7 @@ curl -s -u demo:demopass -H "Content-Type: application/json" \
   "methodCalls": [["Mailbox/get", {"accountId": "YOUR_ACCOUNT_ID"}, "m0"]]
 }'
 
-# Send email (replace IDs with actual values)
+# Send an email (replace placeholder IDs with values from the responses above)
 curl -s -u demo:demopass -H "Content-Type: application/json" \
   http://localhost:8080/jmap/ -d '{
   "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
@@ -175,7 +161,7 @@ curl -s -u demo:demopass -H "Content-Type: application/json" \
 }'
 ```
 
-## Cleanup
+## Stop and clean up
 
 ```bash
 docker stop stalwart-test && docker rm stalwart-test
@@ -184,6 +170,6 @@ rm -rf /tmp/stalwart-data
 
 ## References
 
-- [JMAP Mail Specification (RFC 8621)](https://www.rfc-editor.org/rfc/rfc8621)
-- [Stalwart Documentation](https://stalw.art/docs/)
-- [lvh.me - localhost domain](http://lvh.me)
+- [JMAP Mail specification (RFC 8621)](https://www.rfc-editor.org/rfc/rfc8621)
+- [Stalwart documentation](https://stalw.art/docs/)
+- [lvh.me local domain](http://lvh.me)

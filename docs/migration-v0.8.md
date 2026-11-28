@@ -12,7 +12,7 @@ Follow this guide to upgrade an application or custom `Mailer` from `missive` `0
 | Custom headers | `Email::headers()` and JSON `headers` changed to `Vec<(String, String)>` | Update header lookups, convert stored JSON `"headers"` objects to arrays, and remove duplicates for single-value providers |
 | Provider validation | `Unsent`, `Brevo` batch, and `provider_options` fail fast on invalid input | Remove unsupported fields, align Brevo batch fields, and fix mistyped JSON options |
 | Duplicate recipients | Adapters deduplicate top-level recipients by RFC 5321 rules | Use `unique_recipients()` when inspecting effective delivery targets |
-| `MailError` | Added `#[non_exhaustive]` to struct variants and `BatchFailure` | Add `..` to struct variant matches, use constructor helpers in custom mailers, and read `provider_code()` |
+| `MailError` | Added `#[non_exhaustive]` to struct variants and `BatchFailure`, and mapped `wasm32` HTTP transport errors to `SendError` | Add `..` to struct variant matches, use constructor helpers in custom mailers, read `provider_code()`, and match `SendError` for `wasm32` HTTP failures |
 | Provider configs | Private fields, `ApiKeyConfig::new(key)`, `SendGridCompression`, `LoggerVerbosity`, `JmapAuthKind` | Use validated constructors, builders, and accessors |
 | Timestamps | Replaced `chrono` with `jiff::Timestamp` | Switch `sent_at` and `resend_scheduled_at` callers to `jiff` |
 | Templates | Upgraded `askama` to `0.16` | Update `askama` dependency to `0.16` without default features |
@@ -380,6 +380,14 @@ let with_code = MailError::provider_with_code(
 );
 let attachment_err = MailError::AttachmentError("attachment exceeds custom adapter limit".into());
 ```
+
+### Handle `wasm32` HTTP transport errors and redacted `Debug` output
+
+On `wasm32-unknown-unknown`, `From<reqwest::Error> for MailError` now returns `MailError::SendError` with a static redacted message and no retained JavaScript error source. This prevents browser Fetch `TypeError` exceptions from exposing credential-bearing URLs through `Display`, `Debug`, or `Error::source()`.
+
+If your `wasm32` application matches `MailError::HttpError` to catch network or timeout failures, match `MailError::SendError` instead or inspect `err.kind()`. Native targets still return `MailError::HttpError`, with request URLs stripped through `reqwest::Error::without_url()`.
+
+`0.8.0` also narrows `Debug` output on envelope types. `PreparedEmail` and `PrepareContext` format non-sensitive metadata counts and flags without recipient addresses or raw option values, and `Email` redacts sensitive `provider_options` keys such as `security_token`. Update tests or diagnostics that assert on raw `Debug` strings to read explicit accessors instead.
 
 ## Construct provider configs through validated builders
 

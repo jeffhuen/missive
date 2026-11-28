@@ -1,22 +1,26 @@
-# Email Providers
+# Email providers
 
-Missive supports multiple email providers out of the box. This guide covers configuration details for each.
+This reference lists the feature flags, environment variables, programmatic builders, and `provider_options` keys for every provider in Missive.
+
+Every HTTP adapter validates `provider_options` value types and nested schemas before sending and returns `MailError::BuildError` on mistyped JSON values.
 
 ## SMTP
 
-Traditional SMTP delivery via [lettre](https://github.com/lettre/lettre).
+Traditional SMTP delivery through [lettre](https://github.com/lettre/lettre).
 
 **Feature:** `smtp`
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `SMTP_HOST` | Yes | - | SMTP server hostname |
+| `SMTP_HOST` | Yes | None | SMTP server hostname |
 | `SMTP_PORT` | No | `587` | SMTP server port |
-| `SMTP_USERNAME` | No | - | Authentication username |
-| `SMTP_PASSWORD` | No | - | Authentication password |
-| `SMTP_TLS` | No | `required` | TLS mode: `required`, `opportunistic`, `none` |
+| `SMTP_USERNAME` | No | None | Authentication username (must be paired with `SMTP_PASSWORD`) |
+| `SMTP_PASSWORD` | No | None | Authentication password (must be paired with `SMTP_USERNAME`) |
+| `SMTP_TLS` | No | `starttls` (`tls` on port `465`) | TLS mode: `starttls`, `tls`, or `none` |
+
+`SMTP_TLS=opportunistic` is rejected because it allows silent TLS downgrade. Delivery connections time out after 30 seconds by default, with a separate bounded timeout for SMTP `QUIT` cleanup.
 
 **Example:**
 
@@ -28,35 +32,37 @@ SMTP_USERNAME=apikey
 SMTP_PASSWORD=your-api-key
 ```
 
-**Programmatic Configuration:**
+**Programmatic configuration:**
 
 ```rust
+use std::time::Duration;
 use missive::EmailClient;
-use missive::providers::SmtpMailer;
+use missive::providers::{SmtpMailer, TlsMode};
 
 let mailer = SmtpMailer::new("smtp.example.com", 587)
     .credentials("username", "password")
-    .tls_required()  // or .tls_opportunistic() or .tls_none()
-    .build();
+    .tls(TlsMode::StartTls)
+    .timeout(Duration::from_secs(15))
+    .build()?;
 let client = EmailClient::new(mailer)
     .with_default_from("noreply@example.com");
 ```
 
----
+`SmtpMailer::new(host, 465)` defaults to implicit TLS (`TlsMode::Tls`). Call `.no_timeout()` to disable the default 30-second delivery timeout.
 
 ## Resend
 
-[Resend](https://resend.com) - Modern email API.
+Transactional email API from [Resend](https://resend.com).
 
 **Feature:** `resend`
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `RESEND_API_KEY` | Yes | Your Resend API key (starts with `re_`) |
+| `RESEND_API_KEY` | Yes | Resend API key (starts with `re_`) |
 
-**Typed Provider Options:**
+**Typed provider options:**
 
 ```rust
 use jiff::Timestamp;
@@ -71,31 +77,30 @@ let email = Email::new()
     .resend_idempotency_key("welcome-123");
 ```
 
-Raw `.provider_option(...)` remains available as an advanced escape hatch for
-provider features that do not have typed helpers yet.
+Raw `.provider_option(...)` remains available for provider fields without typed helpers.
 
-**Available Options:**
+**Available options:**
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `tags` | Array | Email tags for analytics |
+| `tags` | Array of `{name, value}` string objects | Email tags for analytics |
 | `scheduled_at` | String (ISO 8601) | Schedule email for later delivery |
-
----
+| `idempotency_key` | String | Sent as the `Idempotency-Key` request header |
+| `template` | Object | Resend template payload |
 
 ## SendGrid
 
-[SendGrid](https://sendgrid.com) - Twilio's email platform.
+Email delivery API from [SendGrid](https://sendgrid.com).
 
 **Feature:** `sendgrid`
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `SENDGRID_API_KEY` | Yes | Your SendGrid API key |
+| `SENDGRID_API_KEY` | Yes | SendGrid API key |
 
-**Programmatic Configuration:**
+**Programmatic configuration:**
 
 ```rust
 use missive::providers::{SendGridCompression, SendGridMailer};
@@ -104,12 +109,11 @@ let mailer = SendGridMailer::new("SG.your-api-key");
 
 // Enable gzip request compression:
 let compressed = SendGridMailer::new("SG.your-api-key").with_gzip();
-// Or select explicitly:
 let explicit = SendGridMailer::new("SG.your-api-key")
     .compression(SendGridCompression::Gzip);
 ```
 
-**Provider Options:**
+**Provider options:**
 
 ```rust
 use missive::Email;
@@ -118,39 +122,43 @@ use serde_json::json;
 let email = Email::new()
     .to("user@example.com")
     .subject("Hello")
-    // SendGrid-specific options
     .provider_option("categories", json!(["transactional", "welcome"]))
-    .provider_option("send_at", 1734048000)  // Unix timestamp
+    .provider_option("send_at", 1734048000)
     .provider_option("tracking_settings", json!({
         "click_tracking": {"enable": true},
         "open_tracking": {"enable": true}
     }));
 ```
 
-**Available Options:**
+**Available options:**
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `categories` | Array | Email categories (max 10) |
+| `categories` | Array of strings | Email categories (maximum 10) |
 | `send_at` | Integer | Unix timestamp for scheduled send |
-| `tracking_settings` | Object | Click/open tracking configuration |
+| `batch_id` | String | Batch identifier for scheduled cancellation |
+| `ip_pool_name` | String | Dedicated IP pool name |
+| `template_id` | String | Dynamic template ID |
+| `dynamic_template_data` | Object | Variables for dynamic template rendering |
+| `personalizations` | Array of objects | Explicit SendGrid personalization blocks |
+| `tracking_settings` | Object | Click and open tracking settings |
+| `mail_settings` | Object | Sandbox and footer settings |
+| `custom_args` | Object | Custom key and value arguments |
 | `asm` | Object | Unsubscribe group settings |
-
----
 
 ## Postmark
 
-[Postmark](https://postmarkapp.com) - Transactional email service.
+Transactional email API from [Postmark](https://postmarkapp.com).
 
 **Feature:** `postmark`
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `POSTMARK_API_KEY` | Yes | Your Postmark server token |
+| `POSTMARK_API_KEY` | Yes | Postmark server token |
 
-**Provider Options:**
+**Provider options:**
 
 ```rust
 use missive::Email;
@@ -159,51 +167,53 @@ use serde_json::json;
 let email = Email::new()
     .to("user@example.com")
     .subject("Hello")
-    // Postmark-specific options
-    .provider_option("Tag", "welcome-email")
-    .provider_option("TrackOpens", true)
-    .provider_option("TrackLinks", "HtmlAndText")
-    .provider_option("MessageStream", "outbound");
+    .provider_option("tag", "welcome-email")
+    .provider_option("track_opens", true)
+    .provider_option("track_links", "HtmlAndText")
+    .provider_option("message_stream", "outbound")
+    .provider_option("metadata", json!({"user_id": "123"}));
 ```
 
-**Available Options:**
+**Available options:**
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `Tag` | String | Email tag for analytics |
-| `TrackOpens` | Boolean | Enable open tracking |
-| `TrackLinks` | String | Link tracking: `None`, `HtmlAndText`, `HtmlOnly`, `TextOnly` |
-| `MessageStream` | String | Message stream ID |
-| `Metadata` | Object | Custom metadata |
-
----
+| `tag` | String | Email tag for analytics |
+| `track_opens` | Boolean | Enable open tracking |
+| `track_links` | String | Link tracking: `None`, `HtmlAndText`, `HtmlOnly`, or `TextOnly` |
+| `message_stream` | String | Message stream ID |
+| `metadata` | Object (string values) | Custom metadata map |
+| `inline_css` | Boolean | Inline CSS when using templates |
+| `template_id` | Integer | Postmark template ID |
+| `template_alias` | String | Postmark template alias |
+| `template_model` | Object | Variables for template rendering |
 
 ## Mailgun
 
-[Mailgun](https://mailgun.com) - Email API by Sinch.
+Email API from [Mailgun](https://mailgun.com).
 
 **Feature:** `mailgun`
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `MAILGUN_API_KEY` | Yes | Your Mailgun API key |
-| `MAILGUN_DOMAIN` | Yes | Your sending domain (e.g., `mg.yourdomain.com`) |
+| `MAILGUN_API_KEY` | Yes | Mailgun API key |
+| `MAILGUN_DOMAIN` | Yes | Sending domain such as `mg.yourdomain.com` |
 
-**Programmatic Configuration:**
+**Programmatic configuration:**
 
 ```rust
 use missive::providers::MailgunMailer;
 
 let mailer = MailgunMailer::new("your-api-key", "mg.yourdomain.com");
 
-// For EU region:
-let mailer = MailgunMailer::new("your-api-key", "mg.yourdomain.com")
+// Use the EU endpoint:
+let eu_mailer = MailgunMailer::new("your-api-key", "mg.yourdomain.com")
     .base_url("https://api.eu.mailgun.net/v3");
 ```
 
-**Provider Options:**
+**Provider options:**
 
 ```rust
 use missive::Email;
@@ -212,7 +222,6 @@ use serde_json::json;
 let email = Email::new()
     .to("user@example.com")
     .subject("Hello")
-    // Mailgun-specific options
     .provider_option("tags", json!(["welcome", "onboarding"]))
     .provider_option("custom_vars", json!({"user_id": "123"}))
     .provider_option("recipient_vars", json!({
@@ -224,47 +233,44 @@ let email = Email::new()
     .provider_option("template_options", json!({"version": "v2", "text": "yes"}));
 ```
 
-**Available Options:**
+**Available options:**
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `tags` | Array | Tags for analytics (max 3) |
-| `custom_vars` | Object | Custom variables (sent as `h:X-Mailgun-Variables`) |
+| `tags` | Array of strings | Tags for analytics (maximum 3) |
+| `custom_vars` | Object | Custom variables sent as `h:X-Mailgun-Variables` |
 | `recipient_vars` | Object | Per-recipient variables for batch sending |
-| `sending_options` | Object | Options like `tracking`, `dkim`, `testmode` |
-| `template_name` | String | Name of stored Mailgun template |
-| `template_options` | Object | Template options like `version`, `text` |
-
----
+| `sending_options` | Object | Options such as `tracking`, `dkim`, and `testmode` |
+| `template_name` | String | Name of a stored Mailgun template |
+| `template_options` | Object | Template options such as `version`, `text`, and `variables` |
 
 ## Amazon SES
 
-[Amazon SES](https://aws.amazon.com/ses/) - AWS Simple Email Service.
+AWS Simple Email Service from [Amazon SES](https://aws.amazon.com/ses/).
 
 **Feature:** `amazon_ses`
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `AWS_REGION` | Yes | AWS region (e.g., `us-east-1`) |
+| `AWS_REGION` | Yes | AWS region such as `us-east-1` |
 | `AWS_ACCESS_KEY_ID` | Yes | IAM access key ID |
 | `AWS_SECRET_ACCESS_KEY` | Yes | IAM secret access key |
 
-**Programmatic Configuration:**
+**Programmatic configuration:**
 
 ```rust
 use missive::providers::AmazonSesMailer;
 
 let mailer = AmazonSesMailer::new("us-east-1", "AKIAIOSFODNN7EXAMPLE", "your-secret-key");
 
-// With additional SES parameters:
-let mailer = AmazonSesMailer::new("us-east-1", "access-key", "secret-key")
+let with_arns = AmazonSesMailer::new("us-east-1", "access-key", "secret-key")
     .ses_source_arn("arn:aws:ses:us-east-1:123456789:identity/example.com")
     .ses_from_arn("arn:aws:ses:us-east-1:123456789:identity/example.com");
 ```
 
-**Provider Options:**
+**Provider options:**
 
 ```rust
 use missive::Email;
@@ -273,51 +279,47 @@ use serde_json::json;
 let email = Email::new()
     .to("user@example.com")
     .subject("Hello")
-    // SES-specific options
     .provider_option("configuration_set_name", "my-config-set")
     .provider_option("tags", json!([
         {"name": "campaign", "value": "welcome"},
         {"name": "env", "value": "production"}
     ]))
-    // For IAM role authentication:
     .provider_option("security_token", "temporary-session-token");
 ```
 
-**Available Options:**
+**Available options:**
 
 | Option | Type | Description |
 |--------|------|-------------|
 | `configuration_set_name` | String | SES configuration set name |
-| `tags` | Array | Message tags (`[{name, value}]`) for tracking |
-| `security_token` | String | Temporary security token for IAM roles |
-
----
+| `tags` | Array of `{name, value}` string objects | Message tags for tracking |
+| `security_token` | String | Temporary session token for IAM roles (redacted in `Email` `Debug` output) |
 
 ## Mailtrap
 
-[Mailtrap](https://mailtrap.io) - Email testing and sending platform.
+Email testing and sending API from [Mailtrap](https://mailtrap.io).
 
 **Feature:** `mailtrap`
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `MAILTRAP_API_KEY` | Yes | Your Mailtrap API key |
+| `MAILTRAP_API_KEY` | Yes | Mailtrap API key |
 
-**Programmatic Configuration:**
+**Programmatic configuration:**
 
 ```rust
 use missive::providers::MailtrapMailer;
 
 let mailer = MailtrapMailer::new("your-api-key");
 
-// For sandbox mode (testing):
-let mailer = MailtrapMailer::new("your-api-key")
+// Send to a sandbox inbox:
+let sandbox = MailtrapMailer::new("your-api-key")
     .sandbox_inbox_id("111111");
 ```
 
-**Provider Options:**
+**Provider options:**
 
 ```rust
 use missive::Email;
@@ -326,7 +328,6 @@ use serde_json::json;
 let email = Email::new()
     .to("user@example.com")
     .subject("Hello")
-    // Mailtrap-specific options
     .provider_option("category", "welcome")
     .provider_option("custom_variables", json!({
         "my_var": {"my_message_id": 123},
@@ -334,28 +335,26 @@ let email = Email::new()
     }));
 ```
 
-**Available Options:**
+**Available options:**
 
 | Option | Type | Description |
 |--------|------|-------------|
 | `category` | String | Email category for filtering |
 | `custom_variables` | Object | Custom variables for tracking |
 
----
-
 ## Brevo
 
-[Brevo](https://brevo.com) (formerly Sendinblue) - Marketing and transactional email platform.
+Transactional and marketing email API from [Brevo](https://brevo.com) (formerly Sendinblue).
 
 **Feature:** `brevo`
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `BREVO_API_KEY` | Yes | Your Brevo API key |
+| `BREVO_API_KEY` | Yes | Brevo API key |
 
-**Provider Options:**
+**Provider options:**
 
 ```rust
 use missive::Email;
@@ -364,39 +363,38 @@ use serde_json::json;
 let email = Email::new()
     .to("user@example.com")
     .subject("Hello")
-    // Brevo-specific options
     .provider_option("template_id", 123)
     .provider_option("params", json!({"name": "John", "order_id": 456}))
     .provider_option("tags", json!(["welcome", "onboarding"]))
-    .provider_option("schedule_at", "2024-12-01T00:00:00Z");
+    .provider_option("schedule_at", "2026-12-01T00:00:00Z");
 ```
 
-**Available Options:**
+**Available options:**
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `template_id` | Integer | ID of the transactional email template |
-| `params` | Object | Key/value attributes to customize the template |
-| `tags` | Array | Tags for filtering in Brevo dashboard |
-| `schedule_at` | String (RFC 3339) | UTC datetime to schedule the email |
-| `sender_id` | Integer | Use a sender ID instead of email address |
+| `template_id` | Integer | Transactional email template ID |
+| `params` | Object | Key and value attributes for template rendering |
+| `tags` | Array of strings | Tags for filtering in the Brevo dashboard |
+| `schedule_at` | String (RFC 3339) | UTC timestamp to schedule delivery |
+| `sender_id` | Integer | Verified Brevo sender ID |
 
----
+In `deliver_many`, Brevo sends one batch request with shared top-level fields. Emails after the first must match the first email's sender, `sender_id`, attachments, `tags`, and `schedule_at`, or `BrevoMailer` returns `MailError::UnsupportedFeature`.
 
 ## Mailjet
 
-[Mailjet](https://mailjet.com) - Email delivery and marketing platform.
+Email delivery API from [Mailjet](https://mailjet.com).
 
 **Feature:** `mailjet`
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `MAILJET_API_KEY` | Yes | Your Mailjet API key |
-| `MAILJET_SECRET_KEY` | Yes | Your Mailjet secret key |
+| `MAILJET_API_KEY` | Yes | Mailjet API key |
+| `MAILJET_SECRET_KEY` | Yes | Mailjet secret key |
 
-**Programmatic Configuration:**
+**Programmatic configuration:**
 
 ```rust
 use missive::providers::MailjetMailer;
@@ -404,7 +402,7 @@ use missive::providers::MailjetMailer;
 let mailer = MailjetMailer::new("api-key", "secret-key");
 ```
 
-**Provider Options:**
+**Provider options:**
 
 ```rust
 use missive::Email;
@@ -413,7 +411,6 @@ use serde_json::json;
 let email = Email::new()
     .to("user@example.com")
     .subject("Hello")
-    // Mailjet-specific options
     .provider_option("template_id", 123)
     .provider_option("variables", json!({"firstname": "John", "lastname": "Doe"}))
     .provider_option("custom_id", "my-custom-id")
@@ -425,52 +422,52 @@ let email = Email::new()
     .provider_option("url_tags", "utm_source=transactional");
 ```
 
-**Available Options:**
+**Available options:**
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `template_id` | Integer | ID of the template to use |
-| `variables` | Object | Key/value variables for template substitution |
+| `template_id` | Integer | Mailjet template ID |
+| `variables` | Object | Key and value variables for template substitution |
 | `custom_id` | String | Custom ID for tracking |
-| `event_payload` | String/Object | Custom payload for webhook events |
-| `template_error_deliver` | Boolean | Send even if template has errors |
-| `template_error_reporting` | String | Email to notify on template errors |
+| `event_payload` | String or JSON value | Custom payload for webhook events |
+| `template_error_deliver` | Boolean | Deliver even if template rendering errors occur |
+| `template_error_reporting` | String | Address to notify on template errors |
 | `track_opens` | Boolean | Enable or disable open tracking |
 | `track_clicks` | Boolean | Enable or disable click tracking |
 | `url_tags` | String | URL query parameters to append to links |
 
----
-
 ## Unsent
 
-[Unsent](https://unsent.dev) - Developer-friendly email API.
+Email API from [Unsent](https://unsent.dev).
 
 **Feature:** `unsent`
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `UNSENT_API_KEY` | Yes | Your Unsent API key |
+| `UNSENT_API_KEY` | Yes | Unsent API key |
 
----
+**Limitations:**
+
+`UnsentMailer` does not support attachments or custom headers. Passing either returns `MailError::UnsupportedFeature` before sending.
 
 ## SocketLabs
 
-[SocketLabs](https://socketlabs.com) - Email delivery and infrastructure platform.
+Injection API from [SocketLabs](https://socketlabs.com).
 
 **Feature:** `socketlabs`
 
-> **Note:** Injection API Keys (Version 1) have been decommissioned by SocketLabs. You must generate a SocketLabs API Key with `Injection Api` access from the SocketLabs dashboard. The API key is used as a Bearer token for authentication.
+> **Note:** SocketLabs retired Injection API Version 1 keys. Generate a SocketLabs API key with `Injection Api` access from the SocketLabs dashboard. Missive sends this key as a Bearer token.
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `SOCKETLABS_SERVER_ID` | Yes | Your SocketLabs server ID |
-| `SOCKETLABS_API_KEY` | Yes | Your SocketLabs API key (with Injection Api access) |
+| `SOCKETLABS_SERVER_ID` | Yes | SocketLabs server ID |
+| `SOCKETLABS_API_KEY` | Yes | SocketLabs API key with `Injection Api` access |
 
-**Programmatic Configuration:**
+**Programmatic configuration:**
 
 ```rust
 use missive::providers::SocketLabsMailer;
@@ -478,9 +475,9 @@ use missive::providers::SocketLabsMailer;
 let mailer = SocketLabsMailer::new("12345", "your-api-key");
 ```
 
-**Supported Features:**
+**Supported fields:**
 
-All standard email features are supported including friendly names on addresses:
+SocketLabs supports display names, CC, BCC, reply-to, plain text, HTML, custom headers, and attachments:
 
 ```rust
 use missive::Email;
@@ -498,7 +495,7 @@ let email = Email::new()
     .attachment(attachment);
 ```
 
-**Provider Options:**
+**Provider options:**
 
 ```rust
 use missive::Email;
@@ -508,7 +505,6 @@ let email = Email::new()
     .from("sender@example.com")
     .to("user@example.com")
     .subject("Hello")
-    // SocketLabs-specific options
     .provider_option("api_template", "template-id")
     .provider_option("mailing_id", "batch-001")
     .provider_option("message_id", "msg-001")
@@ -520,41 +516,38 @@ let email = Email::new()
     }));
 ```
 
-**Available Options:**
+**Available options:**
 
 | Option | Type | Description |
 |--------|------|-------------|
 | `api_template` | String | Template identifier from Email Content Manager |
-| `mailing_id` | String | Special header for tracking email batches |
-| `message_id` | String | Special header for tracking individual messages |
-| `charset` | String | Character encoding (default: UTF-8) |
-| `amp_body` | String | AMP HTML content for dynamic emails |
-| `merge_data` | Object | Data for inline merge feature with `PerMessage` and `Global` keys |
-
----
+| `mailing_id` | String | Tracking identifier for email batches |
+| `message_id` | String | Tracking identifier for individual messages |
+| `charset` | String | Character encoding (default `UTF-8`) |
+| `amp_body` | String | AMP HTML body |
+| `merge_data` | Object | Inline merge payload with `PerMessage` and `Global` keys |
 
 ## Gmail
 
-[Gmail API](https://developers.google.com/gmail/api) - Send emails via Google's Gmail service.
+Email delivery through the [Gmail API](https://developers.google.com/gmail/api).
 
 **Feature:** `gmail`
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `GMAIL_ACCESS_TOKEN` | Yes | OAuth2 access token with `gmail.send` scope |
+| `GMAIL_ACCESS_TOKEN` | Yes | OAuth2 access token with the `gmail.send` scope |
 
 **Authentication:**
 
-Gmail requires an OAuth2 access token with the `gmail.send` scope. This provider does NOT handle token refresh - you must provide a valid access token.
+Gmail requires an OAuth2 access token with the `gmail.send` scope. `GmailMailer` does not refresh expired tokens. Obtain and refresh tokens with one of these flows:
 
-Common authentication approaches:
-- **Service account with domain-wide delegation** - For automated systems sending as users in a Google Workspace domain
-- **OAuth2 web/desktop flow** - For user-consented access to their Gmail account
-- **Google Cloud Application Default Credentials** - When running on GCP with appropriate service account
+- **Service account with domain-wide delegation.** Use for automated systems sending as users in a Google Workspace domain.
+- **OAuth2 web or desktop flow.** Use for user-consented access to a Gmail account.
+- **Google Cloud Application Default Credentials.** Use on GCP with an authorized service account.
 
-**Programmatic Configuration:**
+**Programmatic configuration:**
 
 ```rust
 use missive::providers::GmailMailer;
@@ -569,51 +562,41 @@ EMAIL_PROVIDER=gmail
 GMAIL_ACCESS_TOKEN=ya29.xxx...your-access-token
 ```
 
-**Technical Details:**
+**Delivery format:**
 
-Gmail API supports two methods for sending emails:
-1. **JSON with base64url-encoded `raw` field** - standard approach
-2. **Media upload with raw RFC 2822** - what this provider uses
+`GmailMailer` builds an RFC 2822 message through the shared `lettre` MIME builder (preserving the `Bcc` header for Gmail delivery) and uploads it with `uploadType=media` and `Content-Type: message/rfc822`.
 
-This provider uses the media upload approach (`uploadType=media`) with `Content-Type: message/rfc822`. The RFC 2822 message is built using lettre internally (shared with the SMTP provider), so all standard email features (HTML, text, attachments, CC, BCC, etc.) are fully supported.
+**Response data:**
 
-**Response Data:**
-
-The `DeliveryResult` includes Gmail-specific data:
+`DeliveryResult::provider_response` contains Gmail's JSON response, including `threadId` and `labelIds`:
 
 ```rust
 let result = client.deliver(email).await?;
 
-// Message ID from Gmail
 println!("Message ID: {}", result.message_id);
 
-// Gmail-specific response includes threadId and labelIds
 if let Some(response) = result.provider_response {
     println!("Thread ID: {}", response["threadId"]);
     println!("Labels: {:?}", response["labelIds"]);
 }
 ```
 
----
-
 ## JMAP
 
-[JMAP](https://jmap.io/) (JSON Meta Application Protocol) - Modern, stateless alternative to IMAP/SMTP.
+Stateless email submission through [JMAP](https://jmap.io/) (RFC 8621). Works with JMAP-compliant servers including [Stalwart](https://stalw.art/), [Fastmail](https://www.fastmail.com/), and [Cyrus](https://www.cyrusimap.org/).
 
 **Feature:** `jmap`
 
-Works with any JMAP-compliant server including [Stalwart](https://stalw.art/), [Fastmail](https://www.fastmail.com/), and [Cyrus](https://www.cyrusimap.org/).
-
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `JMAP_URL` | Yes | JMAP session URL (e.g., `https://jmap.example.com/session`) |
-| `JMAP_USERNAME` | Conditional | Username for basic auth |
-| `JMAP_PASSWORD` | Conditional | Password for basic auth |
-| `JMAP_BEARER_TOKEN` | Conditional | Bearer token for OAuth2 (alternative to username/password) |
+| `JMAP_URL` | Yes | JMAP session URL such as `https://jmap.example.com/session` |
+| `JMAP_USERNAME` | Conditional | Username for HTTP Basic authentication |
+| `JMAP_PASSWORD` | Conditional | Password for HTTP Basic authentication |
+| `JMAP_BEARER_TOKEN` | Conditional | Bearer token for OAuth2 (alternative to username and password) |
 
-**Programmatic Configuration:**
+**Programmatic configuration:**
 
 ```rust
 use missive::providers::JmapMailer;
@@ -624,108 +607,101 @@ let mailer = JmapMailer::new("https://jmap.example.com")
     .build()?;
 
 // Bearer token (OAuth2)
-let mailer = JmapMailer::new("https://jmap.example.com")
+let oauth_mailer = JmapMailer::new("https://jmap.example.com")
     .bearer_token("your-oauth-token")
     .build()?;
 ```
 
-**How It Works:**
+**Submission flow:**
 
-JMAP email submission follows RFC 8621:
+JMAP email submission runs five steps per RFC 8621, caching the session, identity ID, and drafts mailbox ID across sends:
 
-1. **Session discovery** - Fetches account info from `/.well-known/jmap`
-2. **Identity lookup** - Gets sender identity via `Identity/get`
-3. **Mailbox lookup** - Finds drafts mailbox via `Mailbox/get`
-4. **Create email** - Creates email in drafts via `Email/set`
-5. **Submit** - Sends via `EmailSubmission/set` with `onSuccessDestroyEmail`
+1. **Session discovery.** Fetch account metadata from `/.well-known/jmap` or the configured session URL.
+2. **Identity lookup.** Fetch the sender identity through `Identity/get`.
+3. **Mailbox lookup.** Find the drafts mailbox through `Mailbox/get`.
+4. **Create draft.** Create the message in the drafts mailbox through `Email/set`.
+5. **Submit.** Send the message through `EmailSubmission/set` with `onSuccessDestroyEmail` to clean up the draft after delivery.
 
-Emails must belong to at least one mailbox per the JMAP spec. The provider uses the drafts mailbox and automatically deletes the draft after successful submission.
+**Local testing:**
 
-**Local Testing:**
-
-See [JMAP Testing Guide](./jmap-testing.md) for setting up a local Stalwart server with Docker.
-
----
+See the [JMAP testing guide](./jmap-testing.md) to run a local Stalwart server with Docker.
 
 ## Proton Bridge
 
-[Proton Mail](https://proton.me/mail) via the local [Proton Bridge](https://proton.me/mail/bridge) application.
+Send through [Proton Mail](https://proton.me/mail) using the local [Proton Mail Bridge](https://proton.me/mail/bridge) application.
 
 **Feature:** `protonbridge`
 
 **Prerequisites:**
 
-1. Install and configure [Proton Mail Bridge](https://proton.me/mail/bridge)
-2. Sign in to your Proton account in the Bridge app
-3. Note the bridge password (not your Proton password)
+1. Install and start [Proton Mail Bridge](https://proton.me/mail/bridge).
+2. Sign in to your Proton account inside Bridge.
+3. Copy the Bridge password (not your Proton account password).
 
-**Environment Variables:**
+**Environment variables:**
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `PROTONBRIDGE_USERNAME` | Yes | - | Your Proton email address |
-| `PROTONBRIDGE_PASSWORD` | Yes | - | Bridge-generated password (from Bridge app) |
+| `PROTONBRIDGE_USERNAME` | Yes | None | Proton email address |
+| `PROTONBRIDGE_PASSWORD` | Yes | None | Bridge-generated password |
 | `PROTONBRIDGE_HOST` | No | `127.0.0.1` | Bridge hostname |
 | `PROTONBRIDGE_PORT` | No | `1025` | Bridge SMTP port |
 
-**Programmatic Configuration:**
+**Programmatic configuration:**
 
 ```rust
 use missive::providers::ProtonBridgeMailer;
 
-// Default: localhost:1025
+// Default localhost:1025
 let mailer = ProtonBridgeMailer::new("user@proton.me", "bridge-password")
-    .build();
+    .build()?;
 
-// Custom host/port
-let mailer = ProtonBridgeMailer::new("user@proton.me", "bridge-password")
+// Custom host and port
+let custom = ProtonBridgeMailer::new("user@proton.me", "bridge-password")
     .host("192.168.1.100")
     .port(1026)
-    .build();
+    .build()?;
 ```
 
-**Technical Details:**
+**Connection details:**
 
-Proton Bridge is a thin wrapper around SMTP configured for the local Bridge:
-- Connects to `127.0.0.1:1025` by default
-- Uses PLAIN authentication (Bridge handles encryption to Proton servers)
-- No TLS required (local connection only)
+`ProtonBridgeMailer` wraps `SmtpMailer` for the local Bridge daemon:
 
-The Bridge application must be running for email delivery to work.
+- Connects to `127.0.0.1:1025` by default.
+- Uses SMTP `PLAIN` authentication (Bridge encrypts traffic to Proton servers).
+- Disables local SMTP TLS on the loopback hop.
 
----
+## Development providers
 
-## Development Providers
+These providers never send real emails.
 
-These providers don't send real emails - they're for development, testing, and debugging.
-
-| Provider | Storage | Use Case |
+| Provider | Storage | Use case |
 |----------|---------|----------|
-| `LocalMailer` | `MemoryStorage` | Development (preview UI) and testing (assertions) |
-| `LoggerMailer` | None | Staging, CI, console debugging |
+| `LocalMailer` | `MemoryStorage` | Local preview UI and unit tests |
+| `LoggerMailer` | None | Staging, CI, and console debugging |
 
 ### Local
 
-Stores emails in `MemoryStorage` for development and testing.
+Stores delivered emails in `MemoryStorage` for preview and test assertions.
 
 **Feature:** `local`
 
-**For development** - view emails via the [preview UI](./preview.md):
+View captured emails with the [mailbox preview UI](./preview.md):
 
 ```rust
-use missive::providers::LocalMailer;
+use missive::EmailClient;
 use missive::preview::PreviewServer;
+use missive::providers::LocalMailer;
 
 let mailer = LocalMailer::new();
 let storage = mailer.storage();
-missive::configure(mailer);
+let client = EmailClient::new(mailer)
+    .with_default_from("noreply@example.com");
 
-PreviewServer::new("127.0.0.1:3025", storage)
-    .expect("Failed to start preview server")
-    .spawn();
+let handle = PreviewServer::new("127.0.0.1:3025", storage)?.spawn();
 ```
 
-**For testing** - assert on sent emails:
+Assert on captured emails in tests:
 
 ```rust
 use missive::providers::LocalMailer;
@@ -733,29 +709,29 @@ use missive::testing::*;
 
 let mailer = LocalMailer::new();
 
-// ... code that sends email ...
+// Run code that delivers through mailer.
 
 assert_email_sent(&mailer);
 assert_email_to(&mailer, "user@example.com");
 ```
 
-See [Testing](./testing.md) for more details.
+See the [testing guide](./testing.md) for all assertion helpers.
 
 ### Logger
 
-Logs emails to console via tracing. No storage - emails are not retained.
+Logs email delivery events through `tracing` without storing messages.
 
 **Always available** (no feature flag required).
 
 | `EMAIL_PROVIDER` | Output |
 |------------------|--------|
-| `logger` | Brief: recipients + subject |
-| `logger_full` | Full: all fields, bodies at debug level |
+| `logger` | Brief metadata (message ID, recipients, and subject) |
+| `logger_full` | Full envelope metadata at `INFO` level and bodies at `DEBUG` level |
 
 ```rust
 use missive::providers::{LoggerMailer, LoggerVerbosity};
 
-let mailer = LoggerMailer::new();                                  // Brief
-let mailer = LoggerMailer::full();                                 // Full details
-let mailer = LoggerMailer::new().verbosity(LoggerVerbosity::Full); // Explicit verbosity
+let brief = LoggerMailer::new();
+let full = LoggerMailer::full();
+let explicit = LoggerMailer::new().verbosity(LoggerVerbosity::Full);
 ```

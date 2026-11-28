@@ -14,6 +14,7 @@
 - Changed `BrevoMailer` batch delivery to reject batches where subsequent emails specify a differing sender, `sender_id`, attachments, `tags`, or `schedule_at` with `MailError::UnsupportedFeature`.
 - Changed all nine `provider_options` adapters (Resend, SendGrid, Postmark, Brevo, Mailgun, Amazon SES, Mailtrap, Mailjet, and SocketLabs) to validate option value types and nested schemas and return `MailError::BuildError` on mistyped JSON options instead of silently ignoring them.
 - Marked `MailError::ProviderError`, `MailError::AttachmentReadError`, and `MailError::BatchFailure` struct variants as `#[non_exhaustive]`, so downstream pattern matches require `..` and external callers must construct provider errors through `MailError::provider`, `MailError::provider_with_status`, or `MailError::provider_with_code`.
+- Changed `From<reqwest::Error> for MailError` on `wasm32-unknown-unknown` to return a redacted `MailError::SendError` with no retained JavaScript error source instead of `MailError::HttpError`. Native targets still return `MailError::HttpError`, with request URLs stripped through `without_url()`.
 - Encapsulated all fields on provider configuration structs (`ApiKeyConfig`, `ResendConfig`, `SmtpConfig`, `MailgunConfig`, `AmazonSesConfig`, `MailtrapConfig`, `MailjetConfig`, `SocketLabsConfig`, `ProtonBridgeConfig`, and `JmapConfig`) behind validated constructors, builders, and non-secret accessors. Changed `ApiKeyConfig::new(api_key_name, api_key)` to `ApiKeyConfig::new(api_key)`, and replaced `JmapAuthConfig` with non-secret `JmapAuthKind` read through `JmapConfig::auth_kind()`.
 - Replaced `SendGridMailer::compress(bool)` with `SendGridMailer::compression(SendGridCompression)` and `SendGridMailer::with_gzip()`.
 - Replaced `LoggerMailer::log_full(bool)` with `LoggerMailer::verbosity(LoggerVerbosity)` and changed `MailerConfig::Logger { full: bool }` to `MailerConfig::Logger { verbosity: LoggerVerbosity }`.
@@ -30,6 +31,8 @@
 ### Security
 
 - Redacted provider credentials and custom endpoint URLs from configuration `Debug` output.
+- Redacted `PreparedEmail` and `PrepareContext` `Debug` output to emit non-sensitive metadata only, and redacted sensitive `provider_options` keys such as `security_token` from `Email` `Debug` output.
+- Stripped request URLs from native `MailError::HttpError` values through `without_url()` and mapped `wasm32-unknown-unknown` HTTP transport errors to static `MailError::SendError` messages so credential-bearing URLs and browser Fetch exceptions do not leak into logs or `Error::source()`.
 - Redacted provider error diagnostics across all HTTP adapters with per-provider static error-code allowlists so raw response bodies, PII, and credential-shaped tokens are not echoed into `MailError`.
 - Added a 30-second default timeout to HTTP requests made by default provider clients and to SMTP delivery connections, with a separate bounded timeout for SMTP `QUIT` cleanup after `DATA 250`.
 - Bounded all HTTP provider response body reads to 1 MiB, including incremental streaming on `wasm32-unknown-unknown`, while preserving HTTP status codes on post-header body read errors.
@@ -45,6 +48,8 @@
 - Fixed SMTP and Gmail inline attachments by sharing MIME assembly in `lettre_mime`, setting the `multipart/related` root type, validating inline content IDs, and preserving the `Bcc` header in `GmailMailer` RFC 2822 payloads.
 - Fixed `lettre`-backed custom header handling so overriding a prebuilt `From`, `Subject`, or structured `Reply-To` header replaces it in place while unique custom headers and raw `To`, `Cc`, and `Bcc` overrides preserve insertion order.
 - Fixed RFC 2047 encoded-word detection to run in linear O(n) time and avoided double-encoding verbatim raw recipient headers.
+- Fixed `Address` parsing, ASCII normalization, and duplicate-recipient deduplication for RFC 5321 and RFC 5322 quoted local parts containing `@`, such as `"team@ops"@example.com`.
+- Fixed `GmailMailer`, `SmtpMailer`, and `ProtonBridgeMailer` batch delivery to run full `lettre_mime` validation in `validate_batch` before sending the first message.
 - Fixed standalone preview server responsiveness during slow attachment downloads by offloading up to eight concurrent downloads to background workers and keeping pipelined requests off the receive loop.
 - Fixed single-provider `dead_code` warnings in `src/attachment.rs` under `unsent`, `mailgun`, and `gmail`.
 - Fixed all `missing_docs` and rustdoc warnings so `RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps` builds clean.

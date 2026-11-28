@@ -1,32 +1,29 @@
 # Templates
 
-Missive integrates with [Askama](https://github.com/djc/askama) for type-safe email templates.
+Missive integrates with [Askama](https://github.com/djc/askama) for compile-time checked email templates.
 
 ## Setup
 
-Enable the `templates` feature:
+Enable the `templates` feature and add `askama` `0.16` with default features disabled:
 
 ```toml
 [dependencies]
-missive = { version = "0.7.0", features = ["resend", "templates"] }
+missive = { version = "0.8.0", features = ["resend", "templates"] }
 askama = { version = "0.16", default-features = false, features = ["std", "derive"] }
 ```
 
-Disabling Askama's default features skips its optional `config` feature, which
-pulls in the unmaintained `basic-toml` crate (`RUSTSEC-2026-0374`). Add
-`"urlencode"` to Askama's feature list if your templates use the `urlencode`
-filter.
+Disabling Askama's default features skips its optional `config` feature, which pulls in the unmaintained `basic-toml` crate (`RUSTSEC-2026-0374`). Add `"urlencode"` to Askama's feature list if your templates use the `urlencode` filter.
 
-## Basic Usage
+## Basic usage
 
-There are two ways to use templates with Missive:
+Use templates with Missive in two ways:
 
-1. **`EmailTemplate` trait** - Define subject and recipient in the template struct
-2. **Manual rendering** - Render the template yourself and pass to `Email`
+1. Implement the `EmailTemplate` trait to define subject and recipients on the template struct.
+2. Render the template manually and pass the HTML or text body to `Email`.
 
-### Using EmailTemplate Trait
+### Use the `EmailTemplate` trait
 
-The `EmailTemplate` trait lets you encapsulate all email details in one struct:
+The `EmailTemplate` trait keeps the template data, subject, and recipients on one struct:
 
 ```html
 <!-- templates/welcome.html -->
@@ -62,12 +59,12 @@ impl EmailTemplate for WelcomeEmail {
     }
 
     fn to(&self) -> Address {
-        self.recipient.as_str().into()
+        Address::new(&self.recipient)
     }
 }
 ```
 
-Convert to `Email` and send:
+Convert the template to an `Email` and send it:
 
 ```rust
 let template = WelcomeEmail {
@@ -78,12 +75,12 @@ let template = WelcomeEmail {
 };
 
 let email = template.into_email()?;
-missive::deliver(&email).await?;
+client.deliver(email).await?;
 ```
 
-### Manual Rendering
+### Render templates manually
 
-For more control, render templates manually:
+To build the `Email` yourself, call `render()` on the Askama template:
 
 ```rust
 use askama::Template;
@@ -110,52 +107,50 @@ let email = Email::new()
     .subject("Welcome to My App!")
     .html_body(&html);
 
-missive::deliver(&email).await?;
+client.deliver(email).await?;
 ```
 
-## EmailTemplate Options
+## Configure `EmailTemplate` options
 
-The `EmailTemplate` trait has optional methods you can override:
+Override optional methods on `EmailTemplate` to set sender, reply-to, CC, or BCC addresses:
 
 ```rust
+use missive::{Address, EmailTemplate};
+
 impl EmailTemplate for WelcomeEmail {
     fn subject(&self) -> String {
         "Welcome!".to_string()
     }
 
     fn to(&self) -> Address {
-        self.recipient.as_str().into()
+        Address::new(&self.recipient)
     }
 
-    // Optional: Set the sender
     fn from(&self) -> Option<Address> {
-        Some(("My App", "hello@myapp.com").into())
+        Some(Address::with_name("My App", "hello@myapp.com"))
     }
 
-    // Optional: Set reply-to
     fn reply_to(&self) -> Option<Address> {
-        Some("support@myapp.com".into())
+        Some(Address::new("support@myapp.com"))
     }
 
-    // Optional: Add CC recipients
     fn cc(&self) -> Vec<Address> {
-        vec!["team@myapp.com".into()]
+        vec![Address::new("team@myapp.com")]
     }
 
-    // Optional: Add BCC recipients
     fn bcc(&self) -> Vec<Address> {
         vec![]
     }
 }
 ```
 
-## Both HTML and Text
+## Send both HTML and plain text
 
-For better deliverability, provide both HTML and plain text versions.
+Include both HTML and plain text bodies to improve deliverability.
 
-### With EmailTemplate
+### Use `EmailTemplateExt`
 
-Use `into_email_with_text()` from the `EmailTemplateExt` trait:
+Call `into_email_with_text()` from `EmailTemplateExt` to attach a rendered text body:
 
 ```rust
 use askama::Template;
@@ -175,11 +170,10 @@ impl EmailTemplate for WelcomeEmail {
     }
 
     fn to(&self) -> Address {
-        self.recipient.as_str().into()
+        Address::new(&self.recipient)
     }
 }
 
-// Create a separate text template
 #[derive(Template)]
 #[template(path = "welcome.txt")]
 struct WelcomeText {
@@ -202,7 +196,7 @@ let text_body = text_template.render()?;
 let email = html_template.into_email_with_text(&text_body)?;
 ```
 
-### With Manual Rendering
+### Render both bodies manually
 
 ```rust
 #[derive(Template)]
@@ -244,9 +238,9 @@ Welcome, {{ username }}!
 Verify: {{ verify_url }}
 ```
 
-## Template Location
+## Set the template directory
 
-By default, Askama looks for templates in a `templates/` directory at your crate root:
+By default, Askama reads templates from `templates/` at your crate root:
 
 ```
 my-app/
@@ -259,18 +253,16 @@ my-app/
     └── password_reset.html
 ```
 
-To load settings from `askama.toml`, opt into Askama's `config` feature
-(`features = ["std", "derive", "config"]`). Note that Askama's `config` feature
-pulls in `basic-toml` (`RUSTSEC-2026-0374`).
+To load directories from `askama.toml`, enable Askama's `config` feature (`features = ["std", "derive", "config"]`). Enabling `config` pulls in `basic-toml` (`RUSTSEC-2026-0374`).
 
 ```toml
 [general]
 dirs = ["templates", "emails"]
 ```
 
-## Template Inheritance
+## Inherit template layouts
 
-Use Askama's template inheritance for consistent layouts:
+Use Askama template inheritance to share a common email wrapper:
 
 ```html
 <!-- templates/base.html -->
@@ -288,7 +280,7 @@ Use Askama's template inheritance for consistent layouts:
         {% block content %}{% endblock %}
 
         <div class="footer">
-            <p>© 2024 {{ company_name }}</p>
+            <p>© 2026 {{ company_name }}</p>
             <p><a href="{{ unsubscribe_url }}">Unsubscribe</a></p>
         </div>
     </div>
@@ -322,20 +314,16 @@ impl EmailTemplate for WelcomeEmail {
     }
 
     fn to(&self) -> Address {
-        self.recipient.as_str().into()
+        Address::new(&self.recipient)
     }
 }
 ```
 
-## Inline Styles
+## Inline CSS styles
 
-Email clients have limited CSS support. Use inline styles or a CSS inliner:
+Email clients support a small subset of CSS. Write inline `style` attributes in your templates or run a CSS inliner such as `css-inline`:
 
 ```rust
-// Option 1: Inline styles in template
-// <h1 style="color: #333; font-size: 24px;">Welcome</h1>
-
-// Option 2: Use css-inline crate
 use css_inline::inline;
 
 let html = template.render()?;
@@ -347,7 +335,7 @@ let email = Email::new()
     .html_body(inlined);
 ```
 
-## Dynamic Content
+## Render dynamic content
 
 Askama supports loops, conditionals, and filters:
 
@@ -371,9 +359,9 @@ Askama supports loops, conditionals, and filters:
 {% endif %}
 ```
 
-## Error Handling
+## Handle template errors
 
-Template rendering can fail. Handle errors appropriately:
+Match `MailError::TemplateError` when calling `into_email()` to handle rendering failures separately from delivery failures:
 
 ```rust
 use missive::MailError;
@@ -382,19 +370,18 @@ let template = WelcomeEmail { /* ... */ };
 
 match template.into_email() {
     Ok(email) => {
-        missive::deliver(&email).await?;
+        client.deliver(email).await?;
     }
-    Err(MailError::TemplateError(e)) => {
-        tracing::error!("Template rendering failed: {}", e);
-        // Maybe send a fallback plain text email
+    Err(MailError::TemplateError(err)) => {
+        tracing::error!("Template rendering failed: {err}");
     }
-    Err(e) => return Err(e),
+    Err(err) => return Err(err),
 }
 ```
 
-## Testing Templates
+## Test templates
 
-Test template rendering without sending:
+Test rendering and `Email` conversion without sending mail:
 
 ```rust
 #[test]
@@ -405,7 +392,6 @@ fn test_welcome_template() {
         recipient: "alice@example.com".to_string(),
     };
 
-    // Test raw rendering
     let html = template.render().unwrap();
     assert!(html.contains("Welcome, Alice!"));
     assert!(html.contains("https://example.com/verify"));
@@ -425,9 +411,9 @@ fn test_email_conversion() {
 }
 ```
 
-## Organize Email Templates
+## Organize email templates
 
-Suggested structure for larger apps:
+Group Rust template structs under `src/emails/` and template files under `templates/emails/`:
 
 ```
 src/
@@ -459,7 +445,7 @@ pub use password_reset::send_password_reset;
 ```rust
 // src/emails/welcome.rs
 use askama::Template;
-use missive::{Address, EmailTemplate, deliver};
+use missive::{Address, EmailClient, EmailTemplate, Mailer};
 
 #[derive(Template)]
 #[template(path = "emails/welcome.html")]
@@ -475,11 +461,12 @@ impl EmailTemplate for WelcomeEmail {
     }
 
     fn to(&self) -> Address {
-        self.recipient.as_str().into()
+        Address::new(&self.recipient)
     }
 }
 
-pub async fn send_welcome_email(
+pub async fn send_welcome_email<M: Mailer>(
+    client: &EmailClient<M>,
     to: &str,
     username: &str,
     verify_url: &str,
@@ -491,7 +478,7 @@ pub async fn send_welcome_email(
     };
 
     let email = template.into_email()?;
-    deliver(&email).await?;
+    client.deliver(email).await?;
     Ok(())
 }
 ```
