@@ -17,7 +17,9 @@
 //! 3. Create email in drafts (`Email/set`).
 //! 4. Submit for delivery (`EmailSubmission/set`).
 //!
-//! The mailer reuses the identity and mailbox IDs until it sees a new session state.
+//! The mailer reuses the identity and mailbox IDs until the session state changes
+//! or the server rejects creation of the draft or submission. It rediscovers the
+//! IDs on the next send without retrying the failed send.
 //! Delivery fails if the server returns no submission identity.
 //!
 //! # JMAP Submission Workflow
@@ -88,7 +90,7 @@ pub struct JmapMailer {
     session_url: String,
     auth: JmapAuth,
     client: super::HttpClient,
-    session: RwLock<Option<Arc<JmapSession>>>,
+    session: RwLock<JmapSessionCache>,
 }
 
 #[derive(Clone)]
@@ -103,6 +105,37 @@ struct JmapSession {
     state: Option<String>,
     identity_id: OnceLock<String>,
     drafts_mailbox_id: OnceLock<String>,
+}
+
+#[derive(Default)]
+struct JmapSessionCache {
+    generation: u64,
+    session: Option<Arc<JmapSession>>,
+}
+
+impl JmapSessionCache {
+    fn install(&mut self, generation: u64, session: JmapSession) -> Option<Arc<JmapSession>> {
+        if generation == self.generation {
+            self.session.get_or_insert_with(|| Arc::new(session));
+        }
+        self.session.clone()
+    }
+
+    fn invalidate(&mut self, session: &Arc<JmapSession>) -> Result<(), MailError> {
+        // Lookups can finish on a detached session, but must not invalidate its replacement.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, session))
+        {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| MailError::provider("jmap", "Session cache generation exhausted"))?;
+            self.session = None;
+        }
+        Ok(())
+    }
 }
 
 impl JmapMailer {
@@ -130,21 +163,35 @@ impl JmapMailer {
 
     /// Fetch or return cached JMAP session.
     async fn get_session(&self) -> Result<Arc<JmapSession>, MailError> {
-        let cached = self
-            .session
-            .read()
-            .map_err(|_| MailError::provider("jmap", "Session cache lock poisoned"))?
-            .clone();
-        if let Some(session) = cached {
-            return Ok(session);
-        }
+        let generation = {
+            let cache = self
+                .session
+                .read()
+                .map_err(|_| MailError::provider("jmap", "Session cache lock poisoned"))?;
+            if let Some(session) = &cache.session {
+                return Ok(session.clone());
+            }
+            cache.generation
+        };
 
         let session = self.fetch_session().await?;
-        let mut cache = self
-            .session
+        self.session
             .write()
-            .map_err(|_| MailError::provider("jmap", "Session cache lock poisoned"))?;
-        Ok(cache.get_or_insert_with(|| Arc::new(session)).clone())
+            .map_err(|_| MailError::provider("jmap", "Session cache lock poisoned"))?
+            .install(generation, session)
+            .ok_or_else(|| {
+                MailError::provider(
+                    "jmap",
+                    "Session cache changed during discovery; retry delivery",
+                )
+            })
+    }
+
+    fn invalidate_session(&self, session: &Arc<JmapSession>) -> Result<(), MailError> {
+        self.session
+            .write()
+            .map_err(|_| MailError::provider("jmap", "Session cache lock poisoned"))?
+            .invalidate(session)
     }
 
     async fn read_method_response(
@@ -155,17 +202,7 @@ impl JmapMailer {
         let response: JmapResponse = response.json().await?;
         if let (Some(expected), Some(actual)) = (&session.state, &response.session_state) {
             if expected != actual {
-                let mut cache = self
-                    .session
-                    .write()
-                    .map_err(|_| MailError::provider("jmap", "Session cache lock poisoned"))?;
-                // A response from an old session must not evict its replacement.
-                if cache
-                    .as_ref()
-                    .is_some_and(|cached| Arc::ptr_eq(cached, session))
-                {
-                    *cache = None;
-                }
+                self.invalidate_session(session)?;
             }
         }
         Ok(response)
@@ -630,7 +667,10 @@ impl JmapBuilder {
                 .client
                 .map(Into::into)
                 .unwrap_or_else(super::default_http_client),
-            session: RwLock::new(session),
+            session: RwLock::new(JmapSessionCache {
+                session,
+                ..JmapSessionCache::default()
+            }),
         })
     }
 }
@@ -709,45 +749,49 @@ impl Mailer for JmapMailer {
 
         let jmap_response = self.read_method_response(&session, response).await?;
 
-        // Check for errors in method responses
-        for (method, result, _) in &jmap_response.method_responses {
-            if method == "error" {
-                let error_type = result
-                    .get("type")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("unknown");
-                let description = result
-                    .get("description")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("Unknown error");
-                return Err(MailError::ProviderError {
-                    provider: "jmap",
-                    message: format!("{}: {}", error_type, description),
-                    status: None,
-                });
-            }
-
-            // Check for Email/set or EmailSubmission/set errors
-            if method == "Email/set" || method == "EmailSubmission/set" {
-                if let Some(not_created) = result.get("notCreated") {
-                    if let Some(obj) = not_created.as_object() {
-                        if let Some((_, error)) = obj.into_iter().next() {
-                            let error_type = error
-                                .get("type")
-                                .and_then(|t| t.as_str())
-                                .unwrap_or("unknown");
-                            let description = error
-                                .get("description")
-                                .and_then(|d| d.as_str())
-                                .unwrap_or("Creation failed");
-                            return Err(MailError::provider(
-                                "jmap",
-                                format!("{error_type}: {description}"),
-                            ));
-                        }
+        let mut method_error = None;
+        for (method, result, call_id) in &jmap_response.method_responses {
+            if matches!(method.as_str(), "Email/set" | "EmailSubmission/set") {
+                if let Some(error) = result["notCreated"]
+                    .as_object()
+                    .and_then(|errors| errors.values().next())
+                {
+                    // A removed mailbox or identity need not change the session state.
+                    self.invalidate_session(&session)?;
+                    let error_type = error["type"].as_str().unwrap_or("unknown");
+                    let description = error["description"].as_str().unwrap_or("Creation failed");
+                    return Err(MailError::provider(
+                        "jmap",
+                        format!("{error_type}: {description}"),
+                    ));
+                }
+            } else if method == "error" {
+                method_error.get_or_insert(result);
+                let id_property = match call_id.as_str() {
+                    "e0" => Some("mailboxIds"),
+                    "s0" => Some("identityId"),
+                    _ => None,
+                };
+                if let (Some(id_property), Some(properties)) =
+                    (id_property, result["properties"].as_array())
+                {
+                    if properties
+                        .iter()
+                        .any(|property| property.as_str() == Some(id_property))
+                    {
+                        self.invalidate_session(&session)?;
                     }
                 }
             }
+        }
+
+        if let Some(error) = method_error {
+            let error_type = error["type"].as_str().unwrap_or("unknown");
+            let description = error["description"].as_str().unwrap_or("Unknown error");
+            return Err(MailError::provider(
+                "jmap",
+                format!("{error_type}: {description}"),
+            ));
         }
 
         let submission_id = jmap_response
@@ -802,4 +846,34 @@ struct JmapSessionResponse {
     #[serde(rename = "primaryAccounts", default)]
     primary_accounts: HashMap<String, String>,
     state: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_discovery_cannot_install_after_invalidation() {
+        let mut cache = JmapSessionCache::default();
+        let session = || JmapSession {
+            api_url: "https://jmap.example.com/api".into(),
+            account_id: "account".into(),
+            state: None,
+            identity_id: OnceLock::new(),
+            drafts_mailbox_id: OnceLock::new(),
+        };
+        let generation = cache.generation;
+        let old = cache.install(generation, session()).unwrap();
+        cache.invalidate(&old).unwrap();
+
+        assert_eq!(cache.generation, generation + 1);
+        assert!(cache.install(generation, session()).is_none());
+        let fresh = cache.install(cache.generation, session()).unwrap();
+        assert!(Arc::ptr_eq(
+            &fresh,
+            &cache.install(generation, session()).unwrap()
+        ));
+        cache.invalidate(&old).unwrap();
+        assert!(Arc::ptr_eq(&fresh, cache.session.as_ref().unwrap()));
+    }
 }

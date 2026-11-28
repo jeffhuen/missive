@@ -285,6 +285,72 @@ async fn changed_session_state_refreshes_both_ids() {
     }
 }
 
+#[tokio::test]
+async fn rejected_cached_ids_refresh_without_session_state_change() {
+    for (rejection, error_type, new_identity, new_drafts) in [
+        (
+            json!(["Email/set", {"notCreated": {"draft": {
+                "type": "invalidProperties", "properties": ["mailboxIds"]
+            }}}, "e0"]),
+            "invalidProperties",
+            "identity",
+            "new-drafts",
+        ),
+        (
+            json!(["error", {"type": "invalidArguments", "properties": ["identityId"]}, "s0"]),
+            "invalidArguments",
+            "new-identity",
+            "old-drafts",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let mailer = JmapMailer::new(&server.uri())
+            .credentials("user", "pass")
+            .build()
+            .unwrap();
+
+        mock_session(&server, "abc123").await;
+        mock_id_lookups(&server, "abc123", "identity", "old-drafts").await;
+        let warmup = submission_call("identity", "old-drafts")
+            .respond_with(ResponseTemplate::new(200).set_body_json(success_response()))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        mailer.deliver(&valid_email()).await.unwrap();
+        drop(warmup);
+
+        submission_call("identity", "old-drafts")
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "methodResponses": [rejection],
+                "sessionState": "abc123"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = mailer.deliver(&valid_email()).await.unwrap_err();
+        assert!(matches!(
+            error,
+            MailError::ProviderError { provider: "jmap", status: None, message }
+                if message.contains(error_type)
+        ));
+        server.verify().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
+        server.reset().await;
+
+        mock_session(&server, "abc123").await;
+        mock_id_lookups(&server, "abc123", new_identity, new_drafts).await;
+        submission_call(new_identity, new_drafts)
+            .respond_with(ResponseTemplate::new(200).set_body_json(success_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let delivery = mailer.deliver(&valid_email()).await.unwrap();
+        assert_eq!(delivery.message_id, "ES123456");
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    }
+}
+
 // ============================================================================
 // All Fields Tests
 // ============================================================================

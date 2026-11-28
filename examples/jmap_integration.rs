@@ -57,7 +57,7 @@ async fn main() -> Result<(), missive::MailError> {
             println!("\nTroubleshooting:");
             println!("  1. Is Stalwart running? docker ps | grep stalwart");
             println!("  2. Is the config correct? See docs/jmap-testing.md");
-            println!("  3. Try: curl -u {}:{} {}", username, password, jmap_url);
+            println!("  3. Try: curl -u '<username>' '<session-url>'");
             std::process::exit(1);
         }
     }
