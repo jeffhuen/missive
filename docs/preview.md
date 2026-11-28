@@ -150,7 +150,7 @@ Missive does not bundle HTTP framework adapters. If you want to mount the previe
 | `GET /json` | `EmailListResponse { data: core::list_emails(&storage) }` | `application/json` |
 | `GET /{id}` | `core::get_email(&storage, &id)` | `application/json`, or `404` when `None` |
 | `GET /{id}/html` | `core::get_email_html(&storage, &id)` | `text/html; charset=utf-8` with header `Content-Security-Policy: sandbox`, or `404` when `None` |
-| `GET /{id}/attachments/{idx}` | `core::get_attachment(&storage, &id, idx)` | Set `Content-Type` from `attachment.content_type` and `Content-Disposition` via `core::content_disposition_attachment(&attachment.filename)`. Map `AttachmentError::NotFound` to `404` and `AttachmentError::Read(_)` to `500`. |
+| `GET /{id}/attachments/{idx}` | `core::get_attachment(&storage, &id, idx)` | Set `Content-Type` from `attachment.safe_content_type()` (or `core::safe_content_type(...)`, which rejects empty, non-ASCII, or control-character values and falls back to `application/octet-stream`) and `Content-Disposition` via `core::content_disposition_attachment(&attachment.filename)`. Map `AttachmentError::NotFound` to `404` and `AttachmentError::Read(_)` to `500`. |
 | `DELETE /{id}` (optional) | `core::delete_email(&storage, &id)` | Returns `true` if the email existed |
 | `POST /clear` | `core::clear_emails(&storage)` | `204 No Content` |
 
@@ -181,10 +181,11 @@ fn load_download(
     storage: &Arc<MemoryStorage>,
     id: &str,
     idx: usize,
-) -> Result<(AttachmentData, String), AttachmentError> {
+) -> Result<(AttachmentData, String, String), AttachmentError> {
     let attachment = core::get_attachment(storage, id, idx)?;
+    let content_type = attachment.safe_content_type().to_string();
     let disposition = core::content_disposition_attachment(&attachment.filename);
-    Ok((attachment, disposition))
+    Ok((attachment, content_type, disposition))
 }
 ```
 

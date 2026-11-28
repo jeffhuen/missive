@@ -14,6 +14,9 @@ use crate::attachment::{Attachment, AttachmentType};
 use crate::error::MailError;
 use crate::storage::{MemoryStorage, Storage, StoredEmail};
 
+const DEFAULT_ATTACHMENT_CONTENT_TYPE: &str = "application/octet-stream";
+const REDACTED_PROVIDER_OPTION: &str = "[REDACTED]";
+
 // ============================================================================
 // Configuration
 // ============================================================================
@@ -32,7 +35,7 @@ pub struct PreviewConfig {
 // ============================================================================
 
 /// Email list item for JSON API.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct EmailListItem {
     pub id: String,
     pub subject: String,
@@ -50,7 +53,7 @@ pub struct EmailListItem {
 }
 
 /// Provider option key-value pair.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct ProviderOption {
     pub key: String,
     pub value: String,
@@ -68,6 +71,16 @@ pub struct AttachmentInfo {
     pub disposition: String,
     pub headers: HashMap<String, String>,
     pub size: usize,
+}
+
+fn is_sensitive_provider_option_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "security_token" | "token" | "secret" | "password" | "api_key" | "authorization"
+    ) || lower.ends_with("_token")
+        || lower.ends_with("_secret")
+        || lower.ends_with("_key")
 }
 
 impl From<&StoredEmail> for EmailListItem {
@@ -91,7 +104,11 @@ impl From<&StoredEmail> for EmailListItem {
                 .iter()
                 .map(|(k, v)| ProviderOption {
                     key: k.clone(),
-                    value: format!("{}", v),
+                    value: if is_sensitive_provider_option_key(k) {
+                        REDACTED_PROVIDER_OPTION.to_string()
+                    } else {
+                        format!("{}", v)
+                    },
                 })
                 .collect(),
             attachments: email
@@ -116,7 +133,7 @@ impl From<&StoredEmail> for EmailListItem {
 }
 
 /// Wrapper for JSON list response.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct EmailListResponse {
     pub data: Vec<EmailListItem>,
 }
@@ -144,7 +161,6 @@ pub fn get_email_html(storage: &MemoryStorage, id: &str) -> Option<String> {
 }
 
 /// Attachment bytes and metadata returned by [`get_attachment`].
-#[derive(Debug)]
 pub struct AttachmentData {
     pub data: Vec<u8>,
     pub filename: String,
@@ -158,6 +174,26 @@ impl AttachmentData {
             filename: attachment.filename,
             content_type: attachment.content_type,
         }
+    }
+
+    /// Return a header-safe `Content-Type` value for HTTP download responses.
+    ///
+    /// Falls back to `"application/octet-stream"` when the media type is empty,
+    /// non-ASCII, or contains control characters such as CR or LF.
+    pub fn safe_content_type(&self) -> &str {
+        safe_content_type(&self.content_type)
+    }
+}
+
+/// Validate a media type for use in an HTTP `Content-Type` header.
+///
+/// Falls back to `"application/octet-stream"` when `raw` is empty, non-ASCII,
+/// or contains control characters such as CR or LF.
+pub fn safe_content_type(raw: &str) -> &str {
+    if raw.is_empty() || !raw.is_ascii() || raw.chars().any(char::is_control) {
+        DEFAULT_ATTACHMENT_CONTENT_TYPE
+    } else {
+        raw
     }
 }
 
@@ -271,11 +307,11 @@ pub fn render_index(
         .iter()
         .map(|e| {
             format!(
-                r#"<div class="email-item" data-id="{id}" onclick="selectEmail('{id}')">
+                r#"<div class="email-item" data-id="{id}">
                     <div class="email-item-from">{from}</div>
                     <div class="email-item-subject">{subject}</div>
                 </div>"#,
-                id = e.id,
+                id = html_escape(&e.id),
                 from = html_escape(e.from.as_deref().unwrap_or("(no sender)")),
                 subject = html_escape(&e.subject),
             )

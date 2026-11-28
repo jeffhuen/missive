@@ -324,6 +324,17 @@ function formatBytes(bytes) {
 // Initialize theme
 initTheme();
 
+// Bind click selection via DOM event delegation instead of inline onclick handlers
+const emailList = document.querySelector('.email-list');
+if (emailList) {
+    emailList.addEventListener('click', (event) => {
+        const item = event.target.closest('.email-item');
+        if (item && emailList.contains(item) && item.dataset.id != null) {
+            selectEmail(item.dataset.id);
+        }
+    });
+}
+
 // Auto-select first email if available
 const firstItem = document.querySelector('.email-item');
 if (firstItem) {

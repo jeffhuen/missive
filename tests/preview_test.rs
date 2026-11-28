@@ -5,8 +5,12 @@
 //!
 //! Run with: cargo test --features preview --test preview_test
 
+use std::collections::HashMap;
+
 use jiff::Timestamp;
-use missive::preview::core::{self, AttachmentError, EmailListResponse, PreviewConfig};
+use missive::preview::core::{
+    self, AttachmentError, EmailListItem, EmailListResponse, PreviewConfig,
+};
 use missive::{Attachment, Email, MailError, MemoryStorage, Storage};
 
 fn create_test_storage() -> MemoryStorage {
@@ -103,6 +107,73 @@ fn list_emails_on_empty_storage_serializes_empty_data_array() {
     assert!(json["data"].as_array().unwrap().is_empty());
 }
 
+#[test]
+fn sensitive_provider_options_are_redacted_in_preview_serialization() {
+    let storage = MemoryStorage::new();
+    let ses_token = "IQoJb3JpZ2luX2VjEC_fake_aws_session_token_987654321";
+    let bearer = "Bearer super-secret-header-value";
+    let api_key = "re_live_fake_key_12345";
+    let custom_secret = "webhook-signing-secret";
+    let password = "smtp-secret-password";
+
+    storage.push(
+        Email::new()
+            .subject("SES email")
+            .provider_option("security_token", ses_token)
+            .provider_option("Authorization", bearer)
+            .provider_option("API_KEY", api_key)
+            .provider_option("webhook_secret", custom_secret)
+            .provider_option("password", password)
+            .provider_option("token", "raw-token-value")
+            .provider_option("secret", "raw-secret-value")
+            .provider_option("access_token", "raw-access-token")
+            .provider_option("signing_key", "raw-signing-key")
+            .provider_option("configuration_set_name", "my-config-set"),
+    );
+
+    let response = EmailListResponse {
+        data: core::list_emails(&storage),
+    };
+    let serialized = serde_json::to_string(&response).unwrap();
+
+    for leaked in [
+        ses_token,
+        bearer,
+        api_key,
+        custom_secret,
+        password,
+        "raw-token-value",
+        "raw-secret-value",
+        "raw-access-token",
+        "raw-signing-key",
+    ] {
+        assert!(!serialized.contains(leaked));
+    }
+
+    let json: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+    let options = json["data"][0]["provider_options"].as_array().unwrap();
+    let option_map: HashMap<&str, &str> = options
+        .iter()
+        .map(|entry| {
+            (
+                entry["key"].as_str().unwrap(),
+                entry["value"].as_str().unwrap(),
+            )
+        })
+        .collect();
+
+    assert_eq!(option_map["security_token"], "[REDACTED]");
+    assert_eq!(option_map["Authorization"], "[REDACTED]");
+    assert_eq!(option_map["API_KEY"], "[REDACTED]");
+    assert_eq!(option_map["webhook_secret"], "[REDACTED]");
+    assert_eq!(option_map["password"], "[REDACTED]");
+    assert_eq!(option_map["token"], "[REDACTED]");
+    assert_eq!(option_map["secret"], "[REDACTED]");
+    assert_eq!(option_map["access_token"], "[REDACTED]");
+    assert_eq!(option_map["signing_key"], "[REDACTED]");
+    assert_eq!(option_map["configuration_set_name"], "\"my-config-set\"");
+}
+
 // ============================================================================
 // Index Rendering & CSP Nonce Tests
 // ============================================================================
@@ -127,6 +198,35 @@ fn render_index_renders_emails_escapes_html_and_sandboxes_iframe() {
     assert!(html.contains(r#"<iframe src="${basePath}/${emailId}/html" sandbox=""></iframe>"#));
     assert!(!html.contains("allow-same-origin"));
     assert!(!html.contains("allow-scripts"));
+}
+
+#[test]
+fn render_index_escapes_malicious_email_id_without_inline_onclick() {
+    let malicious_id = "\"><script>alert(1)</script>'\"";
+    let item = EmailListItem {
+        id: malicious_id.to_string(),
+        subject: "Untrusted ID".to_string(),
+        from: Some("sender@example.com".to_string()),
+        to: vec!["recipient@example.com".to_string()],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        reply_to: None,
+        sent_at: None,
+        text_body: None,
+        html_body: None,
+        headers: HashMap::new(),
+        provider_options: Vec::new(),
+        attachments: Vec::new(),
+    };
+
+    let html = core::render_index(&[item], None, None);
+
+    assert!(
+        html.contains(r#"data-id="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&#x27;&quot;""#)
+    );
+    assert!(!html.contains("<script>alert(1)</script>"));
+    assert!(!html.contains("onclick=\"selectEmail("));
+    assert!(html.contains("addEventListener('click'"));
 }
 
 #[test]
@@ -223,7 +323,7 @@ fn get_email_html_returns_none_for_missing_email_or_text_only_email() {
 }
 
 // ============================================================================
-// Attachment Retrieval & Content-Disposition Escaping Tests
+// Attachment Retrieval, Safe Media Type & Content-Disposition Escaping Tests
 // ============================================================================
 
 #[test]
@@ -236,6 +336,42 @@ fn content_disposition_escapes_quotes_backslashes_and_strips_controls() {
         core::content_disposition_attachment("file.png"),
         r#"attachment; filename="file.png""#
     );
+}
+
+#[test]
+fn safe_content_type_falls_back_on_control_characters_empty_or_non_ascii() {
+    assert_eq!(core::safe_content_type("image/png"), "image/png");
+    assert_eq!(
+        core::safe_content_type("text/plain; charset=utf-8"),
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        core::safe_content_type("text/plain\r\nX-Injected: yes"),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        core::safe_content_type("text/plain\r\n"),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        core::safe_content_type("text/plain\0"),
+        "application/octet-stream"
+    );
+    assert_eq!(core::safe_content_type(""), "application/octet-stream");
+    assert_eq!(
+        core::safe_content_type("text/pláin"),
+        "application/octet-stream"
+    );
+
+    let storage = MemoryStorage::new();
+    let id = storage.push(
+        Email::new().attachment(
+            Attachment::from_bytes("evil.txt", b"data".to_vec())
+                .content_type("text/plain\r\nSet-Cookie: a=b"),
+        ),
+    );
+    let attachment = core::get_attachment(&storage, &id, 0).unwrap();
+    assert_eq!(attachment.safe_content_type(), "application/octet-stream");
 }
 
 #[test]
@@ -258,17 +394,19 @@ fn get_attachment_returns_data_and_distinguishes_missing_from_unreadable() {
     let attachment = core::get_attachment(&storage, &id, 0).unwrap();
     assert_eq!(attachment.filename, "file.png");
     assert_eq!(attachment.content_type, "image/png");
+    assert_eq!(attachment.safe_content_type(), "image/png");
     assert_eq!(attachment.data, b"fake png data");
 
-    let unreadable = core::get_attachment(&storage, &id, 1).unwrap_err();
     assert!(matches!(
-        unreadable,
-        AttachmentError::Read(MailError::AttachmentFileNotFound(_))
+        core::get_attachment(&storage, &id, 1),
+        Err(AttachmentError::Read(MailError::AttachmentFileNotFound(_)))
     ));
-
-    let out_of_bounds = core::get_attachment(&storage, &id, 99).unwrap_err();
-    assert!(matches!(out_of_bounds, AttachmentError::NotFound));
-
-    let missing_email = core::get_attachment(&storage, "missing-email", 0).unwrap_err();
-    assert!(matches!(missing_email, AttachmentError::NotFound));
+    assert!(matches!(
+        core::get_attachment(&storage, &id, 99),
+        Err(AttachmentError::NotFound)
+    ));
+    assert!(matches!(
+        core::get_attachment(&storage, "missing-email", 0),
+        Err(AttachmentError::NotFound)
+    ));
 }

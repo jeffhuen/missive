@@ -21,15 +21,16 @@
   `MailError::ProviderError`, along with `MailError::provider_with_code(...)`
   and `MailError::provider_code()`.
 - Exposed `missive::preview::core` publicly (including `delete_email`,
-  `get_attachment`, `AttachmentError`, and `content_disposition_attachment`) so
-  callers can wire mailbox preview routes into any HTTP framework.
+  `get_attachment`, `AttachmentError`, `safe_content_type`, and
+  `content_disposition_attachment`) so callers can wire mailbox preview routes
+  into any HTTP framework.
 
 ### Removed
 
 - **Breaking:** Removed the `preview-axum` and `preview-actix` features along
   with `mailbox_router`, `mailbox_router_with_config`, `ActixAppState`,
-  `actix_configure`, and the `axum`, `tower-http`, and `actix-web` dependencies.
-  Use the standalone `preview` server or build custom routes with
+  `actix_configure`, and their direct `axum`, `actix-web`, and `tower-http`
+  dependencies. Use the standalone `preview` server or build custom routes with
   `missive::preview::core`.
 
 ### Fixed

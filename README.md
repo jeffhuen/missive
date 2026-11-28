@@ -573,8 +573,9 @@ EMAIL_FROM=noreply@example.com
 If you want to mount preview routes inside your own web server, use the
 framework-agnostic helpers in `missive::preview::core` (`list_emails`,
 `render_index`, `get_email`, `get_email_html`, `get_attachment`,
-`delete_email`, `clear_emails`, and `content_disposition_attachment`). See
-[docs/preview.md](./docs/preview.md) for routes and wiring details.
+`delete_email`, `clear_emails`, `safe_content_type`, and
+`content_disposition_attachment`). See [docs/preview.md](./docs/preview.md) for
+routes and wiring details.
 
 ### Features
 

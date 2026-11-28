@@ -372,13 +372,9 @@ fn handle_attachment(
             filename,
             content_type,
         }) => {
-            let content_type = if content_type.chars().any(char::is_control) {
-                "application/octet-stream"
-            } else {
-                &content_type
-            };
-            let content_type = Header::from_bytes("Content-Type", content_type)
-                .or_else(|_| Header::from_bytes("Content-Type", "application/octet-stream"));
+            let content_type =
+                Header::from_bytes("Content-Type", core::safe_content_type(&content_type))
+                    .or_else(|_| Header::from_bytes("Content-Type", "application/octet-stream"));
             let disposition = Header::from_bytes(
                 "Content-Disposition",
                 core::content_disposition_attachment(&filename).as_bytes(),

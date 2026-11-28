@@ -112,7 +112,7 @@ let email = Email::new()
     .provider_option("scheduled_at", "2026-06-01T12:00:00Z");
 ```
 
-After:
+After (0.7 historical API):
 
 ```rust
 use chrono::{Duration, Utc};
@@ -125,6 +125,10 @@ let email = Email::new()
     .resend_tag("category", "welcome")
     .resend_scheduled_at(Utc::now() + Duration::hours(1));
 ```
+
+Note: This example reflects the historical 0.7 API. Starting in v0.8+,
+`resend_scheduled_at` takes `jiff::Timestamp` instead of `chrono::DateTime<Utc>`
+(see [Providers](./providers.md#resend)).
 
 Typed helpers make option names and value types compiler-checked where provider
 support exists. Continue to use `.provider_option(...)` for provider features

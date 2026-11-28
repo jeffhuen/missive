@@ -9,8 +9,13 @@ Enable the `templates` feature:
 ```toml
 [dependencies]
 missive = { version = "0.7.0", features = ["resend", "templates"] }
-askama = "0.16"
+askama = { version = "0.16", default-features = false, features = ["std", "derive"] }
 ```
+
+Disabling Askama's default features skips its optional `config` feature, which
+pulls in the unmaintained `basic-toml` crate (`RUSTSEC-2026-0374`). Add
+`"urlencode"` to Askama's feature list if your templates use the `urlencode`
+filter.
 
 ## Basic Usage
 
@@ -254,7 +259,9 @@ my-app/
     └── password_reset.html
 ```
 
-Configure in `askama.toml` if needed:
+To load settings from `askama.toml`, opt into Askama's `config` feature
+(`features = ["std", "derive", "config"]`). Note that Askama's `config` feature
+pulls in `basic-toml` (`RUSTSEC-2026-0374`).
 
 ```toml
 [general]
