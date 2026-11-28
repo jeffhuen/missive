@@ -17,7 +17,7 @@ use missive::providers::JmapMailer;
 use missive::{Email, Mailer};
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), missive::MailError> {
     println!("JMAP Integration Test");
     println!("=====================\n");
 
@@ -36,7 +36,7 @@ async fn main() {
 
     let mailer = JmapMailer::new(&jmap_url)
         .credentials(&username, &password)
-        .build();
+        .build()?;
 
     let email = Email::new()
         .from(&*from_email)
@@ -61,4 +61,5 @@ async fn main() {
             std::process::exit(1);
         }
     }
+    Ok(())
 }

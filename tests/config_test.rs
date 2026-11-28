@@ -1,7 +1,9 @@
 #![cfg(feature = "full")]
 
 use missive::providers::TlsMode;
-use missive::{AmazonSesConfig, EmailClient, JmapAuthConfig, MailerConfig, ResendConfig};
+use missive::{
+    AmazonSesConfig, EmailClient, JmapAuthConfig, JmapConfig, MailError, MailerConfig, ResendConfig,
+};
 use std::collections::HashMap;
 
 fn env(pairs: &[(&str, &str)]) -> impl FnMut(&str) -> Option<String> {
@@ -60,6 +62,19 @@ fn config_debug_redacts_secrets() {
             assert!(!debug.contains(secret), "{debug}");
         }
     }
+}
+
+#[test]
+fn jmap_config_propagates_invalid_authentication() {
+    let config = MailerConfig::Jmap(JmapConfig {
+        url: "https://jmap.example.com".into(),
+        auth: JmapAuthConfig::BearerToken(String::new()),
+    });
+
+    assert!(matches!(
+        config.into_mailer(),
+        Err(MailError::Configuration(_))
+    ));
 }
 
 #[test]

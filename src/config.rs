@@ -388,7 +388,7 @@ impl MailerConfig {
             ))]
             Self::ProtonBridge(config) => Ok(Arc::new(config.into_mailer()?)),
             #[cfg(feature = "jmap")]
-            Self::Jmap(config) => Ok(Arc::new(config.into_mailer())),
+            Self::Jmap(config) => Ok(Arc::new(config.into_mailer()?)),
             #[cfg(feature = "local")]
             Self::Local => Ok(Arc::new(providers::LocalMailer::new())),
             Self::Logger { full: false } => Ok(Arc::new(providers::LoggerMailer::new())),
@@ -789,7 +789,7 @@ impl JmapConfig {
         Ok(Self { url, auth })
     }
 
-    fn into_mailer(self) -> providers::JmapMailer {
+    fn into_mailer(self) -> Result<providers::JmapMailer, MailError> {
         let builder = providers::JmapMailer::new(&self.url);
         match self.auth {
             JmapAuthConfig::BearerToken(token) => builder.bearer_token(&token).build(),

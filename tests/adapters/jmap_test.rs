@@ -1,10 +1,10 @@
 //! JMAP adapter tests.
 
 use missive::providers::JmapMailer;
-use missive::{Email, Mailer};
-use serde_json::json;
-use wiremock::matchers::{header, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use missive::{Email, MailError, Mailer};
+use serde_json::{json, Value};
+use wiremock::matchers::{body_string_contains, header, method, path};
+use wiremock::{Mock, MockBuilder, MockServer, Request, ResponseTemplate};
 
 // ============================================================================
 // Helper Functions
@@ -98,7 +98,8 @@ async fn successful_delivery_returns_ok() {
     let mailer = JmapMailer::new(&server.uri())
         .credentials("user", "pass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     Mock::given(method("POST"))
         .and(path("/api"))
@@ -122,7 +123,8 @@ async fn text_only_delivery_returns_ok() {
     let mailer = JmapMailer::new(&server.uri())
         .credentials("user", "pass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     let email = Email::new()
         .from("tony.stark@example.com")
@@ -149,7 +151,8 @@ async fn html_only_delivery_returns_ok() {
     let mailer = JmapMailer::new(&server.uri())
         .credentials("user", "pass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     let email = Email::new()
         .from("tony.stark@example.com")
@@ -172,77 +175,114 @@ async fn html_only_delivery_returns_ok() {
 // Session Discovery Tests
 // ============================================================================
 
-#[tokio::test]
-async fn session_discovery_works() {
-    let server = MockServer::start().await;
-    let api_url = format!("{}/api", server.uri());
-
-    let mailer = JmapMailer::new(&server.uri())
-        .credentials("user", "pass")
-        .build();
-
-    // Mock session discovery
+async fn mock_session(server: &MockServer, state: &str) {
+    let mut session = session_response(&format!("{}/api", server.uri()));
+    session["state"] = json!(state);
     Mock::given(method("GET"))
         .and(path("/.well-known/jmap"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(session_response(&api_url)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(session))
         .expect(1)
-        .mount(&server)
+        .mount(server)
         .await;
+}
 
-    // Mock all POST requests to /api (identity fetch, mailbox fetch, email send)
+fn api_method(name: &'static str) -> MockBuilder {
     Mock::given(method("POST"))
         .and(path("/api"))
+        .and(move |request: &Request| {
+            request
+                .body_json::<Value>()
+                .is_ok_and(|body| body["methodCalls"][0][0] == name)
+        })
+}
+
+async fn mock_id_lookups(server: &MockServer, state: &str, identity_id: &str, mailbox_id: &str) {
+    api_method("Identity/get")
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "methodResponses": [
-                ["Identity/get", {
-                    "accountId": "u123456",
-                    "state": "1",
-                    "list": [
-                        {"id": "id-default", "name": "Default", "email": "test@example.com"}
-                    ]
-                }, "i0"],
-                ["Mailbox/get", {
-                    "accountId": "u123456",
-                    "state": "1",
-                    "list": [
-                        {"id": "mb-inbox", "name": "Inbox", "role": "inbox"},
-                        {"id": "mb-drafts", "name": "Drafts", "role": "drafts"}
-                    ]
-                }, "m0"],
-                ["Email/set", {
-                    "accountId": "u123456",
-                    "oldState": "1",
-                    "newState": "2",
-                    "created": {
-                        "draft": {
-                            "id": "M123456",
-                            "blobId": "B123456",
-                            "threadId": "T123456",
-                            "size": 1024
-                        }
-                    }
-                }, "e0"],
-                ["EmailSubmission/set", {
-                    "accountId": "u123456",
-                    "oldState": "1",
-                    "newState": "2",
-                    "created": {
-                        "sub": {
-                            "id": "ES123456",
-                            "emailId": "M123456",
-                            "threadId": "T123456",
-                            "sendAt": "2024-01-01T00:00:00Z"
-                        }
-                    }
-                }, "s0"]
-            ]
+                ["Identity/get", {"list": [{"id": identity_id}]}, "i0"]
+            ],
+            "sessionState": state
         })))
-        .expect(3) // Identity fetch + Mailbox fetch + Email send
+        .expect(1)
+        .mount(server)
+        .await;
+
+    api_method("Mailbox/get")
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "methodResponses": [
+                ["Mailbox/get", {"list": [
+                    {"id": "mb-inbox", "role": "inbox"},
+                    {"id": mailbox_id, "role": "drafts"}
+                ]}, "m0"]
+            ],
+            "sessionState": state
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+fn submission_call(identity_id: &str, mailbox_id: &str) -> MockBuilder {
+    api_method("Email/set")
+        .and(body_string_contains(r#""EmailSubmission/set""#))
+        .and(body_string_contains(format!(
+            r#""identityId":"{identity_id}""#
+        )))
+        .and(body_string_contains(format!(
+            r#""mailboxIds":{{"{mailbox_id}":true}}"#
+        )))
+}
+
+#[tokio::test]
+async fn session_discovery_caches_identity_and_drafts_mailbox() {
+    let server = MockServer::start().await;
+    let mailer = JmapMailer::new(&server.uri())
+        .credentials("user", "pass")
+        .build()
+        .unwrap();
+
+    mock_session(&server, "abc123").await;
+    mock_id_lookups(&server, "abc123", "identity", "mb-drafts").await;
+    submission_call("identity", "mb-drafts")
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_response()))
+        .expect(2)
         .mount(&server)
         .await;
 
-    let result = mailer.deliver(&valid_email()).await;
-    assert!(result.is_ok());
+    for _ in 0..2 {
+        let result = mailer.deliver(&valid_email()).await.unwrap();
+        assert_eq!(result.message_id, "ES123456");
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn changed_session_state_refreshes_both_ids() {
+    let server = MockServer::start().await;
+    let mailer = JmapMailer::new(&server.uri())
+        .credentials("user", "pass")
+        .build()
+        .unwrap();
+
+    for (state, identity_id, mailbox_id) in [
+        ("abc123", "old-identity", "old-drafts"),
+        ("changed", "new-identity", "new-drafts"),
+    ] {
+        mock_session(&server, state).await;
+        mock_id_lookups(&server, state, identity_id, mailbox_id).await;
+        let mut response = success_response();
+        response["sessionState"] = json!("changed");
+        submission_call(identity_id, mailbox_id)
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        mailer.deliver(&valid_email()).await.unwrap();
+        server.verify().await;
+        server.reset().await;
+    }
 }
 
 // ============================================================================
@@ -257,7 +297,8 @@ async fn deliver_with_all_fields_returns_ok() {
     let mailer = JmapMailer::new(&server.uri())
         .credentials("user", "pass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     let email = Email::new()
         .from(("T Stark", "tony.stark@example.com"))
@@ -288,6 +329,95 @@ async fn deliver_with_all_fields_returns_ok() {
 // ============================================================================
 
 #[tokio::test]
+async fn identity_get_failures_stop_delivery() {
+    for (response, expected_status, expected_message) in [
+        (
+            ResponseTemplate::new(503),
+            Some(503),
+            "Failed to fetch identities",
+        ),
+        (
+            ResponseTemplate::new(200).set_body_json(json!({
+                "methodResponses": [["error", {"type": "accountNotFound"}, "i0"]]
+            })),
+            None,
+            "accountNotFound",
+        ),
+        (
+            ResponseTemplate::new(200).set_body_json(json!({
+                "methodResponses": [["Identity/get", {"list": []}, "i0"]]
+            })),
+            None,
+            "Identity/get returned no identity",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let mailer = JmapMailer::new(&server.uri())
+            .credentials("user", "pass")
+            .build()
+            .unwrap();
+
+        mock_session(&server, "abc123").await;
+        api_method("Identity/get")
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = mailer.deliver(&valid_email()).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                MailError::ProviderError { provider: "jmap", status, message }
+                    if *status == expected_status && message.contains(expected_message)
+            ),
+            "{error:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn submission_requires_a_created_id() {
+    for (submission, expected_message) in [
+        (
+            json!({"created": {"sub": {"emailId": "M123456"}}}),
+            "no created submission ID",
+        ),
+        (
+            json!({"notCreated": {"sub": {"type": "forbiddenToSend"}}}),
+            "forbiddenToSend",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let api_url = format!("{}/api", server.uri());
+        let mailer = JmapMailer::new(&server.uri())
+            .credentials("user", "pass")
+            .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
+            .build()
+            .unwrap();
+
+        let mut response = success_response();
+        response["methodResponses"][1][1] = submission;
+        api_method("Email/set")
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = mailer.deliver(&valid_email()).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                MailError::ProviderError { provider: "jmap", status: None, message }
+                    if message.contains(expected_message)
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn deliver_with_jmap_error_response() {
     let server = MockServer::start().await;
     let api_url = format!("{}/api", server.uri());
@@ -295,7 +425,8 @@ async fn deliver_with_jmap_error_response() {
     let mailer = JmapMailer::new(&server.uri())
         .credentials("user", "pass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     Mock::given(method("POST"))
         .and(path("/api"))
@@ -325,7 +456,8 @@ async fn deliver_with_email_not_created_error() {
     let mailer = JmapMailer::new(&server.uri())
         .credentials("user", "pass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     Mock::given(method("POST"))
         .and(path("/api"))
@@ -362,7 +494,8 @@ async fn deliver_with_http_error() {
     let mailer = JmapMailer::new(&server.uri())
         .credentials("user", "pass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     Mock::given(method("POST"))
         .and(path("/api"))
@@ -383,7 +516,8 @@ async fn deliver_with_401_unauthorized() {
     let mailer = JmapMailer::new(&server.uri())
         .credentials("user", "pass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     Mock::given(method("POST"))
         .and(path("/api"))
@@ -408,7 +542,8 @@ async fn deliver_without_from_returns_error() {
     let mailer = JmapMailer::new(&server.uri())
         .credentials("user", "pass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     let email = Email::new()
         .to("steve.rogers@example.com")
@@ -428,7 +563,8 @@ async fn deliver_without_to_returns_error() {
     let mailer = JmapMailer::new(&server.uri())
         .credentials("user", "pass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     let email = Email::new()
         .from("tony.stark@example.com")
@@ -444,6 +580,20 @@ async fn deliver_without_to_returns_error() {
 // Authentication Tests
 // ============================================================================
 
+#[test]
+fn builder_rejects_missing_or_empty_authentication() {
+    let builder = || JmapMailer::new("https://jmap.example.com");
+    for invalid in [
+        builder(),
+        builder().bearer_token(""),
+        builder().bearer_token("  "),
+        builder().credentials("", "pass"),
+        builder().credentials("user", ""),
+    ] {
+        assert!(matches!(invalid.build(), Err(MailError::Configuration(_))));
+    }
+}
+
 #[tokio::test]
 async fn basic_auth_sends_authorization_header() {
     let server = MockServer::start().await;
@@ -452,7 +602,8 @@ async fn basic_auth_sends_authorization_header() {
     let mailer = JmapMailer::new(&server.uri())
         .credentials("testuser", "testpass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     // Basic auth header for "testuser:testpass" is "dGVzdHVzZXI6dGVzdHBhc3M="
     Mock::given(method("POST"))
@@ -475,7 +626,8 @@ async fn bearer_auth_sends_authorization_header() {
     let mailer = JmapMailer::new(&server.uri())
         .bearer_token("my-oauth-token")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     Mock::given(method("POST"))
         .and(path("/api"))
@@ -495,15 +647,14 @@ async fn bearer_auth_sends_authorization_header() {
 
 #[tokio::test]
 async fn request_body_contains_mailbox_id() {
-    use wiremock::matchers::body_string_contains;
-
     let server = MockServer::start().await;
     let api_url = format!("{}/api", server.uri());
 
     let mailer = JmapMailer::new(&server.uri())
         .credentials("user", "pass")
         .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
-        .build();
+        .build()
+        .unwrap();
 
     // Verify the request body contains mailboxIds with our drafts mailbox
     Mock::given(method("POST"))
@@ -526,6 +677,7 @@ async fn request_body_contains_mailbox_id() {
 fn provider_name_returns_jmap() {
     let mailer = JmapMailer::new("https://jmap.example.com")
         .credentials("user", "pass")
-        .build();
+        .build()
+        .unwrap();
     assert_eq!(mailer.provider_name(), "jmap");
 }

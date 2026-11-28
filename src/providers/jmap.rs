@@ -12,12 +12,13 @@
 //! JMAP (JSON Meta Application Protocol) is a modern, stateless alternative
 //! to IMAP/SMTP that uses JSON over HTTP. Sending an email requires:
 //!
-//! 1. Session discovery (GET `/.well-known/jmap`)
-//! 2. Fetch the drafts mailbox ID (`Mailbox/get`)
-//! 3. Create email in drafts (`Email/set`)
-//! 4. Submit for delivery (`EmailSubmission/set`)
+//! 1. Discover the session (GET `/.well-known/jmap`).
+//! 2. Fetch the first submission identity (`Identity/get`) and the drafts mailbox (`Mailbox/get`).
+//! 3. Create email in drafts (`Email/set`).
+//! 4. Submit for delivery (`EmailSubmission/set`).
 //!
-//! This provider handles all steps in a single `deliver()` call.
+//! The mailer reuses the identity and mailbox IDs until it sees a new session state.
+//! Delivery fails if the server returns no submission identity.
 //!
 //! # JMAP Submission Workflow
 //!
@@ -39,12 +40,12 @@
 //! // Basic auth
 //! let mailer = JmapMailer::new("https://jmap.example.com")
 //!     .credentials("username", "password")
-//!     .build();
+//!     .build()?;
 //!
 //! // Bearer token (OAuth2)
 //! let mailer = JmapMailer::new("https://jmap.example.com")
 //!     .bearer_token("your-oauth-token")
-//!     .build();
+//!     .build()?;
 //! ```
 //!
 //! # Environment Variables
@@ -58,11 +59,13 @@
 //! # JMAP_BEARER_TOKEN=your-oauth-token
 //! ```
 
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
+
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 
 use crate::address::Address;
 use crate::email::{Email, PreparedEmail};
@@ -85,8 +88,7 @@ pub struct JmapMailer {
     session_url: String,
     auth: JmapAuth,
     client: super::HttpClient,
-    /// Cached session data (API URL, account ID, identity ID)
-    session: JmapSessionCache,
+    session: RwLock<Option<Arc<JmapSession>>>,
 }
 
 #[derive(Clone)]
@@ -95,12 +97,12 @@ enum JmapAuth {
     Bearer { token: String },
 }
 
-#[derive(Clone)]
 struct JmapSession {
     api_url: String,
     account_id: String,
-    identity_id: Option<String>,
-    drafts_mailbox_id: Option<String>,
+    state: Option<String>,
+    identity_id: OnceLock<String>,
+    drafts_mailbox_id: OnceLock<String>,
 }
 
 impl JmapMailer {
@@ -127,36 +129,46 @@ impl JmapMailer {
     }
 
     /// Fetch or return cached JMAP session.
-    async fn get_session(&self) -> Result<JmapSession, MailError> {
-        if let Some(session) = self.cached_session() {
+    async fn get_session(&self) -> Result<Arc<JmapSession>, MailError> {
+        let cached = self
+            .session
+            .read()
+            .map_err(|_| MailError::provider("jmap", "Session cache lock poisoned"))?
+            .clone();
+        if let Some(session) = cached {
             return Ok(session);
         }
 
-        // Fetch session
         let session = self.fetch_session().await?;
-        self.cache_session(session.clone());
-
-        Ok(session)
+        let mut cache = self
+            .session
+            .write()
+            .map_err(|_| MailError::provider("jmap", "Session cache lock poisoned"))?;
+        Ok(cache.get_or_insert_with(|| Arc::new(session)).clone())
     }
 
-    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    fn cached_session(&self) -> Option<JmapSession> {
-        self.session.read().clone()
-    }
-
-    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-    fn cached_session(&self) -> Option<JmapSession> {
-        read_session_cache(&self.session).clone()
-    }
-
-    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    fn cache_session(&self, session: JmapSession) {
-        *self.session.write() = Some(session);
-    }
-
-    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-    fn cache_session(&self, session: JmapSession) {
-        *write_session_cache(&self.session) = Some(session);
+    async fn read_method_response(
+        &self,
+        session: &Arc<JmapSession>,
+        response: reqwest::Response,
+    ) -> Result<JmapResponse, MailError> {
+        let response: JmapResponse = response.json().await?;
+        if let (Some(expected), Some(actual)) = (&session.state, &response.session_state) {
+            if expected != actual {
+                let mut cache = self
+                    .session
+                    .write()
+                    .map_err(|_| MailError::provider("jmap", "Session cache lock poisoned"))?;
+                // A response from an old session must not evict its replacement.
+                if cache
+                    .as_ref()
+                    .is_some_and(|cached| Arc::ptr_eq(cached, session))
+                {
+                    *cache = None;
+                }
+            }
+        }
+        Ok(response)
     }
 
     /// Fetch JMAP session from server.
@@ -187,14 +199,12 @@ impl JmapMailer {
             .ok_or_else(|| MailError::Configuration("No JMAP mail account found".into()))?
             .clone();
 
-        // Try to find an identity ID for submission
-        let identity_id = None; // Will be fetched on first send if needed
-
         Ok(JmapSession {
             api_url: session.api_url,
             account_id,
-            identity_id,
-            drafts_mailbox_id: None, // Will be fetched on first send
+            state: session.state,
+            identity_id: OnceLock::new(),
+            drafts_mailbox_id: OnceLock::new(),
         })
     }
 
@@ -206,10 +216,13 @@ impl JmapMailer {
         }
     }
 
-    /// Fetch identity ID if not cached.
-    async fn get_identity_id(&self, session: &JmapSession) -> Result<String, MailError> {
-        if let Some(ref id) = session.identity_id {
-            return Ok(id.clone());
+    /// Fetch the first submission identity if not cached.
+    async fn get_identity_id<'a>(
+        &self,
+        session: &'a Arc<JmapSession>,
+    ) -> Result<&'a str, MailError> {
+        if let Some(id) = session.identity_id.get() {
+            return Ok(id);
         }
 
         // Fetch identities from server
@@ -235,27 +248,37 @@ impl JmapMailer {
             .await?;
 
         if !response.status().is_success() {
-            // Fall back to using account ID as identity
-            return Ok(session.account_id.clone());
+            return Err(MailError::provider_with_status(
+                "jmap",
+                "Failed to fetch identities",
+                response.status().as_u16(),
+            ));
         }
 
-        let jmap_response: JmapResponse = response.json().await?;
+        let jmap_response = self.read_method_response(session, response).await?;
 
-        // Extract identity ID from response
-        for (method, result, _) in jmap_response.method_responses {
+        let mut identity_id = None;
+        for (method, result, _) in &jmap_response.method_responses {
+            if method == "error" {
+                let error_type = result["type"].as_str().unwrap_or("unknown");
+                return Err(MailError::provider(
+                    "jmap",
+                    format!("Identity/get failed: {error_type}"),
+                ));
+            }
             if method == "Identity/get" {
-                if let Some(list) = result.get("list").and_then(|l| l.as_array()) {
-                    if let Some(first) = list.first() {
-                        if let Some(id) = first.get("id").and_then(|i| i.as_str()) {
-                            return Ok(id.to_string());
-                        }
-                    }
-                }
+                identity_id = result["list"]
+                    .as_array()
+                    .and_then(|list| list.first())
+                    .and_then(|identity| identity["id"].as_str());
             }
         }
 
-        // Fall back to account ID
-        Ok(session.account_id.clone())
+        // Account IDs are not identity IDs; submission requires a real identity.
+        let id = identity_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| MailError::provider("jmap", "Identity/get returned no identity"))?;
+        Ok(session.identity_id.get_or_init(|| id.to_owned()))
     }
 
     /// Fetch drafts mailbox ID if not cached.
@@ -264,9 +287,12 @@ impl JmapMailer {
     /// drafts mailbox for outgoing emails, falling back to inbox if drafts
     /// doesn't exist. The email is automatically destroyed after successful
     /// submission via `onSuccessDestroyEmail`.
-    async fn get_drafts_mailbox_id(&self, session: &JmapSession) -> Result<String, MailError> {
-        if let Some(ref id) = session.drafts_mailbox_id {
-            return Ok(id.clone());
+    async fn get_drafts_mailbox_id<'a>(
+        &self,
+        session: &'a Arc<JmapSession>,
+    ) -> Result<&'a str, MailError> {
+        if let Some(id) = session.drafts_mailbox_id.get() {
+            return Ok(id);
         }
 
         // Fetch mailboxes from server
@@ -299,33 +325,27 @@ impl JmapMailer {
             ));
         }
 
-        let jmap_response: JmapResponse = response.json().await?;
+        let jmap_response = self.read_method_response(session, response).await?;
 
         // Find drafts mailbox (role = "drafts") or fall back to first mailbox
         for (method, result, _) in jmap_response.method_responses {
             if method == "Mailbox/get" {
                 if let Some(list) = result.get("list").and_then(|l| l.as_array()) {
-                    // First try to find drafts
-                    for mailbox in list {
-                        if mailbox.get("role").and_then(|r| r.as_str()) == Some("drafts") {
-                            if let Some(id) = mailbox.get("id").and_then(|i| i.as_str()) {
-                                return Ok(id.to_string());
-                            }
-                        }
-                    }
-                    // Fall back to inbox
-                    for mailbox in list {
-                        if mailbox.get("role").and_then(|r| r.as_str()) == Some("inbox") {
-                            if let Some(id) = mailbox.get("id").and_then(|i| i.as_str()) {
-                                return Ok(id.to_string());
-                            }
-                        }
-                    }
-                    // Fall back to first mailbox
-                    if let Some(first) = list.first() {
-                        if let Some(id) = first.get("id").and_then(|i| i.as_str()) {
-                            return Ok(id.to_string());
-                        }
+                    let find_by_role = |role| {
+                        list.iter()
+                            .filter(|mailbox| mailbox["role"].as_str() == Some(role))
+                            .filter_map(|mailbox| mailbox["id"].as_str())
+                            .find(|id| !id.is_empty())
+                    };
+                    if let Some(id) = find_by_role("drafts")
+                        .or_else(|| find_by_role("inbox"))
+                        .or_else(|| {
+                            list.first()
+                                .and_then(|mailbox| mailbox["id"].as_str())
+                                .filter(|id| !id.is_empty())
+                        })
+                    {
+                        return Ok(session.drafts_mailbox_id.get_or_init(|| id.to_owned()));
                     }
                 }
             }
@@ -511,34 +531,6 @@ impl JmapMailer {
     }
 }
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-type JmapSessionCache = parking_lot::RwLock<Option<JmapSession>>;
-
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-type JmapSessionCache = std::sync::RwLock<Option<JmapSession>>;
-
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-fn session_cache(session: Option<JmapSession>) -> JmapSessionCache {
-    parking_lot::RwLock::new(session)
-}
-
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-fn session_cache(session: Option<JmapSession>) -> JmapSessionCache {
-    std::sync::RwLock::new(session)
-}
-
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-fn read_session_cache<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-fn write_session_cache<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    lock.write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// Builder for JmapMailer.
 #[must_use = "JmapBuilder configuration methods return a modified builder; chain or assign the returned value"]
 pub struct JmapBuilder {
@@ -599,30 +591,47 @@ impl JmapBuilder {
         self
     }
 
-    /// Build the JmapMailer.
-    pub fn build(self) -> JmapMailer {
-        // If test_session is provided, pre-populate the session cache
+    /// Build the JMAP mailer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MailError::Configuration`] if authentication is missing or empty.
+    pub fn build(self) -> Result<JmapMailer, MailError> {
+        let auth = self
+            .auth
+            .filter(|auth| match auth {
+                JmapAuth::Basic { username, password } => {
+                    !username.is_empty() && !password.is_empty()
+                }
+                JmapAuth::Bearer { token } => !token.trim().is_empty(),
+            })
+            .ok_or_else(|| {
+                MailError::Configuration(
+                    "JMAP requires a bearer token or both a username and password".into(),
+                )
+            })?;
+
         let session = self
             .test_session
-            .map(|(api_url, account_id, drafts_mailbox_id)| JmapSession {
-                api_url,
-                account_id,
-                identity_id: Some("default".to_string()),
-                drafts_mailbox_id,
+            .map(|(api_url, account_id, drafts_mailbox_id)| {
+                Arc::new(JmapSession {
+                    api_url,
+                    account_id,
+                    state: None,
+                    identity_id: OnceLock::from("default".to_string()),
+                    drafts_mailbox_id: drafts_mailbox_id.map(OnceLock::from).unwrap_or_default(),
+                })
             });
 
-        JmapMailer {
+        Ok(JmapMailer {
             session_url: self.session_url,
-            auth: self.auth.unwrap_or(JmapAuth::Basic {
-                username: String::new(),
-                password: String::new(),
-            }),
+            auth,
             client: self
                 .client
                 .map(Into::into)
                 .unwrap_or_else(super::default_http_client),
-            session: session_cache(session),
-        }
+            session: RwLock::new(session),
+        })
     }
 }
 
@@ -639,7 +648,7 @@ impl Mailer for JmapMailer {
         let mailbox_id = self.get_drafts_mailbox_id(&session).await?;
 
         // Build email object
-        let email_obj = self.build_email_object(email, &mailbox_id).await?;
+        let email_obj = self.build_email_object(email, mailbox_id).await?;
 
         // Build JMAP request with Email/set and EmailSubmission/set
         let request = JmapRequest {
@@ -698,7 +707,7 @@ impl Mailer for JmapMailer {
             ));
         }
 
-        let jmap_response: JmapResponse = response.json().await?;
+        let jmap_response = self.read_method_response(&session, response).await?;
 
         // Check for errors in method responses
         for (method, result, _) in &jmap_response.method_responses {
@@ -731,30 +740,29 @@ impl Mailer for JmapMailer {
                                 .get("description")
                                 .and_then(|d| d.as_str())
                                 .unwrap_or("Creation failed");
-                            return Err(MailError::ProviderError {
-                                provider: "jmap",
-                                message: format!("{}: {}", error_type, description),
-                                status: None,
-                            });
+                            return Err(MailError::provider(
+                                "jmap",
+                                format!("{error_type}: {description}"),
+                            ));
                         }
                     }
                 }
             }
         }
 
-        // Extract submission ID from response
-        let mut submission_id = uuid::Uuid::new_v4().to_string();
-        for (method, result, _) in &jmap_response.method_responses {
-            if method == "EmailSubmission/set" {
-                if let Some(created) = result.get("created") {
-                    if let Some(sub) = created.get("sub") {
-                        if let Some(id) = sub.get("id").and_then(|i| i.as_str()) {
-                            submission_id = id.to_string();
-                        }
-                    }
-                }
-            }
-        }
+        let submission_id = jmap_response
+            .method_responses
+            .iter()
+            .find(|(method, _, _)| method == "EmailSubmission/set")
+            .and_then(|(_, result, _)| result.pointer("/created/sub/id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                MailError::provider(
+                    "jmap",
+                    "EmailSubmission/set returned no created submission ID",
+                )
+            })?;
 
         Ok(DeliveryResult::with_response(
             submission_id,
@@ -782,6 +790,8 @@ struct JmapRequest {
 struct JmapResponse {
     #[serde(rename = "methodResponses")]
     method_responses: Vec<(String, Value, String)>,
+    #[serde(rename = "sessionState")]
+    session_state: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -791,4 +801,5 @@ struct JmapSessionResponse {
     accounts: HashMap<String, Value>,
     #[serde(rename = "primaryAccounts", default)]
     primary_accounts: HashMap<String, String>,
+    state: Option<String>,
 }

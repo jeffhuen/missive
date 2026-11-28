@@ -607,12 +607,12 @@ use missive::providers::JmapMailer;
 // Basic authentication
 let mailer = JmapMailer::new("https://jmap.example.com")
     .credentials("username", "password")
-    .build();
+    .build()?;
 
 // Bearer token (OAuth2)
 let mailer = JmapMailer::new("https://jmap.example.com")
     .bearer_token("your-oauth-token")
-    .build();
+    .build()?;
 ```
 
 **How It Works:**
