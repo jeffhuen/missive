@@ -46,8 +46,8 @@ type ProviderState = Arc<dyn Any + Send + Sync>;
 /// [`Email::header_value`], and [`Email::header_values`]).
 ///
 /// - [`Email::header`] appends `(name, value)` in deterministic insertion
-///   order and preserves repeated header names (such as `Received`,
-///   `Comments`, `Keywords`, or `X-*` headers).
+///   order and preserves repeated header names (such as `Received` or `X-*`
+///   headers).
 /// - [`Email::replace_header`] removes any existing entries matching `name`
 ///   ASCII case-insensitively and appends `(name, value)` at the end.
 /// - [`PreparedEmail`] validates every `(name, value)` pair, including all
@@ -508,9 +508,9 @@ impl Email {
     /// Append a custom header in insertion order.
     ///
     /// Calling this method multiple times with the same header name preserves
-    /// all values in insertion order (for example, repeated `Received`,
-    /// `Comments`, `Keywords`, or `X-*` headers). Use [`Email::replace_header`]
-    /// when you want to replace existing values for a header name.
+    /// all values in insertion order (for example, repeated `Received` or
+    /// `X-*` headers). Use [`Email::replace_header`] when you want to replace
+    /// existing values for a header name.
     ///
     /// Multi-value providers (Postmark, SocketLabs, Mailgun, Amazon SES for
     /// repeatable headers, and JMAP via `header:<name>:all` preserving per-name

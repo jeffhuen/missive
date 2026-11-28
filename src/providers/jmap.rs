@@ -37,13 +37,17 @@
 //! # Custom Headers
 //!
 //! Per [RFC 8621 Section 4.6](https://www.rfc-editor.org/rfc/rfc8621#section-4.6),
-//! `Email/set.create` forbids the `headers` array property. Custom headers are
-//! emitted as [RFC 8621 Section 4.1.3](https://www.rfc-editor.org/rfc/rfc8621#section-4.1.3)
+//! `Email/set.create` forbids the `headers` array property, top-level
+//! `header:Content-*` properties, and setting two properties representing the
+//! same header field. Custom headers are emitted as
+//! [RFC 8621 Section 4.1.3](https://www.rfc-editor.org/rfc/rfc8621#section-4.1.3)
 //! per-header properties grouped ASCII case-insensitively (preserving first-seen
 //! casing): single-occurrence headers use `header:<name>` and repeated headers
 //! use `header:<name>:all` with values in insertion order. Per-name value order
 //! is preserved, while cross-name interleaving order is controlled by the JMAP
-//! server.
+//! server. Top-level `Content-*` custom headers and custom headers that collide
+//! with emitted structured `Email` fields (`from`, `to`, `subject`, `cc`, `bcc`,
+//! `replyTo`) are rejected with [`MailError::UnsupportedFeature`] before sending.
 //!
 //! # Example
 //!
@@ -90,6 +94,38 @@ fn jmap_address(addr: &Address) -> Result<Value, MailError> {
         "name": addr.name.clone(),
         "email": addr.to_ascii()?,
     }))
+}
+
+fn validate_jmap_headers(email: &Email) -> Result<(), MailError> {
+    if email.headers.is_empty() {
+        return Ok(());
+    }
+
+    let recipients = email.deduplicated_recipients();
+    let has_cc = !recipients.cc.is_empty();
+    let has_bcc = !recipients.bcc.is_empty();
+    let has_reply_to = !email.reply_to.is_empty();
+
+    for (name, _) in &email.headers {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("content-") {
+            return Err(MailError::UnsupportedFeature(
+                "JMAP does not support top-level Content-* custom headers".into(),
+            ));
+        }
+
+        let collides_with_structured = matches!(lower.as_str(), "from" | "to" | "subject")
+            || (has_cc && lower == "cc")
+            || (has_bcc && lower == "bcc")
+            || (has_reply_to && lower == "reply-to");
+        if collides_with_structured {
+            return Err(MailError::UnsupportedFeature(
+                "JMAP custom header collides with structured Email field".into(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// JMAP email provider.
@@ -410,6 +446,8 @@ impl JmapMailer {
             return Err(MailError::MissingField("to"));
         }
 
+        validate_jmap_headers(email)?;
+
         let recipients = email.deduplicated_recipients();
 
         // Build address objects
@@ -693,8 +731,17 @@ impl JmapBuilder {
 )]
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for JmapMailer {
+    fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+        PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+        for email in emails {
+            validate_jmap_headers(email)?;
+        }
+        Ok(())
+    }
+
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
+        validate_jmap_headers(email)?;
         // Get session info
         let session = self.get_session().await?;
         let identity_id = self.get_identity_id(&session).await?;

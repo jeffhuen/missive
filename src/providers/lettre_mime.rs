@@ -79,6 +79,11 @@ pub(super) async fn build_message(
         BccHeader::Strip => builder,
         BccHeader::Keep => builder.keep_bcc(),
     };
+    enum InPlaceBcc<'a> {
+        Raw(&'a str, Cow<'a, str>),
+        Mailboxes(Vec<Mailbox>),
+    }
+
     let mut raw_to = None;
     let mut raw_cc = None;
     let mut raw_bcc = None;
@@ -115,19 +120,20 @@ pub(super) async fn build_message(
         } => match (bcc_header, parsed_mailboxes) {
             // HeaderValue::new RFC 2047-encodes non-ASCII addr-specs, which breaks
             // Gmail's RFC 2822 recipient parsing; convert parsed non-ASCII raw Bcc
-            // headers to structured Punycode mailboxes, and fail closed if an
-            // unparseable raw Bcc header is non-ASCII.
+            // headers to structured Punycode mailboxes applied at the Bcc header's
+            // original slot, and fail closed if an unparseable raw Bcc header is
+            // non-ASCII.
             (BccHeader::Keep, Some(mailboxes)) if !value.is_ascii() => {
-                for bcc in normalize_non_ascii_raw_bcc(mailboxes)? {
-                    builder = builder.bcc(bcc);
-                }
+                raw_bcc = Some(InPlaceBcc::Mailboxes(normalize_non_ascii_raw_bcc(
+                    mailboxes,
+                )?));
             }
             (BccHeader::Keep, None) if !value.is_ascii() => {
                 return Err(MailError::BuildError(
                     "Cannot safely encode non-ASCII raw Bcc header".into(),
                 ));
             }
-            _ => raw_bcc = Some((name, value)),
+            _ => raw_bcc = Some(InPlaceBcc::Raw(name, value)),
         },
     }
     if let Some(reply_to) = email.reply_to.first() {
@@ -147,10 +153,18 @@ pub(super) async fn build_message(
             };
             (raw_name.to_owned(), raw_value.into_owned())
         } else if name.eq_ignore_ascii_case("bcc") {
-            let Some((raw_name, raw_value)) = raw_bcc.take() else {
-                continue;
-            };
-            (raw_name.to_owned(), raw_value.into_owned())
+            match raw_bcc.take() {
+                Some(InPlaceBcc::Raw(raw_name, raw_value)) => {
+                    (raw_name.to_owned(), raw_value.into_owned())
+                }
+                Some(InPlaceBcc::Mailboxes(mailboxes)) => {
+                    for bcc in mailboxes {
+                        builder = builder.bcc(bcc);
+                    }
+                    continue;
+                }
+                None => continue,
+            }
         } else {
             (name.clone(), value.clone())
         };
@@ -1410,6 +1424,41 @@ mod tests {
         assert!(
             g_first < g_to && g_to < g_mid && g_mid < g_cc && g_cc < g_bcc && g_bcc < g_last,
             "expected in-place raw recipient header order in Gmail MIME:\n{gmail_headers}"
+        );
+
+        // Non-ASCII raw Bcc normalized to Punycode mailboxes must also stay in-place
+        // between X-First and X-Last in Gmail mode, while remaining stripped in SMTP mode.
+        let idn_bcc_email = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .subject("In-place non-ASCII raw Bcc")
+            .text_body("Hello")
+            .header("X-First", "1")
+            .header("Bcc", "agent@例え.jp")
+            .header("X-Last", "2");
+
+        let gmail_idn = build_message(&idn_bcc_email, BccHeader::Keep)
+            .await
+            .unwrap();
+        let gmail_idn_headers = unfolded_headers(&gmail_idn);
+        let idx_1 = gmail_idn_headers.find("X-First: 1\r\n").unwrap();
+        let idx_bcc = gmail_idn_headers
+            .find("Bcc: agent@xn--r8jz45g.jp\r\n")
+            .unwrap();
+        let idx_2 = gmail_idn_headers.find("X-Last: 2\r\n").unwrap();
+        assert!(
+            idx_1 < idx_bcc && idx_bcc < idx_2,
+            "expected X-First < Punycode Bcc < X-Last in Gmail MIME:\n{gmail_idn_headers}"
+        );
+
+        let smtp_idn = build_message(&idn_bcc_email, BccHeader::Strip)
+            .await
+            .unwrap();
+        let smtp_idn_headers = unfolded_headers(&smtp_idn);
+        assert_eq!(header_line(&smtp_idn_headers, "Bcc"), None);
+        assert!(
+            smtp_idn_headers.find("X-First: 1\r\n").unwrap()
+                < smtp_idn_headers.find("X-Last: 2\r\n").unwrap()
         );
     }
 

@@ -682,10 +682,10 @@ async fn deliver_preserves_repeatable_custom_header_order_and_duplicates_in_mime
         .subject("Multi-value headers")
         .text_body("Hello")
         .header("X-Z-First", "1")
-        .header("Comments", "first note")
-        .header("X-Tag", "alpha")
-        .header("Comments", "second note")
-        .header("x-tag", "beta")
+        .header("X-Trace", "hop-1")
+        .header("X-Audit", "alpha")
+        .header("X-Trace", "hop-2")
+        .header("x-audit", "beta")
         .header("References", "<single-ref@example.com>")
         .header("List-Unsubscribe", "<mailto:unsub@example.com>");
 
@@ -705,10 +705,10 @@ async fn deliver_preserves_repeatable_custom_header_order_and_duplicates_in_mime
 
     let expected_block = concat!(
         "X-Z-First: 1\r\n",
-        "Comments: first note\r\n",
-        "X-Tag: alpha\r\n",
-        "Comments: second note\r\n",
-        "x-tag: beta\r\n",
+        "X-Trace: hop-1\r\n",
+        "X-Audit: alpha\r\n",
+        "X-Trace: hop-2\r\n",
+        "x-audit: beta\r\n",
         "References: <single-ref@example.com>\r\n",
         "List-Unsubscribe: <mailto:unsub@example.com>\r\n",
     );
@@ -740,6 +740,21 @@ async fn deliver_and_batch_reject_duplicate_single_occurrence_headers_before_htt
         valid_email()
             .header("List-Unsubscribe", "<mailto:unsub1@example.com>")
             .header("list-unsubscribe", "<https://example.com/unsub>"),
+        valid_email()
+            .header("Comments", "first")
+            .header("comments", "second"),
+        valid_email()
+            .header("Keywords", "one")
+            .header("KEYWORDS", "two"),
+        valid_email()
+            .header("List-Id", "<list1.example.com>")
+            .header("list-id", "<list2.example.com>"),
+        valid_email()
+            .header("Accept-Language", "en-US")
+            .header("accept-language", "fr-FR"),
+        valid_email()
+            .header("DKIM-Signature", "v=1; a=rsa-sha256; d=a.example")
+            .header("dkim-signature", "v=1; a=rsa-sha256; d=b.example"),
         valid_email()
             .header("Message-ID", "<1@example.com>")
             .header("message-id", "<2@example.com>"),

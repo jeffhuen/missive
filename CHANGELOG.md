@@ -20,14 +20,18 @@
   `AttachmentInfo.headers` in `missive::preview::core` to
   `Vec<(String, String)>`. `Email::header()` now appends headers in
   deterministic insertion order and preserves repeated header names (such as
-  `X-*`, `Received`, or `Comments`) instead of overwriting previous values.
-  Postmark, SocketLabs, Mailgun, and Amazon SES preserve insertion order and
-  repeatable headers (Amazon SES rejects duplicate single-occurrence headers
-  such as `References`, `List-Unsubscribe`, `From`, `To`, `Subject`, or
+  `X-*` or `Received`) instead of overwriting previous values. Postmark,
+  SocketLabs, Mailgun, and Amazon SES preserve insertion order and repeatable
+  headers (Amazon SES rejects duplicate AWS-restricted single-occurrence
+  headers such as `References`, `List-Unsubscribe`, `List-Id`, `Comments`,
+  `Keywords`, `Accept-Language`, `DKIM-Signature`, `From`, `To`, `Subject`, or
   `Message-ID` with `MailError::UnsupportedFeature`). JMAP emits RFC 8621
   section 4.1.3 `header:<name>` and `header:<name>:all` properties on
   `Email/set.create`, preserving per-name value order while cross-name
-  interleaving order is controlled by the JMAP server. Single-value providers
+  interleaving order is controlled by the JMAP server; JMAP rejects top-level
+  `Content-*` custom headers and custom headers that collide with emitted
+  structured `Email` fields (`from`, `to`, `subject`, `cc`, `bcc`, `replyTo`)
+  with `MailError::UnsupportedFeature` before delivery. Single-value providers
   (Resend, SendGrid, Brevo, Mailjet, Mailtrap, SMTP, Gmail) serialize unique
   headers in insertion order and reject ASCII case-insensitive duplicate header
   names with `MailError::UnsupportedFeature` before delivery.

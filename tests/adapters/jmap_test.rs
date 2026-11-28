@@ -1035,3 +1035,97 @@ async fn deliver_emits_rfc8621_header_properties_and_omits_forbidden_headers_arr
     assert!(draft.get("header:x-tag").is_none());
     assert!(draft.get("header:x-tag:all").is_none());
 }
+
+#[tokio::test]
+async fn deliver_and_batch_reject_content_and_colliding_structured_headers_before_http() {
+    use missive::PreparedEmail;
+
+    let server = MockServer::start().await;
+    let api_url = format!("{}/api", server.uri());
+
+    // Use a mailer WITHOUT a cached test_session so even session discovery
+    // must not fire on rejected headers.
+    let uncached_mailer = JmapMailer::new(&server.uri())
+        .credentials("user", "pass")
+        .build()
+        .unwrap();
+    let cached_mailer = JmapMailer::new(&server.uri())
+        .credentials("user", "pass")
+        .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
+        .build()
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_response()))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = valid_email();
+    let content_cases = [
+        valid_email().header("Content-Language", "en"),
+        valid_email().header("content-type", "text/plain"),
+        valid_email().header("Content-Transfer-Encoding", "8bit"),
+    ];
+    let collision_cases = [
+        valid_email()
+            .subject("subject")
+            .header("Subject", "override"),
+        valid_email().header("from", "other@example.com"),
+        valid_email().header("To", "other@example.com"),
+        valid_email()
+            .cc("cc@example.com")
+            .header("cc", "other@example.com"),
+        valid_email()
+            .bcc("bcc@example.com")
+            .header("Bcc", "other@example.com"),
+        valid_email()
+            .reply_to("reply@example.com")
+            .header("Reply-To", "other@example.com"),
+    ];
+
+    for (cases, expected_msg) in [
+        (&content_cases[..], "Content-*"),
+        (&collision_cases[..], "collides with structured"),
+    ] {
+        for bad in cases {
+            for mailer in [&uncached_mailer, &cached_mailer] {
+                let err = mailer
+                    .deliver(bad)
+                    .await
+                    .expect_err("forbidden JMAP custom header must fail before HTTP");
+                assert!(
+                    matches!(err, MailError::UnsupportedFeature(ref msg) if msg.contains(expected_msg)),
+                    "unexpected error: {err:?}"
+                );
+
+                let err_batch = mailer
+                    .deliver_many(&[valid.clone(), bad.clone()])
+                    .await
+                    .expect_err("forbidden JMAP custom header on email 2 must fail before HTTP");
+                assert!(
+                    matches!(err_batch, MailError::UnsupportedFeature(ref msg) if msg.contains(expected_msg)),
+                    "unexpected batch error: {err_batch:?}"
+                );
+
+                let prepared = vec![
+                    PreparedEmail::new(valid.clone()).unwrap(),
+                    PreparedEmail::new(bad.clone()).unwrap(),
+                ];
+                let err_prepared = mailer
+                    .deliver_many_prepared(&prepared)
+                    .await
+                    .expect_err("deliver_many_prepared must preflight email 2 before HTTP");
+                assert!(
+                    matches!(err_prepared, MailError::UnsupportedFeature(ref msg) if msg.contains(expected_msg)),
+                    "unexpected prepared batch error: {err_prepared:?}"
+                );
+            }
+        }
+    }
+}
