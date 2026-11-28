@@ -365,6 +365,10 @@ async fn local_mailer_and_preview_types_debug_omit_pii_secrets_nonces_and_raw_by
         .html_body("<p>Secret html body</p>")
         .header("X-Custom-Secret", "custom-header-secret-val")
         .provider_option("security_token", "aws-session-secret-token")
+        .provider_option(
+            "recipient_vars",
+            serde_json::json!({"recipient-vars-pii@example.com": {"name": "Alice Secret"}}),
+        )
         .attachment(Attachment::from_bytes("report.bin", payload.clone()));
     client.deliver(email).await.unwrap();
 
@@ -379,6 +383,8 @@ async fn local_mailer_and_preview_types_debug_omit_pii_secrets_nonces_and_raw_by
         "Secret html body",
         "custom-header-secret-val",
         "aws-session-secret-token",
+        "recipient-vars-pii@example.com",
+        "Alice Secret",
     ];
 
     let local_dbg = format!("{local:?}");
@@ -394,12 +400,33 @@ async fn local_mailer_and_preview_types_debug_omit_pii_secrets_nonces_and_raw_by
     assert!(item_dbg.contains("attachment_count: 1"), "{item_dbg}");
     assert_redacted(&item_dbg, &pii_sentinels);
 
+    // Individual ProviderOption entries returned by core::list_emails must also
+    // omit values (such as Mailgun recipient_vars containing recipient emails).
+    let recipient_vars_opt = items[0]
+        .provider_options
+        .iter()
+        .find(|opt| opt.key == "recipient_vars")
+        .expect("recipient_vars option should be present");
+    let recipient_vars_dbg = format!("{recipient_vars_opt:?}");
+    assert!(
+        recipient_vars_dbg.contains("key: \"recipient_vars\""),
+        "{recipient_vars_dbg}"
+    );
+    assert!(
+        recipient_vars_dbg.contains("value: \"[REDACTED]\""),
+        "{recipient_vars_dbg}"
+    );
+    assert_redacted(
+        &recipient_vars_dbg,
+        &["recipient-vars-pii@example.com", "Alice Secret"],
+    );
+
     let response = EmailListResponse { data: items };
     let response_dbg = format!("{response:?}");
     assert!(response_dbg.contains("EmailListResponse"), "{response_dbg}");
     assert_redacted(&response_dbg, &pii_sentinels);
 
-    // Direct construction of ProviderOption must still redact sensitive keys in Debug.
+    // Direct construction of ProviderOption must redact values for every key.
     let direct_sensitive_token = ProviderOption {
         key: "security_token".into(),
         value: "direct_secret_token_value".into(),
@@ -408,18 +435,20 @@ async fn local_mailer_and_preview_types_debug_omit_pii_secrets_nonces_and_raw_by
         key: "authorization".into(),
         value: "Bearer direct_auth_secret".into(),
     };
-    let direct_safe = ProviderOption {
+    let direct_tag = ProviderOption {
         key: "tag".into(),
-        value: "welcome".into(),
+        value: "tag_value_sentinel".into(),
     };
     let token_dbg = format!("{direct_sensitive_token:?}");
     let auth_dbg = format!("{direct_sensitive_auth:?}");
-    let safe_dbg = format!("{direct_safe:?}");
+    let tag_dbg = format!("{direct_tag:?}");
     assert!(token_dbg.contains("[REDACTED]"), "{token_dbg}");
     assert!(auth_dbg.contains("[REDACTED]"), "{auth_dbg}");
+    assert!(tag_dbg.contains("key: \"tag\""), "{tag_dbg}");
+    assert!(tag_dbg.contains("value: \"[REDACTED]\""), "{tag_dbg}");
     assert_redacted(&token_dbg, &["direct_secret_token_value"]);
     assert_redacted(&auth_dbg, &["direct_auth_secret"]);
-    assert!(safe_dbg.contains("welcome"), "{safe_dbg}");
+    assert_redacted(&tag_dbg, &["tag_value_sentinel"]);
 
     let id = &response.data[0].id;
     let attachment = core::get_attachment(&storage, id, 0).unwrap();

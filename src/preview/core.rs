@@ -95,14 +95,9 @@ pub struct ProviderOption {
 
 impl std::fmt::Debug for ProviderOption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let value = if is_sensitive_provider_option_key(&self.key) {
-            REDACTED_PROVIDER_OPTION
-        } else {
-            self.value.as_str()
-        };
         f.debug_struct("ProviderOption")
             .field("key", &self.key)
-            .field("value", &value)
+            .field("value", &REDACTED_PROVIDER_OPTION)
             .finish()
     }
 }
