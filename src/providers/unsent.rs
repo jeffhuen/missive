@@ -58,6 +58,18 @@ impl UnsentMailer {
             return Err(MailError::MissingField("to"));
         }
 
+        if !email.attachments.is_empty() {
+            return Err(MailError::UnsupportedFeature(
+                "Unsent does not support attachments".into(),
+            ));
+        }
+
+        if !email.headers.is_empty() {
+            return Err(MailError::UnsupportedFeature(
+                "Unsent does not support custom headers".into(),
+            ));
+        }
+
         let recipients = email.deduplicated_recipients();
 
         Ok(UnsentRequest {

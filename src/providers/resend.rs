@@ -259,15 +259,10 @@ impl ResendMailer {
         }
 
         // Add provider-specific options
-        if let Some(tags) = email.provider_options.get("tags") {
-            request.tags = serde_json::from_value(tags.clone()).ok();
-        }
-        if let Some(scheduled_at) = email.provider_options.get("scheduled_at") {
-            request.scheduled_at = scheduled_at.as_str().map(|s| s.to_string());
-        }
-        if let Some(template) = email.provider_options.get("template") {
-            request.template = Some(template.clone());
-        }
+        request.tags =
+            super::option_deser::<Vec<ResendTag>>(email, "tags", "array of {name, value} objects")?;
+        request.scheduled_at = super::option_str(email, "scheduled_at")?.map(str::to_owned);
+        request.template = super::option_object(email, "template")?.cloned();
 
         Ok(request)
     }
@@ -281,16 +276,15 @@ impl ResendMailer {
 impl Mailer for ResendMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
+        let idempotency_key = super::option_str(email, "idempotency_key")?;
         let request = self.build_request(email).await?;
 
         let url = format!("{}/emails", self.base_url);
         let mut req = self.client.post(&url).bearer_auth(&self.api_key);
 
         // Add idempotency key header if provided
-        if let Some(idempotency_key) = email.provider_options.get("idempotency_key") {
-            if let Some(key) = idempotency_key.as_str() {
-                req = req.header("Idempotency-Key", key);
-            }
+        if let Some(key) = idempotency_key {
+            req = req.header("Idempotency-Key", key);
         }
 
         let response = req.json(&request).send().await?;
@@ -344,9 +338,10 @@ impl Mailer for ResendMailer {
         // Validate batch restrictions
         self.validate_batch(emails)?;
 
-        // Build requests
+        // Build requests and validate provider option types on every batch email
         let mut requests = Vec::with_capacity(emails.len());
         for email in emails {
+            let _ = super::option_str(email, "idempotency_key")?;
             requests.push(self.build_request(email).await?);
         }
 
@@ -410,7 +405,7 @@ struct ResendRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     scheduled_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    template: Option<Value>,
+    template: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Debug, Serialize)]

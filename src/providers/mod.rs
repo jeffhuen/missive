@@ -297,6 +297,181 @@ fn unparseable_json_error(provider: &'static str, status_code: u16) -> crate::Ma
     )
 }
 
+#[cfg(any(
+    feature = "amazon_ses",
+    feature = "brevo",
+    all(
+        feature = "mailgun",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ),
+    feature = "mailjet",
+    feature = "mailtrap",
+    feature = "postmark",
+    feature = "resend",
+    feature = "sendgrid",
+    feature = "socketlabs",
+    test
+))]
+fn invalid_provider_option(key: &str, expected: &str) -> crate::MailError {
+    crate::MailError::BuildError(format!(
+        "invalid provider option `{key}`: expected {expected}"
+    ))
+}
+
+#[cfg(any(
+    feature = "amazon_ses",
+    feature = "brevo",
+    all(
+        feature = "mailgun",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ),
+    feature = "mailjet",
+    feature = "mailtrap",
+    feature = "postmark",
+    feature = "resend",
+    feature = "sendgrid",
+    feature = "socketlabs",
+    test
+))]
+fn option_str<'a>(email: &'a crate::Email, key: &str) -> Result<Option<&'a str>, crate::MailError> {
+    match email.provider_options.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(invalid_provider_option(key, "string")),
+    }
+}
+
+#[cfg(any(feature = "mailjet", feature = "postmark", test))]
+fn option_bool(email: &crate::Email, key: &str) -> Result<Option<bool>, crate::MailError> {
+    match email.provider_options.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid_provider_option(key, "boolean")),
+    }
+}
+
+#[cfg(any(
+    feature = "brevo",
+    feature = "mailjet",
+    feature = "postmark",
+    feature = "sendgrid",
+    test
+))]
+fn option_i64(email: &crate::Email, key: &str) -> Result<Option<i64>, crate::MailError> {
+    match email.provider_options.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| invalid_provider_option(key, "integer")),
+    }
+}
+
+#[cfg(any(
+    feature = "brevo",
+    all(
+        feature = "mailgun",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ),
+    feature = "mailjet",
+    feature = "mailtrap",
+    feature = "postmark",
+    feature = "resend",
+    feature = "sendgrid",
+    feature = "socketlabs",
+    test
+))]
+fn option_object<'a>(
+    email: &'a crate::Email,
+    key: &str,
+) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, crate::MailError> {
+    match email.provider_options.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::Object(map)) => Ok(Some(map)),
+        Some(_) => Err(invalid_provider_option(key, "JSON object")),
+    }
+}
+
+#[cfg(any(
+    feature = "brevo",
+    all(
+        feature = "mailgun",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ),
+    feature = "sendgrid",
+    test
+))]
+fn option_string_list(
+    email: &crate::Email,
+    key: &str,
+) -> Result<Option<Vec<String>>, crate::MailError> {
+    match email.provider_options.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let serde_json::Value::String(value) = item else {
+                    return Err(invalid_provider_option(key, "array of strings"));
+                };
+                values.push(value.clone());
+            }
+            Ok(Some(values))
+        }
+        Some(_) => Err(invalid_provider_option(key, "array of strings")),
+    }
+}
+
+#[cfg(any(feature = "amazon_ses", feature = "resend", test))]
+fn option_deser<T: serde::de::DeserializeOwned>(
+    email: &crate::Email,
+    key: &str,
+    expected: &str,
+) -> Result<Option<T>, crate::MailError> {
+    match email.provider_options.get(key) {
+        None => Ok(None),
+        Some(value) => T::deserialize(value)
+            .map(Some)
+            .map_err(|_| invalid_provider_option(key, expected)),
+    }
+}
+
+#[cfg(any(
+    all(
+        feature = "mailgun",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ),
+    feature = "mailtrap",
+    test
+))]
+fn encode_url_path_segment(segment: &str, label: &str) -> Result<String, crate::MailError> {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\' | '?' | '#'))
+    {
+        return Err(crate::MailError::Configuration(format!(
+            "{label} must be a valid URL path segment"
+        )));
+    }
+
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX_UPPER[(byte >> 4) as usize] as char);
+            encoded.push(HEX_UPPER[(byte & 0x0F) as usize] as char);
+        }
+    }
+
+    Ok(encoded)
+}
+
 #[cfg(all(test, feature = "_http"))]
 mod tests {
     use super::{
@@ -604,6 +779,188 @@ mod tests {
         );
         assert!(!format!("{err}").contains(sensitive));
         assert!(!format!("{err:?}").contains(sensitive));
+    }
+}
+
+#[cfg(test)]
+mod option_and_path_tests {
+    use serde::Deserialize;
+    use serde_json::json;
+
+    use super::{
+        encode_url_path_segment, option_bool, option_deser, option_i64, option_object, option_str,
+        option_string_list,
+    };
+    use crate::{Email, MailError};
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    struct TestTag {
+        name: String,
+        value: String,
+    }
+
+    #[test]
+    fn option_helpers_extract_valid_values_and_return_none_when_absent() {
+        let empty = Email::new();
+        assert_eq!(option_str(&empty, "k").unwrap(), None);
+        assert_eq!(option_bool(&empty, "k").unwrap(), None);
+        assert_eq!(option_i64(&empty, "k").unwrap(), None);
+        assert_eq!(option_object(&empty, "k").unwrap(), None);
+        assert_eq!(option_string_list(&empty, "k").unwrap(), None);
+        assert_eq!(
+            option_deser::<Vec<TestTag>>(&empty, "k", "array of tags").unwrap(),
+            None
+        );
+
+        let email = Email::new()
+            .provider_option("str", "hello")
+            .provider_option("bool", true)
+            .provider_option("int", -42)
+            .provider_option("obj", json!({"a": 1}))
+            .provider_option("list", json!(["one", "two"]))
+            .provider_option("tags", json!([{"name": "env", "value": "prod"}]));
+
+        assert_eq!(option_str(&email, "str").unwrap(), Some("hello"));
+        assert_eq!(option_bool(&email, "bool").unwrap(), Some(true));
+        assert_eq!(option_i64(&email, "int").unwrap(), Some(-42));
+        assert_eq!(
+            option_object(&email, "obj")
+                .unwrap()
+                .and_then(|map| map.get("a")),
+            Some(&json!(1))
+        );
+        assert_eq!(
+            option_string_list(&email, "list").unwrap(),
+            Some(vec!["one".to_string(), "two".to_string()])
+        );
+        assert_eq!(
+            option_deser::<Vec<TestTag>>(&email, "tags", "array of tags").unwrap(),
+            Some(vec![TestTag {
+                name: "env".to_string(),
+                value: "prod".to_string(),
+            }])
+        );
+    }
+
+    #[test]
+    fn option_helpers_reject_wrong_types_and_null_without_echoing_values() {
+        let sensitive = "secret-pii-value@example.com";
+
+        for bad in [json!(null), json!(123), json!(true), json!([sensitive])] {
+            let email = Email::new().provider_option("opt", bad);
+            let err = option_str(&email, "opt").unwrap_err();
+            assert!(matches!(err, MailError::BuildError(_)));
+            assert!(err.to_string().contains("`opt`"));
+            assert!(!err.to_string().contains(sensitive));
+        }
+
+        for bad in [json!(null), json!(sensitive), json!(1), json!({})] {
+            let email = Email::new().provider_option("flag", bad);
+            let err = option_bool(&email, "flag").unwrap_err();
+            assert!(matches!(err, MailError::BuildError(_)));
+            assert!(err.to_string().contains("`flag`"));
+            assert!(!err.to_string().contains(sensitive));
+        }
+
+        for bad in [
+            json!(null),
+            json!(sensitive),
+            json!(1.5),
+            json!(true),
+            json!(u64::MAX),
+        ] {
+            let email = Email::new().provider_option("num", bad);
+            let err = option_i64(&email, "num").unwrap_err();
+            assert!(matches!(err, MailError::BuildError(_)));
+            assert!(err.to_string().contains("`num`"));
+            assert!(!err.to_string().contains(sensitive));
+        }
+
+        for bad in [json!(null), json!(sensitive), json!(42), json!([sensitive])] {
+            let email = Email::new().provider_option("map", bad);
+            let err = option_object(&email, "map").unwrap_err();
+            assert!(matches!(err, MailError::BuildError(_)));
+            assert!(err.to_string().contains("`map`"));
+            assert!(!err.to_string().contains(sensitive));
+        }
+
+        for bad in [
+            json!(null),
+            json!(sensitive),
+            json!({"a": sensitive}),
+            json!(["ok", 42]),
+            json!([sensitive, null]),
+        ] {
+            let email = Email::new().provider_option("tags", bad);
+            let err = option_string_list(&email, "tags").unwrap_err();
+            assert!(matches!(err, MailError::BuildError(_)));
+            assert!(err.to_string().contains("`tags`"));
+            assert!(!err.to_string().contains(sensitive));
+        }
+
+        for bad in [
+            json!(null),
+            json!(sensitive),
+            json!([{"name": sensitive}]),
+            json!([{"name": sensitive, "value": 123}]),
+        ] {
+            let email = Email::new().provider_option("structured", bad);
+            let err = option_deser::<Vec<TestTag>>(
+                &email,
+                "structured",
+                "array of {name, value} objects",
+            )
+            .unwrap_err();
+            assert!(matches!(err, MailError::BuildError(_)));
+            assert!(err.to_string().contains("`structured`"));
+            assert!(!err.to_string().contains(sensitive));
+            assert!(!format!("{err:?}").contains(sensitive));
+        }
+    }
+
+    #[test]
+    fn encode_url_path_segment_encodes_non_unreserved_and_rejects_unsafe_segments() {
+        assert_eq!(
+            encode_url_path_segment("mg.sub-domain_1~test.example.com", "domain").unwrap(),
+            "mg.sub-domain_1~test.example.com"
+        );
+        assert_eq!(
+            encode_url_path_segment("inbox+1@test:2%2f", "inbox").unwrap(),
+            "inbox%2B1%40test%3A2%252f"
+        );
+        assert_eq!(
+            encode_url_path_segment("café", "domain").unwrap(),
+            "caf%C3%A9"
+        );
+
+        let sensitive_bad = "../secret-tenant?token=abc#frag";
+        for invalid in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "a?x=1",
+            "a#frag",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a\r\nb",
+            "a\x00b",
+            "a\x7fb",
+            sensitive_bad,
+        ] {
+            let err = encode_url_path_segment(invalid, "test segment").unwrap_err();
+            assert!(
+                matches!(err, MailError::Configuration(_)),
+                "expected Configuration error for {invalid:?}, got {err:?}"
+            );
+            assert!(err.to_string().contains("test segment"));
+            assert!(!err.to_string().contains("secret-tenant"));
+            assert!(!err.to_string().contains("token=abc"));
+        }
     }
 }
 

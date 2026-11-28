@@ -1080,3 +1080,202 @@ fn provider_name_returns_mailjet() {
     let mailer = MailjetMailer::new("public_key", "private_key");
     assert_eq!(mailer.provider_name(), "mailjet");
 }
+
+// ============================================================================
+// Typed Provider Options Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_with_object_event_payload_serializes_to_json_string() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    let email = valid_email()
+        .text_body("Hello")
+        .provider_option("event_payload", json!({"order_id": 42}));
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .and(body_json(json!({
+            "Messages": [
+                {
+                    "From": {"Email": "sender@example.com", "Name": ""},
+                    "To": [{"Email": "receiver@example.com", "Name": ""}],
+                    "Subject": "Hello, world!",
+                    "TextPart": "Hello",
+                    "EventPayload": "{\"order_id\":42}"
+                }
+            ]
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+}
+
+#[tokio::test]
+async fn deliver_rejects_mistyped_provider_options_before_http() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+    let sensitive = "secret-option-pii@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cases = [
+        ("template_id", json!(sensitive)),
+        ("template_id", json!(null)),
+        ("template_error_deliver", json!(sensitive)),
+        ("template_error_deliver", json!(null)),
+        ("template_error_reporting", json!(123)),
+        ("template_error_reporting", json!(null)),
+        ("variables", json!(sensitive)),
+        ("variables", json!(null)),
+        ("custom_id", json!(123)),
+        ("custom_id", json!(null)),
+        ("event_payload", json!(123)),
+        ("event_payload", json!([sensitive])),
+        ("event_payload", json!(true)),
+        ("event_payload", json!(null)),
+        ("track_opens", json!(sensitive)),
+        ("track_opens", json!(null)),
+        ("track_clicks", json!(1)),
+        ("track_clicks", json!(null)),
+        ("url_tags", json!(123)),
+        ("url_tags", json!(null)),
+    ];
+
+    for (key, bad_value) in cases {
+        let email = valid_email().provider_option(key, bad_value);
+        let err = mailer
+            .deliver(&email)
+            .await
+            .expect_err("mistyped provider option must fail before HTTP");
+        assert!(
+            matches!(err, MailError::BuildError(_)),
+            "expected BuildError for `{key}`, got {err:?}"
+        );
+        assert!(err.to_string().contains(key));
+        assert!(!err.to_string().contains(sensitive));
+        assert!(!format!("{err:?}").contains(sensitive));
+    }
+}
+
+// ============================================================================
+// Duplicate-Recipient Delivery Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_deduplicates_recipients_with_to_cc_bcc_precedence() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    let email = Email::new()
+        .from("sender@example.com")
+        .to(("Steve Primary", "steve@Example.COM"))
+        .to("steve@example.com")
+        .to("Steve@example.com")
+        .to("user@例え.jp")
+        .cc("steve@EXAMPLE.com")
+        .cc(("Bruce CC", "bruce@example.com"))
+        .cc("bruce@Example.COM")
+        .bcc("steve@example.com")
+        .bcc("bruce@EXAMPLE.com")
+        .bcc("user@xn--r8jz45g.jp")
+        .bcc("natasha@example.com")
+        .subject("Hello, world!")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .and(body_json(json!({
+            "Messages": [
+                {
+                    "From": {"Email": "sender@example.com", "Name": ""},
+                    "To": [
+                        {"Email": "steve@example.com", "Name": "Steve Primary"},
+                        {"Email": "Steve@example.com", "Name": ""},
+                        {"Email": "user@xn--r8jz45g.jp", "Name": ""}
+                    ],
+                    "Cc": [
+                        {"Email": "bruce@example.com", "Name": "Bruce CC"}
+                    ],
+                    "Bcc": [
+                        {"Email": "natasha@example.com", "Name": ""}
+                    ],
+                    "Subject": "Hello, world!",
+                    "TextPart": "Hello"
+                }
+            ]
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+}
+
+#[tokio::test]
+async fn deliver_many_deduplicates_recipients_and_omits_empty_cc_bcc() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("sender@example.com")
+        .to("steve@example.com")
+        .cc("steve@Example.COM")
+        .bcc("steve@EXAMPLE.com")
+        .subject("Batch 1")
+        .text_body("Hi 1");
+
+    let email2 = Email::new()
+        .from("sender@example.com")
+        .to("user@例え.jp")
+        .to("Alice@example.com")
+        .cc("alice@example.com")
+        .bcc("user@xn--r8jz45g.jp")
+        .subject("Batch 2")
+        .text_body("Hi 2");
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .and(body_json(json!({
+            "Messages": [
+                {
+                    "From": {"Email": "sender@example.com", "Name": ""},
+                    "To": [{"Email": "steve@example.com", "Name": ""}],
+                    "Subject": "Batch 1",
+                    "TextPart": "Hi 1"
+                },
+                {
+                    "From": {"Email": "sender@example.com", "Name": ""},
+                    "To": [
+                        {"Email": "user@xn--r8jz45g.jp", "Name": ""},
+                        {"Email": "Alice@example.com", "Name": ""}
+                    ],
+                    "Cc": [{"Email": "alice@example.com", "Name": ""}],
+                    "Subject": "Batch 2",
+                    "TextPart": "Hi 2"
+                }
+            ]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Messages": [
+                {"Status": "success", "To": [{"MessageID": 1001}]},
+                {"Status": "success", "To": [{"MessageID": 1002}]}
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let results = mailer.deliver_many(&[email1, email2]).await.unwrap();
+    assert_eq!(results.len(), 2);
+}

@@ -3,7 +3,7 @@
 //! Unsent is a simple email API similar to Resend.
 
 use missive::providers::UnsentMailer;
-use missive::{Email, Mailer};
+use missive::{Attachment, Email, MailError, Mailer};
 use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -363,4 +363,56 @@ async fn deliver_deduplicates_recipients_with_to_cc_bcc_precedence() {
 
     let result = mailer.deliver(&email).await;
     assert!(result.is_ok());
+}
+
+// ============================================================================
+// Unsupported Feature Rejection Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_rejects_attachments_with_unsupported_feature_before_http() {
+    let server = MockServer::start().await;
+    let mailer = UnsentMailer::new("unsent_123456789").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let email = valid_email().attachment(Attachment::from_bytes("report.txt", b"hello".to_vec()));
+    let err = mailer
+        .deliver(&email)
+        .await
+        .expect_err("attachments must be rejected with UnsupportedFeature");
+    assert!(
+        matches!(err, MailError::UnsupportedFeature(_)),
+        "expected UnsupportedFeature, got {err:?}"
+    );
+    assert!(err.to_string().contains("attachments"));
+}
+
+#[tokio::test]
+async fn deliver_rejects_custom_headers_with_unsupported_feature_before_http() {
+    let server = MockServer::start().await;
+    let mailer = UnsentMailer::new("unsent_123456789").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let email = valid_email().header("X-Custom-Header", "value");
+    let err = mailer
+        .deliver(&email)
+        .await
+        .expect_err("custom headers must be rejected with UnsupportedFeature");
+    assert!(
+        matches!(err, MailError::UnsupportedFeature(_)),
+        "expected UnsupportedFeature, got {err:?}"
+    );
+    assert!(err.to_string().contains("headers"));
 }

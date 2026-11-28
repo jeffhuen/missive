@@ -116,11 +116,13 @@ impl PostmarkMailer {
             return Err(MailError::MissingField("to"));
         }
 
+        let recipients = email.deduplicated_recipients();
+
         let mut request = PostmarkRequest {
             from: from.formatted_rfc5322_ascii()?,
-            to: email
+            to: recipients
                 .to
-                .iter()
+                .into_iter()
                 .map(|a| a.formatted_rfc5322_ascii())
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", "),
@@ -131,25 +133,25 @@ impl PostmarkMailer {
             },
             html_body: email.html_body.clone(),
             text_body: email.text_body.clone(),
-            cc: if email.cc.is_empty() {
+            cc: if recipients.cc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .cc
-                        .iter()
+                        .into_iter()
                         .map(|a| a.formatted_rfc5322_ascii())
                         .collect::<Result<Vec<_>, _>>()?
                         .join(", "),
                 )
             },
-            bcc: if email.bcc.is_empty() {
+            bcc: if recipients.bcc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .bcc
-                        .iter()
+                        .into_iter()
                         .map(|a| a.formatted_rfc5322_ascii())
                         .collect::<Result<Vec<_>, _>>()?
                         .join(", "),
@@ -208,35 +210,17 @@ impl PostmarkMailer {
         }
 
         // Provider-specific options
-        if let Some(tag) = email.provider_options.get("tag") {
-            request.tag = tag.as_str().map(|s| s.to_string());
-        }
-        if let Some(track_opens) = email.provider_options.get("track_opens") {
-            request.track_opens = track_opens.as_bool();
-        }
-        if let Some(track_links) = email.provider_options.get("track_links") {
-            request.track_links = track_links.as_str().map(|s| s.to_string());
-        }
-        if let Some(message_stream) = email.provider_options.get("message_stream") {
-            request.message_stream = message_stream.as_str().map(|s| s.to_string());
-        }
-        if let Some(metadata) = email.provider_options.get("metadata") {
-            request.metadata = Some(metadata.clone());
-        }
-        if let Some(inline_css) = email.provider_options.get("inline_css") {
-            request.inline_css = inline_css.as_bool();
-        }
+        request.tag = super::option_str(email, "tag")?.map(str::to_owned);
+        request.track_opens = super::option_bool(email, "track_opens")?;
+        request.track_links = super::option_str(email, "track_links")?.map(str::to_owned);
+        request.message_stream = super::option_str(email, "message_stream")?.map(str::to_owned);
+        request.metadata = super::option_object(email, "metadata")?.cloned();
+        request.inline_css = super::option_bool(email, "inline_css")?;
 
         // Template options
-        if let Some(template_id) = email.provider_options.get("template_id") {
-            request.template_id = template_id.as_i64();
-        }
-        if let Some(template_alias) = email.provider_options.get("template_alias") {
-            request.template_alias = template_alias.as_str().map(|s| s.to_string());
-        }
-        if let Some(template_model) = email.provider_options.get("template_model") {
-            request.template_model = Some(template_model.clone());
-        }
+        request.template_id = super::option_i64(email, "template_id")?;
+        request.template_alias = super::option_str(email, "template_alias")?.map(str::to_owned);
+        request.template_model = super::option_object(email, "template_model")?.cloned();
 
         Ok(request)
     }
@@ -464,7 +448,7 @@ struct PostmarkRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     message_stream: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    metadata: Option<Value>,
+    metadata: Option<serde_json::Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inline_css: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -472,7 +456,7 @@ struct PostmarkRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     template_alias: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    template_model: Option<Value>,
+    template_model: Option<serde_json::Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     headers: Option<Vec<PostmarkHeader>>,
     #[serde(skip_serializing_if = "Option::is_none")]

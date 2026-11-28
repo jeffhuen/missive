@@ -589,3 +589,49 @@ async fn deliver_deduplicates_idn_and_preserves_distinct_local_part_case_in_dest
     assert!(mime.contains("Cc: alice@example.com\r\n"));
     assert!(!mime.contains("Bcc:"));
 }
+
+// ============================================================================
+// Typed Provider Options Validation Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_rejects_mistyped_provider_options_before_http() {
+    use missive::MailError;
+
+    let server = MockServer::start().await;
+    let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+    let sensitive = "secret-option-pii@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cases = [
+        ("configuration_set_name", json!(123)),
+        ("configuration_set_name", json!(null)),
+        ("tags", json!(sensitive)),
+        ("tags", json!(null)),
+        ("tags", json!([{"name": sensitive}])),
+        ("tags", json!([{"name": "env", "value": 123}])),
+        ("security_token", json!(456)),
+        ("security_token", json!(null)),
+    ];
+
+    for (key, bad_value) in cases {
+        let email = valid_email().provider_option(key, bad_value);
+        let err = mailer
+            .deliver(&email)
+            .await
+            .expect_err("mistyped provider option must fail before HTTP");
+        assert!(
+            matches!(err, MailError::BuildError(_)),
+            "expected BuildError for `{key}`, got {err:?}"
+        );
+        assert!(err.to_string().contains(key));
+        assert!(!err.to_string().contains(sensitive));
+        assert!(!format!("{err:?}").contains(sensitive));
+    }
+}

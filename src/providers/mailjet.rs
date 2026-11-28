@@ -101,14 +101,16 @@ impl MailjetMailer {
             return Err(MailError::MissingField("to"));
         }
 
+        let recipients = email.deduplicated_recipients();
+
         let mut message = MailjetMessage {
             from: MailjetAddress {
                 email: from.to_ascii()?,
                 name: from.name.clone().unwrap_or_default(),
             },
-            to: email
+            to: recipients
                 .to
-                .iter()
+                .into_iter()
                 .map(|a| {
                     Ok(MailjetAddress {
                         email: a.to_ascii()?,
@@ -116,13 +118,13 @@ impl MailjetMailer {
                     })
                 })
                 .collect::<Result<_, MailError>>()?,
-            cc: if email.cc.is_empty() {
+            cc: if recipients.cc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .cc
-                        .iter()
+                        .into_iter()
                         .map(|a| {
                             Ok(MailjetAddress {
                                 email: a.to_ascii()?,
@@ -132,13 +134,13 @@ impl MailjetMailer {
                         .collect::<Result<_, MailError>>()?,
                 )
             },
-            bcc: if email.bcc.is_empty() {
+            bcc: if recipients.bcc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .bcc
-                        .iter()
+                        .into_iter()
                         .map(|a| {
                             Ok(MailjetAddress {
                                 email: a.to_ascii()?,
@@ -212,53 +214,45 @@ impl MailjetMailer {
         }
 
         // Provider-specific options
-        if let Some(template_id) = email.provider_options.get("template_id") {
-            message.template_id = template_id.as_i64();
+        let template_id = super::option_i64(email, "template_id")?;
+        let template_error_deliver = super::option_bool(email, "template_error_deliver")?;
+        let template_error_reporting = super::option_str(email, "template_error_reporting")?;
+
+        if let Some(template_id) = template_id {
+            message.template_id = Some(template_id);
             message.template_language = Some(true);
+            message.template_error_deliver = template_error_deliver;
 
-            // Template error handling
-            if let Some(deliver) = email.provider_options.get("template_error_deliver") {
-                message.template_error_deliver = deliver.as_bool();
+            if let Some(email_str) = template_error_reporting {
+                message.template_error_reporting = Some(MailjetAddress {
+                    email: email_str.to_string(),
+                    name: String::new(),
+                });
             }
+        }
 
-            if let Some(reporting) = email.provider_options.get("template_error_reporting") {
-                if let Some(email_str) = reporting.as_str() {
-                    message.template_error_reporting = Some(MailjetAddress {
-                        email: email_str.to_string(),
-                        name: String::new(),
-                    });
+        message.variables = super::option_object(email, "variables")?.cloned();
+        message.custom_id = super::option_str(email, "custom_id")?.map(str::to_owned);
+
+        if let Some(event_payload) = email.provider_options.get("event_payload") {
+            match event_payload {
+                Value::String(s) => message.event_payload = Some(s.clone()),
+                Value::Object(_) => {
+                    // Serialize map to JSON string
+                    message.event_payload = Some(serde_json::to_string(event_payload)?);
+                }
+                _ => {
+                    return Err(super::invalid_provider_option(
+                        "event_payload",
+                        "string or JSON object",
+                    ));
                 }
             }
         }
 
-        if let Some(variables) = email.provider_options.get("variables") {
-            message.variables = Some(variables.clone());
-        }
-
-        if let Some(custom_id) = email.provider_options.get("custom_id") {
-            message.custom_id = custom_id.as_str().map(|s| s.to_string());
-        }
-
-        if let Some(event_payload) = email.provider_options.get("event_payload") {
-            if let Some(s) = event_payload.as_str() {
-                message.event_payload = Some(s.to_string());
-            } else {
-                // Serialize map to JSON string
-                message.event_payload = Some(serde_json::to_string(event_payload)?);
-            }
-        }
-
-        if let Some(track_opens) = email.provider_options.get("track_opens") {
-            message.track_opens = track_opens.as_bool();
-        }
-
-        if let Some(track_clicks) = email.provider_options.get("track_clicks") {
-            message.track_clicks = track_clicks.as_bool();
-        }
-
-        if let Some(url_tags) = email.provider_options.get("url_tags") {
-            message.url_tags = url_tags.as_str().map(ToOwned::to_owned);
-        }
+        message.track_opens = super::option_bool(email, "track_opens")?;
+        message.track_clicks = super::option_bool(email, "track_clicks")?;
+        message.url_tags = super::option_str(email, "url_tags")?.map(str::to_owned);
 
         Ok(message)
     }
@@ -613,7 +607,7 @@ struct MailjetMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     template_error_reporting: Option<MailjetAddress>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    variables: Option<Value>,
+    variables: Option<serde_json::Map<String, Value>>,
     #[serde(rename = "CustomID", skip_serializing_if = "Option::is_none")]
     custom_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

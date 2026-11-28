@@ -458,3 +458,99 @@ async fn deliver_deduplicates_recipients_in_multipart_form_with_precedence() {
     assert!(body.contains("name=\"cc\"\r\n\r\nbruce@example.com\r\n"));
     assert!(!body.contains("name=\"bcc\""));
 }
+
+// ============================================================================
+// Typed Provider Options & URL Path Encoding Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_rejects_mistyped_provider_options_before_http() {
+    use missive::MailError;
+
+    let server = MockServer::start().await;
+    let mailer = MailgunMailer::new("fake-api-key", "avengers.com").base_url(server.uri());
+    let sensitive = "secret-option-pii@example.com";
+
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cases = [
+        ("custom_vars", json!(sensitive)),
+        ("custom_vars", json!(null)),
+        ("recipient_vars", json!(["bad"])),
+        ("recipient_vars", json!(null)),
+        ("sending_options", json!(sensitive)),
+        ("sending_options", json!(null)),
+        ("tags", json!(sensitive)),
+        ("tags", json!(["ok", 42])),
+        ("tags", json!(null)),
+        ("template_name", json!(123)),
+        ("template_name", json!(null)),
+        ("template_options", json!(sensitive)),
+        ("template_options", json!(null)),
+    ];
+
+    for (key, bad_value) in cases {
+        let email = valid_email().provider_option(key, bad_value);
+        let err = mailer
+            .deliver(&email)
+            .await
+            .expect_err("mistyped provider option must fail before HTTP");
+        assert!(
+            matches!(err, MailError::BuildError(_)),
+            "expected BuildError for `{key}`, got {err:?}"
+        );
+        assert!(err.to_string().contains(key));
+        assert!(!err.to_string().contains(sensitive));
+        assert!(!format!("{err:?}").contains(sensitive));
+    }
+}
+
+#[tokio::test]
+async fn deliver_rejects_invalid_domain_path_segments_before_http() {
+    use missive::MailError;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    for invalid_domain in [
+        "", "   ", ".", "..", "../evil", "a/b", "a\\b", "a?x=1", "a#frag", "a b", "a\nb", "a\x00b",
+        "a\x7fb",
+    ] {
+        let mailer = MailgunMailer::new("fake-api-key", invalid_domain).base_url(server.uri());
+        let err = mailer
+            .deliver(&valid_email())
+            .await
+            .expect_err("invalid domain path segment must fail before HTTP");
+        assert!(
+            matches!(err, MailError::Configuration(_)),
+            "expected Configuration error for {invalid_domain:?}, got {err:?}"
+        );
+        assert!(!err.to_string().contains("evil"));
+        assert!(!err.to_string().contains("frag"));
+    }
+}
+
+#[tokio::test]
+async fn deliver_percent_encodes_domain_segment_and_trims_trailing_slash() {
+    let server = MockServer::start().await;
+    let mailer = MailgunMailer::new("fake-api-key", "mg+test@1.avengers.com")
+        .base_url(format!("{}/", server.uri()));
+
+    Mock::given(method("POST"))
+        .and(path("/mg%2Btest%401.avengers.com/messages"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = mailer.deliver(&valid_email()).await;
+    assert!(result.is_ok(), "expected Ok, got: {result:?}");
+}

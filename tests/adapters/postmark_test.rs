@@ -5,7 +5,7 @@
 use missive::providers::PostmarkMailer;
 use missive::{Email, MailError, Mailer};
 use serde_json::json;
-use wiremock::matchers::{body_string_contains, header, method, path};
+use wiremock::matchers::{body_json, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // ============================================================================
@@ -1097,4 +1097,174 @@ async fn deliver_with_502_html_and_oversized_response_is_bounded_and_redacted() 
 fn provider_name_returns_postmark() {
     let mailer = PostmarkMailer::new("jarvis");
     assert_eq!(mailer.provider_name(), "postmark");
+}
+
+// ============================================================================
+// Typed Provider Options Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_and_batch_reject_mistyped_provider_options_before_http() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+    let sensitive = "secret-option-pii@example.com";
+
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cases = [
+        ("message_stream", json!(123)),
+        ("message_stream", json!(null)),
+        ("tag", json!(123)),
+        ("tag", json!(null)),
+        ("track_opens", json!(sensitive)),
+        ("track_opens", json!(null)),
+        ("track_links", json!(true)),
+        ("track_links", json!(null)),
+        ("metadata", json!(sensitive)),
+        ("metadata", json!(["bad"])),
+        ("metadata", json!(null)),
+        ("inline_css", json!(sensitive)),
+        ("inline_css", json!(null)),
+        ("template_id", json!(sensitive)),
+        ("template_id", json!(null)),
+        ("template_alias", json!(123)),
+        ("template_alias", json!(null)),
+        ("template_model", json!(sensitive)),
+        ("template_model", json!(null)),
+    ];
+
+    for (key, bad_value) in cases {
+        let email = valid_email().provider_option(key, bad_value.clone());
+        let err = mailer
+            .deliver(&email)
+            .await
+            .expect_err("mistyped provider option must fail before HTTP");
+        assert!(
+            matches!(err, MailError::BuildError(_)),
+            "expected BuildError for `{key}`, got {err:?}"
+        );
+        assert!(err.to_string().contains(key));
+        assert!(!err.to_string().contains(sensitive));
+        assert!(!format!("{err:?}").contains(sensitive));
+
+        let batch_err = mailer
+            .deliver_many(&[valid_email(), email])
+            .await
+            .expect_err("mistyped provider option in batch must fail before HTTP");
+        assert!(
+            matches!(batch_err, MailError::BuildError(_)),
+            "expected batch BuildError for `{key}`, got {batch_err:?}"
+        );
+        assert!(batch_err.to_string().contains(key));
+    }
+}
+
+// ============================================================================
+// Duplicate-Recipient Delivery Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_deduplicates_recipients_with_to_cc_bcc_precedence() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+
+    let email = Email::new()
+        .from("steve.rogers@example.com")
+        .to(("Tony Primary", "tony@Example.COM"))
+        .to("tony@example.com")
+        .to("Tony@example.com")
+        .to("user@例え.jp")
+        .cc("tony@EXAMPLE.com")
+        .cc(("Bruce CC", "bruce@example.com"))
+        .cc("bruce@Example.COM")
+        .bcc("tony@example.com")
+        .bcc("bruce@EXAMPLE.com")
+        .bcc("user@xn--r8jz45g.jp")
+        .bcc("natasha@example.com")
+        .subject("Hello, Avengers!")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .and(body_json(json!({
+            "From": "steve.rogers@example.com",
+            "To": "\"Tony Primary\" <tony@example.com>, Tony@example.com, user@xn--r8jz45g.jp",
+            "Cc": "\"Bruce CC\" <bruce@example.com>",
+            "Bcc": "natasha@example.com",
+            "Subject": "Hello, Avengers!",
+            "TextBody": "Hello"
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+}
+
+#[tokio::test]
+async fn deliver_many_deduplicates_recipients_and_omits_empty_cc_bcc() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony@example.com")
+        .cc("tony@Example.COM")
+        .bcc("tony@EXAMPLE.com")
+        .subject("Batch 1")
+        .text_body("Hi 1");
+
+    let email2 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("user@例え.jp")
+        .to("Alice@example.com")
+        .cc("alice@example.com")
+        .bcc("user@xn--r8jz45g.jp")
+        .subject("Batch 2")
+        .text_body("Hi 2");
+
+    Mock::given(method("POST"))
+        .and(path("/email/batch"))
+        .and(body_json(json!([
+            {
+                "From": "steve.rogers@example.com",
+                "To": "tony@example.com",
+                "Subject": "Batch 1",
+                "TextBody": "Hi 1"
+            },
+            {
+                "From": "steve.rogers@example.com",
+                "To": "user@xn--r8jz45g.jp, Alice@example.com",
+                "Cc": "alice@example.com",
+                "Subject": "Batch 2",
+                "TextBody": "Hi 2"
+            }
+        ])))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "ErrorCode": 0,
+                "Message": "OK",
+                "MessageID": "msg-1",
+                "SubmittedAt": "2010-11-26T12:01:05Z",
+                "To": "tony@example.com"
+            },
+            {
+                "ErrorCode": 0,
+                "Message": "OK",
+                "MessageID": "msg-2",
+                "SubmittedAt": "2010-11-26T12:01:05Z",
+                "To": "user@xn--r8jz45g.jp"
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let results = mailer.deliver_many(&[email1, email2]).await.unwrap();
+    assert_eq!(results.len(), 2);
 }

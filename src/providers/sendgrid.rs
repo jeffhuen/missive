@@ -127,8 +127,14 @@ impl SendGridMailer {
         // was passed directly to deliver_prepared.
         let personalizations =
             if let Some(cached) = email.provider_state::<Vec<SendGridPersonalization>>() {
+                let _ = super::option_object(email, "dynamic_template_data")?;
+                let _ = super::option_object(email, "custom_args")?;
+                let _ = super::option_object(email, "substitutions")?;
                 Cow::Borrowed(cached.as_slice())
             } else if let Some(custom) = email.provider_options.get("personalizations") {
+                let _ = super::option_object(email, "dynamic_template_data")?;
+                let _ = super::option_object(email, "custom_args")?;
+                let _ = super::option_object(email, "substitutions")?;
                 Cow::Owned(parse_personalizations(custom)?)
             } else {
                 if email.to.is_empty() {
@@ -223,30 +229,14 @@ impl SendGridMailer {
         }
 
         // Provider-specific body options
-        if let Some(template_id) = email.provider_options.get("template_id") {
-            request.template_id = template_id.as_str().map(|s| s.to_string());
-        }
-        if let Some(categories) = email.provider_options.get("categories") {
-            request.categories = serde_json::from_value(categories.clone()).ok();
-        }
-        if let Some(asm) = email.provider_options.get("asm") {
-            request.asm = Some(asm.clone());
-        }
-        if let Some(mail_settings) = email.provider_options.get("mail_settings") {
-            request.mail_settings = Some(mail_settings.clone());
-        }
-        if let Some(tracking_settings) = email.provider_options.get("tracking_settings") {
-            request.tracking_settings = Some(tracking_settings.clone());
-        }
-        if let Some(send_at) = email.provider_options.get("send_at") {
-            request.send_at = send_at.as_i64();
-        }
-        if let Some(batch_id) = email.provider_options.get("batch_id") {
-            request.batch_id = batch_id.as_str().map(|s| s.to_string());
-        }
-        if let Some(ip_pool_name) = email.provider_options.get("ip_pool_name") {
-            request.ip_pool_name = ip_pool_name.as_str().map(|s| s.to_string());
-        }
+        request.template_id = super::option_str(email, "template_id")?.map(str::to_owned);
+        request.categories = super::option_string_list(email, "categories")?;
+        request.asm = super::option_object(email, "asm")?.cloned();
+        request.mail_settings = super::option_object(email, "mail_settings")?.cloned();
+        request.tracking_settings = super::option_object(email, "tracking_settings")?.cloned();
+        request.send_at = super::option_i64(email, "send_at")?;
+        request.batch_id = super::option_str(email, "batch_id")?.map(str::to_owned);
+        request.ip_pool_name = super::option_str(email, "ip_pool_name")?.map(str::to_owned);
 
         Ok(request)
     }
@@ -291,15 +281,16 @@ impl SendGridMailer {
         };
 
         // Personalization-level provider options
-        if let Some(data) = email.provider_options.get("dynamic_template_data") {
-            personalization.dynamic_template_data = Some(data.clone());
-        }
-        if let Some(args) = email.provider_options.get("custom_args") {
-            personalization.custom_args = Some(args.clone());
-        }
-        if let Some(subs) = email.provider_options.get("substitutions") {
-            personalization.substitutions = Some(subs.clone());
-        }
+        personalization.dynamic_template_data =
+            super::option_object(email, "dynamic_template_data")?
+                .cloned()
+                .map(Value::Object);
+        personalization.custom_args = super::option_object(email, "custom_args")?
+            .cloned()
+            .map(Value::Object);
+        personalization.substitutions = super::option_object(email, "substitutions")?
+            .cloned()
+            .map(Value::Object);
 
         Ok(personalization)
     }
@@ -470,11 +461,11 @@ struct SendGridRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     categories: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    asm: Option<Value>,
+    asm: Option<serde_json::Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    mail_settings: Option<Value>,
+    mail_settings: Option<serde_json::Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tracking_settings: Option<Value>,
+    tracking_settings: Option<serde_json::Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     send_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]

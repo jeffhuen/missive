@@ -846,3 +846,258 @@ async fn deliver_many_deduplicates_message_version_recipients() {
     let results = mailer.deliver_many(&[email]).await.unwrap();
     assert_eq!(results.len(), 1);
 }
+
+// ============================================================================
+// Typed Provider Options & Batch Override Validation Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_rejects_mistyped_provider_options_before_http() {
+    use missive::MailError;
+
+    let server = MockServer::start().await;
+    let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());
+    let sensitive = "secret-option-pii@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cases = [
+        ("sender_id", json!(sensitive)),
+        ("sender_id", json!(null)),
+        ("template_id", json!(sensitive)),
+        ("template_id", json!(null)),
+        ("params", json!(sensitive)),
+        ("params", json!(["not", "object"])),
+        ("params", json!(null)),
+        ("tags", json!(sensitive)),
+        ("tags", json!(["ok", 123])),
+        ("tags", json!(null)),
+        ("schedule_at", json!(12345)),
+        ("schedule_at", json!(null)),
+    ];
+
+    for (key, bad_value) in cases {
+        let email = valid_email().provider_option(key, bad_value);
+        let err = mailer
+            .deliver(&email)
+            .await
+            .expect_err("mistyped provider option must fail before HTTP");
+        assert!(
+            matches!(err, MailError::BuildError(_)),
+            "expected BuildError for `{key}`, got {err:?}"
+        );
+        assert!(err.to_string().contains(key));
+        assert!(!err.to_string().contains(sensitive));
+        assert!(!format!("{err:?}").contains(sensitive));
+    }
+}
+
+#[tokio::test]
+async fn deliver_many_rejects_mistyped_provider_options_on_subsequent_emails_before_http() {
+    use missive::MailError;
+
+    let server = MockServer::start().await;
+    let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());
+    let sensitive = "secret-batch-pii@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cases = [
+        ("sender_id", json!(sensitive)),
+        ("template_id", json!(sensitive)),
+        ("params", json!(sensitive)),
+        ("tags", json!([sensitive, 99])),
+        ("schedule_at", json!(false)),
+    ];
+
+    for (key, bad_value) in cases {
+        let email1 = valid_email();
+        let email2 = valid_email()
+            .to("natasha.romanova@example.com")
+            .provider_option(key, bad_value);
+        let err = mailer
+            .deliver_many(&[email1, email2])
+            .await
+            .expect_err("mistyped option on batch email 2 must fail before HTTP");
+        assert!(
+            matches!(err, MailError::BuildError(_)),
+            "expected BuildError for `{key}`, got {err:?}"
+        );
+        assert!(err.to_string().contains(key));
+        assert!(!err.to_string().contains(sensitive));
+    }
+}
+
+#[tokio::test]
+async fn deliver_many_rejects_unsupported_per_email_overrides_before_http() {
+    use missive::MailError;
+
+    let server = MockServer::start().await;
+    let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    // Differing `from` address
+    let diff_from = mailer
+        .deliver_many(&[
+            valid_email(),
+            valid_email().from("other.sender@example.com"),
+        ])
+        .await
+        .expect_err("differing from on email 2 must fail");
+    assert!(matches!(diff_from, MailError::UnsupportedFeature(_)));
+
+    // Differing `sender_id` (both different integer and omitted vs present)
+    let diff_sender_id = mailer
+        .deliver_many(&[
+            valid_email().provider_option("sender_id", 10),
+            valid_email().provider_option("sender_id", 20),
+        ])
+        .await
+        .expect_err("differing sender_id on email 2 must fail");
+    assert!(matches!(diff_sender_id, MailError::UnsupportedFeature(_)));
+
+    let missing_sender_id = mailer
+        .deliver_many(&[
+            valid_email().provider_option("sender_id", 10),
+            valid_email(),
+        ])
+        .await
+        .expect_err("sender_id mismatch on email 2 must fail");
+    assert!(matches!(
+        missing_sender_id,
+        MailError::UnsupportedFeature(_)
+    ));
+
+    let extra_sender_id = mailer
+        .deliver_many(&[
+            valid_email(),
+            valid_email().provider_option("sender_id", 20),
+        ])
+        .await
+        .expect_err("extra sender_id on email 2 must fail");
+    assert!(matches!(extra_sender_id, MailError::UnsupportedFeature(_)));
+
+    // Differing `attachments`
+    let extra_attachment = mailer
+        .deliver_many(&[
+            valid_email(),
+            valid_email().attachment(Attachment::from_bytes("a.txt", b"hello".to_vec())),
+        ])
+        .await
+        .expect_err("per-email attachment only on email 2 must fail");
+    assert!(matches!(extra_attachment, MailError::UnsupportedFeature(_)));
+
+    let diff_attachment = mailer
+        .deliver_many(&[
+            valid_email().attachment(Attachment::from_bytes("a.txt", b"hello".to_vec())),
+            valid_email().attachment(Attachment::from_bytes("b.txt", b"world".to_vec())),
+        ])
+        .await
+        .expect_err("different attachment on email 2 must fail");
+    assert!(matches!(diff_attachment, MailError::UnsupportedFeature(_)));
+
+    // Differing `tags`
+    let diff_tags = mailer
+        .deliver_many(&[
+            valid_email().provider_option("tags", json!(["welcome"])),
+            valid_email().provider_option("tags", json!(["other"])),
+        ])
+        .await
+        .expect_err("differing tags on email 2 must fail");
+    assert!(matches!(diff_tags, MailError::UnsupportedFeature(_)));
+
+    let extra_tags = mailer
+        .deliver_many(&[
+            valid_email(),
+            valid_email().provider_option("tags", json!(["welcome"])),
+        ])
+        .await
+        .expect_err("tags only on email 2 must fail");
+    assert!(matches!(extra_tags, MailError::UnsupportedFeature(_)));
+
+    // Differing `schedule_at`
+    let diff_schedule = mailer
+        .deliver_many(&[
+            valid_email().provider_option("schedule_at", "2025-01-01T00:00:00Z"),
+            valid_email().provider_option("schedule_at", "2025-01-02T00:00:00Z"),
+        ])
+        .await
+        .expect_err("differing schedule_at on email 2 must fail");
+    assert!(matches!(diff_schedule, MailError::UnsupportedFeature(_)));
+
+    let extra_schedule = mailer
+        .deliver_many(&[
+            valid_email(),
+            valid_email().provider_option("schedule_at", "2025-01-02T00:00:00Z"),
+        ])
+        .await
+        .expect_err("schedule_at only on email 2 must fail");
+    assert!(matches!(extra_schedule, MailError::UnsupportedFeature(_)));
+}
+
+#[tokio::test]
+async fn deliver_many_allows_matching_or_omitted_global_fields_on_subsequent_emails() {
+    let server = MockServer::start().await;
+    let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());
+    let shared_attachment = Attachment::from_bytes("doc.txt", b"shared".to_vec());
+
+    let email1 = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .subject("Batch 1")
+        .text_body("Hello 1")
+        .attachment(shared_attachment.clone())
+        .provider_option("sender_id", 42)
+        .provider_option("tags", json!(["batch-tag"]))
+        .provider_option("schedule_at", "2025-01-01T00:00:00Z");
+
+    // Email 2 omits attachments, tags, and schedule_at (standard Brevo batch pattern)
+    let email2 = Email::new()
+        .from("tony.stark@example.com")
+        .to("natasha.romanova@example.com")
+        .subject("Batch 2")
+        .text_body("Hello 2")
+        .provider_option("sender_id", 42);
+
+    // Email 3 matches email 1's global fields explicitly
+    let email3 = Email::new()
+        .from("tony.stark@example.com")
+        .to("bruce.banner@example.com")
+        .subject("Batch 3")
+        .text_body("Hello 3")
+        .attachment(shared_attachment)
+        .provider_option("sender_id", 42)
+        .provider_option("tags", json!(["batch-tag"]))
+        .provider_option("schedule_at", "2025-01-01T00:00:00Z");
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messageIds": ["<1@example.com>", "<2@example.com>", "<3@example.com>"]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let results = mailer
+        .deliver_many(&[email1, email2, email3])
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 3);
+}

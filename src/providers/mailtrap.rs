@@ -95,16 +95,23 @@ impl MailtrapMailer {
         self
     }
 
-    fn prepare_url(&self) -> String {
+    fn prepare_url(&self) -> Result<String, MailError> {
         if let Some(ref inbox_id) = self.sandbox_inbox_id {
+            let encoded_inbox_id =
+                super::encode_url_path_segment(inbox_id, "Mailtrap sandbox_inbox_id")?;
             let base = self
                 .base_url
                 .as_deref()
-                .unwrap_or(MAILTRAP_SANDBOX_BASE_URL);
-            format!("{}{}/{}", base, MAILTRAP_API_ENDPOINT, inbox_id)
+                .unwrap_or(MAILTRAP_SANDBOX_BASE_URL)
+                .trim_end_matches('/');
+            Ok(format!("{base}{MAILTRAP_API_ENDPOINT}/{encoded_inbox_id}"))
         } else {
-            let base = self.base_url.as_deref().unwrap_or(MAILTRAP_BASE_URL);
-            format!("{}{}", base, MAILTRAP_API_ENDPOINT)
+            let base = self
+                .base_url
+                .as_deref()
+                .unwrap_or(MAILTRAP_BASE_URL)
+                .trim_end_matches('/');
+            Ok(format!("{base}{MAILTRAP_API_ENDPOINT}"))
         }
     }
 
@@ -205,12 +212,8 @@ impl MailtrapMailer {
         }
 
         // Provider options
-        if let Some(category) = email.provider_options.get("category") {
-            request.category = category.as_str().map(|s| s.to_string());
-        }
-        if let Some(custom_vars) = email.provider_options.get("custom_variables") {
-            request.custom_variables = Some(custom_vars.clone());
-        }
+        request.category = super::option_str(email, "category")?.map(str::to_owned);
+        request.custom_variables = super::option_object(email, "custom_variables")?.cloned();
 
         Ok(request)
     }
@@ -224,8 +227,8 @@ impl MailtrapMailer {
 impl Mailer for MailtrapMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
+        let url = self.prepare_url()?;
         let request = self.build_request(email).await?;
-        let url = self.prepare_url();
 
         let response = self
             .client
@@ -295,7 +298,7 @@ struct MailtrapRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    custom_variables: Option<Value>,
+    custom_variables: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Debug, Serialize)]

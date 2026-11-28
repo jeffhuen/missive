@@ -108,31 +108,33 @@ impl SocketLabsMailer {
             return Err(MailError::MissingField("to"));
         }
 
+        let recipients = email.deduplicated_recipients();
+
         let mut message = SocketLabsMessage {
             from: SocketLabsAddress::from_address(from)?,
-            to: email
+            to: recipients
                 .to
-                .iter()
+                .into_iter()
                 .map(SocketLabsAddress::from_address)
                 .collect::<Result<_, _>>()?,
-            cc: if email.cc.is_empty() {
+            cc: if recipients.cc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .cc
-                        .iter()
+                        .into_iter()
                         .map(SocketLabsAddress::from_address)
                         .collect::<Result<_, _>>()?,
                 )
             },
-            bcc: if email.bcc.is_empty() {
+            bcc: if recipients.bcc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .bcc
-                        .iter()
+                        .into_iter()
                         .map(SocketLabsAddress::from_address)
                         .collect::<Result<_, _>>()?,
                 )
@@ -189,24 +191,12 @@ impl SocketLabsMailer {
         }
 
         // Provider-specific options
-        if let Some(api_template) = email.provider_options.get("api_template") {
-            message.api_template = api_template.as_str().map(|s| s.to_string());
-        }
-        if let Some(message_id) = email.provider_options.get("message_id") {
-            message.message_id = message_id.as_str().map(|s| s.to_string());
-        }
-        if let Some(mailing_id) = email.provider_options.get("mailing_id") {
-            message.mailing_id = mailing_id.as_str().map(|s| s.to_string());
-        }
-        if let Some(charset) = email.provider_options.get("charset") {
-            message.charset = charset.as_str().map(|s| s.to_string());
-        }
-        if let Some(amp_body) = email.provider_options.get("amp_body") {
-            message.amp_body = amp_body.as_str().map(|s| s.to_string());
-        }
-        if let Some(merge_data) = email.provider_options.get("merge_data") {
-            message.merge_data = Some(merge_data.clone());
-        }
+        message.api_template = super::option_str(email, "api_template")?.map(str::to_owned);
+        message.message_id = super::option_str(email, "message_id")?.map(str::to_owned);
+        message.mailing_id = super::option_str(email, "mailing_id")?.map(str::to_owned);
+        message.charset = super::option_str(email, "charset")?.map(str::to_owned);
+        message.amp_body = super::option_str(email, "amp_body")?.map(str::to_owned);
+        message.merge_data = super::option_object(email, "merge_data")?.cloned();
 
         Ok(message)
     }
@@ -739,7 +729,7 @@ struct SocketLabsMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     charset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    merge_data: Option<Value>,
+    merge_data: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Debug, Serialize)]

@@ -1045,3 +1045,83 @@ async fn deliver_omits_cc_and_bcc_when_all_duplicate_to() {
     let result = mailer.deliver(&email).await;
     assert!(result.is_ok());
 }
+
+// ============================================================================
+// Typed Provider Options Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_rejects_mistyped_provider_options_before_http() {
+    use missive::MailError;
+
+    let server = MockServer::start().await;
+    let mailer = SendGridMailer::new("SG.test-api-key").base_url(server.uri());
+    let sensitive = "secret-option-pii@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/mail/send"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cases = [
+        ("template_id", json!(123)),
+        ("template_id", json!(null)),
+        ("categories", json!(sensitive)),
+        ("categories", json!(["ok", 42])),
+        ("categories", json!(null)),
+        ("asm", json!(sensitive)),
+        ("asm", json!(null)),
+        ("mail_settings", json!(sensitive)),
+        ("mail_settings", json!(null)),
+        ("tracking_settings", json!(["bad"])),
+        ("tracking_settings", json!(null)),
+        ("send_at", json!(sensitive)),
+        ("send_at", json!(12.5)),
+        ("send_at", json!(null)),
+        ("batch_id", json!(123)),
+        ("batch_id", json!(null)),
+        ("ip_pool_name", json!(true)),
+        ("ip_pool_name", json!(null)),
+        ("dynamic_template_data", json!(sensitive)),
+        ("dynamic_template_data", json!(null)),
+        ("custom_args", json!(["bad"])),
+        ("custom_args", json!(null)),
+        ("substitutions", json!(123)),
+        ("substitutions", json!(null)),
+    ];
+
+    for (key, bad_value) in cases {
+        let email = valid_email().provider_option(key, bad_value);
+        let err = mailer
+            .deliver(&email)
+            .await
+            .expect_err("mistyped provider option must fail before HTTP");
+        assert!(
+            matches!(err, MailError::BuildError(_)),
+            "expected BuildError for `{key}`, got {err:?}"
+        );
+        assert!(err.to_string().contains(key));
+        assert!(!err.to_string().contains(sensitive));
+        assert!(!format!("{err:?}").contains(sensitive));
+    }
+
+    // Even when custom personalizations are set, mistyped top-level personalization options fail
+    let with_personalizations = Email::new()
+        .from("tony.stark@example.com")
+        .subject("Hello!")
+        .text_body("Hello")
+        .provider_option(
+            "personalizations",
+            json!([{"to": [{"email": "user@example.com"}]}]),
+        )
+        .provider_option("dynamic_template_data", json!(sensitive));
+    let err = mailer
+        .deliver(&with_personalizations)
+        .await
+        .expect_err("mistyped dynamic_template_data with custom personalizations must fail");
+    assert!(matches!(err, MailError::BuildError(_)));
+    assert!(err.to_string().contains("dynamic_template_data"));
+    assert!(!err.to_string().contains(sensitive));
+}

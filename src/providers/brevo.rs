@@ -104,9 +104,10 @@ impl BrevoMailer {
         }
 
         let recipients = email.deduplicated_recipients();
+        let sender_id = super::option_i64(email, "sender_id")?;
 
         let mut request = BrevoRequest {
-            sender: prepare_sender(from, email)?,
+            sender: prepare_sender(from, sender_id)?,
             to: recipients
                 .to
                 .into_iter()
@@ -142,33 +143,17 @@ impl BrevoMailer {
             },
             text_content: email.text_body.clone(),
             html_content: email.html_body.clone(),
-            template_id: None,
+            template_id: super::option_i64(email, "template_id")?,
             headers: if email.headers.is_empty() {
                 None
             } else {
                 Some(email.headers.clone())
             },
-            params: None,
-            tags: None,
+            params: super::option_object(email, "params")?.cloned(),
+            tags: super::option_string_list(email, "tags")?,
             attachment: None,
-            scheduled_at: None,
+            scheduled_at: super::option_str(email, "schedule_at")?.map(str::to_owned),
         };
-
-        // Provider-specific options
-        if let Some(template_id) = email.provider_options.get("template_id") {
-            request.template_id = template_id.as_i64();
-        }
-        if let Some(params) = email.provider_options.get("params") {
-            if let Some(obj) = params.as_object() {
-                request.params = Some(obj.clone().into_iter().collect());
-            }
-        }
-        if let Some(tags) = email.provider_options.get("tags") {
-            request.tags = serde_json::from_value(tags.clone()).ok();
-        }
-        if let Some(schedule_at) = email.provider_options.get("schedule_at") {
-            request.scheduled_at = schedule_at.as_str().map(|s| s.to_string());
-        }
 
         // Add attachments
         if !email.attachments.is_empty() {
@@ -191,21 +176,21 @@ fn is_template_sender(from: &crate::Address) -> bool {
     from.email == "TEMPLATE"
 }
 
-fn prepare_sender(from: &crate::Address, email: &Email) -> Result<Option<BrevoSender>, MailError> {
+fn prepare_sender(
+    from: &crate::Address,
+    sender_id: Option<i64>,
+) -> Result<Option<BrevoSender>, MailError> {
     // When from email is "TEMPLATE", don't send sender - use template default
     if is_template_sender(from) {
         return Ok(None);
     }
 
-    // Check for sender_id provider option
-    if let Some(sender_id) = email.provider_options.get("sender_id") {
-        if let Some(id) = sender_id.as_i64() {
-            return Ok(Some(BrevoSender {
-                id: Some(id),
-                email: Some(from.to_ascii()?),
-                name: None,
-            }));
-        }
+    if let Some(id) = sender_id {
+        return Ok(Some(BrevoSender {
+            id: Some(id),
+            email: Some(from.to_ascii()?),
+            name: None,
+        }));
     }
 
     Ok(Some(BrevoSender {
@@ -213,6 +198,19 @@ fn prepare_sender(from: &crate::Address, email: &Email) -> Result<Option<BrevoSe
         email: Some(from.to_ascii()?),
         name: from.name.clone(),
     }))
+}
+
+fn attachments_equal(lhs: &[crate::Attachment], rhs: &[crate::Attachment]) -> bool {
+    lhs.len() == rhs.len()
+        && lhs.iter().zip(rhs.iter()).all(|(a, b)| {
+            a.filename == b.filename
+                && a.content_type == b.content_type
+                && a.data.as_ref() == b.data.as_ref()
+                && a.path == b.path
+                && a.disposition == b.disposition
+                && a.content_id == b.content_id
+                && a.headers == b.headers
+        })
 }
 
 fn prepare_recipient(addr: &crate::Address) -> Result<BrevoRecipient, MailError> {
@@ -291,10 +289,74 @@ impl Mailer for BrevoMailer {
         }
 
         let first_email = &emails[0];
-        let from = first_email
+        let first_from = first_email
             .from
             .as_ref()
             .ok_or(MailError::MissingField("from"))?;
+        let first_sender_id = super::option_i64(first_email, "sender_id")?;
+        let first_sender = prepare_sender(first_from, first_sender_id)?;
+        let first_template_id = super::option_i64(first_email, "template_id")?;
+        let first_tags = super::option_string_list(first_email, "tags")?;
+        let first_schedule_at = super::option_str(first_email, "schedule_at")?;
+
+        // Validate provider options and reject unsupported per-email overrides on
+        // emails 2..N before attachment I/O or network requests.
+        for (idx, email) in emails.iter().enumerate().skip(1) {
+            let email_from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
+            let email_sender_id = super::option_i64(email, "sender_id")?;
+            let email_tags = super::option_string_list(email, "tags")?;
+            let email_schedule_at = super::option_str(email, "schedule_at")?;
+
+            if email_from != first_from {
+                return Err(MailError::UnsupportedFeature(format!(
+                    "Brevo batch sends require all emails to share the same sender (email {})",
+                    idx + 1
+                )));
+            }
+            if email_sender_id != first_sender_id {
+                return Err(MailError::UnsupportedFeature(format!(
+                    "Brevo batch sends require all emails to share the same sender_id (email {})",
+                    idx + 1
+                )));
+            }
+            if !email.attachments.is_empty()
+                && !attachments_equal(&email.attachments, &first_email.attachments)
+            {
+                return Err(MailError::UnsupportedFeature(format!(
+                    "Brevo batch sends do not support per-email attachments differing from the first email (email {})",
+                    idx + 1
+                )));
+            }
+            if let Some(ref tags) = email_tags {
+                if first_tags.as_ref() != Some(tags) {
+                    return Err(MailError::UnsupportedFeature(format!(
+                        "Brevo batch sends do not support per-email tags differing from the first email (email {})",
+                        idx + 1
+                    )));
+                }
+            }
+            if let Some(schedule_at) = email_schedule_at {
+                if first_schedule_at != Some(schedule_at) {
+                    return Err(MailError::UnsupportedFeature(format!(
+                        "Brevo batch sends do not support per-email schedule_at differing from the first email (email {})",
+                        idx + 1
+                    )));
+                }
+            }
+        }
+
+        let message_versions = emails
+            .iter()
+            .map(|email| prepare_message_version(email.as_email()))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // If first email has no subject but template_id, that's fine
+        if first_email.subject.is_empty() && first_template_id.is_none() {
+            // Check if any email has a subject
+            if !emails.iter().any(|e| !e.subject.is_empty()) {
+                return Err(MailError::MissingField("subject"));
+            }
+        }
 
         // Build batch request with messageVersions
         let attachments = if first_email.attachments.is_empty() {
@@ -311,7 +373,7 @@ impl Mailer for BrevoMailer {
         };
 
         let batch_request = BrevoBatchRequest {
-            sender: prepare_sender(from, first_email)?,
+            sender: first_sender,
             subject: if first_email.subject.is_empty() {
                 None
             } else {
@@ -319,32 +381,12 @@ impl Mailer for BrevoMailer {
             },
             text_content: first_email.text_body.clone(),
             html_content: first_email.html_body.clone(),
-            template_id: first_email
-                .provider_options
-                .get("template_id")
-                .and_then(|v| v.as_i64()),
-            tags: first_email
-                .provider_options
-                .get("tags")
-                .and_then(|v| serde_json::from_value(v.clone()).ok()),
+            template_id: first_template_id,
+            tags: first_tags,
             attachment: attachments,
-            scheduled_at: first_email
-                .provider_options
-                .get("schedule_at")
-                .and_then(|v| v.as_str().map(|s| s.to_string())),
-            message_versions: emails
-                .iter()
-                .map(|email| prepare_message_version(email.as_email()))
-                .collect::<Result<_, _>>()?,
+            scheduled_at: first_schedule_at.map(str::to_owned),
+            message_versions,
         };
-
-        // If first email has no subject but template_id, that's fine
-        if batch_request.subject.is_none() && batch_request.template_id.is_none() {
-            // Check if any email has a subject
-            if !emails.iter().any(|e| !e.subject.is_empty()) {
-                return Err(MailError::MissingField("subject"));
-            }
-        }
 
         let url = format!("{}{}", self.base_url, BREVO_API_ENDPOINT);
 
@@ -418,19 +460,13 @@ fn prepare_message_version(email: &Email) -> Result<BrevoMessageVersion, MailErr
         },
         text_content: email.text_body.clone(),
         html_content: email.html_body.clone(),
-        template_id: email
-            .provider_options
-            .get("template_id")
-            .and_then(|v| v.as_i64()),
+        template_id: super::option_i64(email, "template_id")?,
         headers: if email.headers.is_empty() {
             None
         } else {
             Some(email.headers.clone())
         },
-        params: email
-            .provider_options
-            .get("params")
-            .and_then(|v| v.as_object().map(|obj| obj.clone().into_iter().collect())),
+        params: super::option_object(email, "params")?.cloned(),
     })
 }
 

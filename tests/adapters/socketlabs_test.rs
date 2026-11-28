@@ -5,7 +5,7 @@
 use missive::providers::SocketLabsMailer;
 use missive::{Email, MailError, Mailer};
 use serde_json::json;
-use wiremock::matchers::{body_string_contains, header, method, path};
+use wiremock::matchers::{body_json, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // ============================================================================
@@ -1244,4 +1244,180 @@ async fn deliver_never_leaks_credential_shaped_error_code() {
 fn provider_name_returns_socketlabs() {
     let mailer = SocketLabsMailer::new("1234", "some_key");
     assert_eq!(mailer.provider_name(), "socketlabs");
+}
+
+// ============================================================================
+// Typed Provider Options Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_and_batch_reject_mistyped_provider_options_before_http() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+    let sensitive = "secret-option-pii@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cases = [
+        ("api_template", json!(12345)),
+        ("api_template", json!(null)),
+        ("message_id", json!(12345)),
+        ("message_id", json!(null)),
+        ("mailing_id", json!(true)),
+        ("mailing_id", json!(null)),
+        ("charset", json!(8)),
+        ("charset", json!(null)),
+        ("amp_body", json!(["bad"])),
+        ("amp_body", json!(null)),
+        ("merge_data", json!(sensitive)),
+        ("merge_data", json!(["bad"])),
+        ("merge_data", json!(null)),
+    ];
+
+    for (key, bad_value) in cases {
+        let email = valid_email().provider_option(key, bad_value);
+        let err = mailer
+            .deliver(&email)
+            .await
+            .expect_err("mistyped provider option must fail before HTTP");
+        assert!(
+            matches!(err, MailError::BuildError(_)),
+            "expected BuildError for `{key}`, got {err:?}"
+        );
+        assert!(err.to_string().contains(key));
+        assert!(!err.to_string().contains(sensitive));
+        assert!(!format!("{err:?}").contains(sensitive));
+
+        let batch_err = mailer
+            .deliver_many(&[valid_email(), email])
+            .await
+            .expect_err("mistyped provider option in batch must fail before HTTP");
+        assert!(
+            matches!(batch_err, MailError::BuildError(_)),
+            "expected batch BuildError for `{key}`, got {batch_err:?}"
+        );
+        assert!(batch_err.to_string().contains(key));
+    }
+}
+
+// ============================================================================
+// Duplicate-Recipient Delivery Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_deduplicates_recipients_with_to_cc_bcc_precedence() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email = Email::new()
+        .from("steve.rogers@example.com")
+        .to(("Tony Primary", "tony@Example.COM"))
+        .to("tony@example.com")
+        .to("Tony@example.com")
+        .to("user@例え.jp")
+        .cc("tony@EXAMPLE.com")
+        .cc(("Bruce CC", "bruce@example.com"))
+        .cc("bruce@Example.COM")
+        .bcc("tony@example.com")
+        .bcc("bruce@EXAMPLE.com")
+        .bcc("user@xn--r8jz45g.jp")
+        .bcc("natasha@example.com")
+        .subject("Hello, Avengers!")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .and(body_json(json!({
+            "serverId": 1234,
+            "Messages": [
+                {
+                    "From": {"emailAddress": "steve.rogers@example.com"},
+                    "To": [
+                        {"emailAddress": "tony@example.com", "friendlyName": "Tony Primary"},
+                        {"emailAddress": "Tony@example.com"},
+                        {"emailAddress": "user@xn--r8jz45g.jp"}
+                    ],
+                    "CC": [
+                        {"emailAddress": "bruce@example.com", "friendlyName": "Bruce CC"}
+                    ],
+                    "BCC": [
+                        {"emailAddress": "natasha@example.com"}
+                    ],
+                    "Subject": "Hello, Avengers!",
+                    "TextBody": "Hello"
+                }
+            ]
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+}
+
+#[tokio::test]
+async fn deliver_many_deduplicates_recipients_and_omits_empty_cc_bcc() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony@example.com")
+        .cc("tony@Example.COM")
+        .bcc("tony@EXAMPLE.com")
+        .subject("Batch 1")
+        .text_body("Hi 1");
+
+    let email2 = Email::new()
+        .from("steve.rogers@example.com")
+        .to("user@例え.jp")
+        .to("Alice@example.com")
+        .cc("alice@example.com")
+        .bcc("user@xn--r8jz45g.jp")
+        .subject("Batch 2")
+        .text_body("Hi 2");
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .and(body_json(json!({
+            "serverId": 1234,
+            "Messages": [
+                {
+                    "From": {"emailAddress": "steve.rogers@example.com"},
+                    "To": [{"emailAddress": "tony@example.com"}],
+                    "Subject": "Batch 1",
+                    "TextBody": "Hi 1"
+                },
+                {
+                    "From": {"emailAddress": "steve.rogers@example.com"},
+                    "To": [
+                        {"emailAddress": "user@xn--r8jz45g.jp"},
+                        {"emailAddress": "Alice@example.com"}
+                    ],
+                    "CC": [{"emailAddress": "alice@example.com"}],
+                    "Subject": "Batch 2",
+                    "TextBody": "Hi 2"
+                }
+            ]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": "Success",
+            "MessageResults": [
+                {"Index": 0, "ErrorCode": "Success"},
+                {"Index": 1, "ErrorCode": "Success"}
+            ],
+            "TransactionReceipt": "batch-dedup-123"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let results = mailer.deliver_many(&[email1, email2]).await.unwrap();
+    assert_eq!(results.len(), 2);
 }

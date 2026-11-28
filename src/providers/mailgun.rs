@@ -100,6 +100,15 @@ impl MailgunMailer {
         self
     }
 
+    fn messages_url(&self) -> Result<String, MailError> {
+        let encoded_domain = super::encode_url_path_segment(&self.domain, "Mailgun domain")?;
+        Ok(format!(
+            "{}/{}/messages",
+            self.base_url.trim_end_matches('/'),
+            encoded_domain
+        ))
+    }
+
     async fn build_form(&self, email: &Email) -> Result<Form, MailError> {
         let from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
 
@@ -166,54 +175,42 @@ impl MailgunMailer {
         }
 
         // Provider options: custom_vars -> h:X-Mailgun-Variables
-        if let Some(custom_vars) = email.provider_options.get("custom_vars") {
-            if let Ok(json_str) = serde_json::to_string(custom_vars) {
-                form = form.text("h:X-Mailgun-Variables", json_str);
-            }
+        if let Some(custom_vars) = super::option_object(email, "custom_vars")? {
+            let json_str = serde_json::to_string(custom_vars)?;
+            form = form.text("h:X-Mailgun-Variables", json_str);
         }
 
         // Provider options: recipient_vars -> recipient-variables
-        if let Some(recipient_vars) = email.provider_options.get("recipient_vars") {
-            if let Ok(json_str) = serde_json::to_string(recipient_vars) {
-                form = form.text("recipient-variables", json_str);
-            }
+        if let Some(recipient_vars) = super::option_object(email, "recipient_vars")? {
+            let json_str = serde_json::to_string(recipient_vars)?;
+            form = form.text("recipient-variables", json_str);
         }
 
         // Provider options: sending_options -> o:key
-        if let Some(sending_options) = email.provider_options.get("sending_options") {
-            if let Some(obj) = sending_options.as_object() {
-                for (key, value) in obj {
-                    let value_str = encode_variable(value);
-                    form = form.text(format!("o:{}", key), value_str);
-                }
+        if let Some(obj) = super::option_object(email, "sending_options")? {
+            for (key, value) in obj {
+                let value_str = encode_variable(value)?;
+                form = form.text(format!("o:{}", key), value_str);
             }
         }
 
         // Provider options: tags -> o:tag (can have multiple)
-        if let Some(tags) = email.provider_options.get("tags") {
-            if let Some(arr) = tags.as_array() {
-                for tag in arr {
-                    if let Some(tag_str) = tag.as_str() {
-                        form = form.text("o:tag", tag_str.to_string());
-                    }
-                }
+        if let Some(tags) = super::option_string_list(email, "tags")? {
+            for tag in tags {
+                form = form.text("o:tag", tag);
             }
         }
 
         // Provider options: template_name -> template
-        if let Some(template_name) = email.provider_options.get("template_name") {
-            if let Some(name) = template_name.as_str() {
-                form = form.text("template", name.to_string());
-            }
+        if let Some(name) = super::option_str(email, "template_name")? {
+            form = form.text("template", name.to_string());
         }
 
         // Provider options: template_options -> t:key
-        if let Some(template_options) = email.provider_options.get("template_options") {
-            if let Some(obj) = template_options.as_object() {
-                for (key, value) in obj {
-                    let value_str = encode_variable(value);
-                    form = form.text(format!("t:{}", key), value_str);
-                }
+        if let Some(obj) = super::option_object(email, "template_options")? {
+            for (key, value) in obj {
+                let value_str = encode_variable(value)?;
+                form = form.text(format!("t:{}", key), value_str);
             }
         }
 
@@ -237,11 +234,11 @@ impl MailgunMailer {
     }
 }
 
-fn encode_variable(value: &Value) -> String {
+fn encode_variable(value: &Value) -> Result<String, MailError> {
     match value {
-        Value::String(s) => s.clone(),
-        Value::Bool(b) => if *b { "yes" } else { "no" }.to_string(),
-        _ => serde_json::to_string(value).unwrap_or_default(),
+        Value::String(s) => Ok(s.clone()),
+        Value::Bool(b) => Ok(if *b { "yes" } else { "no" }.to_string()),
+        _ => Ok(serde_json::to_string(value)?),
     }
 }
 
@@ -253,8 +250,8 @@ fn encode_variable(value: &Value) -> String {
 impl Mailer for MailgunMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
+        let url = self.messages_url()?;
         let form = self.build_form(email).await?;
-        let url = format!("{}/{}/messages", self.base_url, self.domain);
 
         let response = self
             .client

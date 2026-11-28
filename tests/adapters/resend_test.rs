@@ -977,3 +977,72 @@ async fn deliver_many_deduplicates_recipients_and_omits_empty_cc_bcc() {
     let results = mailer.deliver_many(&[email]).await.unwrap();
     assert_eq!(results.len(), 1);
 }
+
+// ============================================================================
+// Typed Provider Options Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_and_batch_reject_mistyped_provider_options_before_http() {
+    let server = MockServer::start().await;
+    let mailer = ResendMailer::new("re_123456789").base_url(server.uri());
+    let sensitive = "secret-option-pii@example.com";
+
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let single_cases = [
+        ("tags", json!(sensitive)),
+        ("tags", json!(null)),
+        ("tags", json!([{"name": sensitive}])),
+        ("tags", json!([{"name": "k", "value": 123}])),
+        ("scheduled_at", json!(12345)),
+        ("scheduled_at", json!(null)),
+        ("template", json!(sensitive)),
+        ("template", json!(["bad"])),
+        ("template", json!(null)),
+        ("idempotency_key", json!(123)),
+        ("idempotency_key", json!(null)),
+    ];
+
+    for (key, bad_value) in single_cases {
+        let email = valid_email().provider_option(key, bad_value);
+        let err = mailer
+            .deliver(&email)
+            .await
+            .expect_err("mistyped provider option must fail before HTTP");
+        assert!(
+            matches!(err, MailError::BuildError(_)),
+            "expected BuildError for `{key}`, got {err:?}"
+        );
+        assert!(err.to_string().contains(key));
+        assert!(!err.to_string().contains(sensitive));
+        assert!(!format!("{err:?}").contains(sensitive));
+    }
+
+    // Batch must also validate option types on every email (including email 2..N)
+    let batch_cases = [
+        ("tags", json!(sensitive)),
+        ("template", json!(42)),
+        ("idempotency_key", json!(false)),
+    ];
+
+    for (key, bad_value) in batch_cases {
+        let email2 = valid_email()
+            .to("natasha.romanova@example.com")
+            .provider_option(key, bad_value);
+        let err = mailer
+            .deliver_many(&[valid_email(), email2])
+            .await
+            .expect_err("mistyped provider option on batch email 2 must fail before HTTP");
+        assert!(
+            matches!(err, MailError::BuildError(_)),
+            "expected batch BuildError for `{key}`, got {err:?}"
+        );
+        assert!(err.to_string().contains(key));
+        assert!(!err.to_string().contains(sensitive));
+    }
+}

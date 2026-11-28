@@ -610,3 +610,94 @@ async fn deliver_deduplicates_recipients_with_to_cc_bcc_precedence() {
     let result = mailer.deliver(&email).await;
     assert!(result.is_ok());
 }
+
+// ============================================================================
+// Typed Provider Options & URL Path Encoding Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_rejects_mistyped_provider_options_before_http() {
+    use missive::MailError;
+
+    let server = MockServer::start().await;
+    let mailer = MailtrapMailer::new("test-api-key").base_url(server.uri());
+    let sensitive = "secret-option-pii@example.com";
+
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cases = [
+        ("category", json!(123)),
+        ("category", json!(null)),
+        ("custom_variables", json!(sensitive)),
+        ("custom_variables", json!(["bad"])),
+        ("custom_variables", json!(null)),
+    ];
+
+    for (key, bad_value) in cases {
+        let email = valid_email().provider_option(key, bad_value);
+        let err = mailer
+            .deliver(&email)
+            .await
+            .expect_err("mistyped provider option must fail before HTTP");
+        assert!(
+            matches!(err, MailError::BuildError(_)),
+            "expected BuildError for `{key}`, got {err:?}"
+        );
+        assert!(err.to_string().contains(key));
+        assert!(!err.to_string().contains(sensitive));
+        assert!(!format!("{err:?}").contains(sensitive));
+    }
+}
+
+#[tokio::test]
+async fn deliver_rejects_invalid_sandbox_inbox_id_segments_before_http() {
+    use missive::MailError;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    for invalid_inbox in [
+        "", "   ", ".", "..", "../evil", "a/b", "a\\b", "a?x=1", "a#frag", "a b", "a\nb", "a\x00b",
+        "a\x7fb",
+    ] {
+        let mailer = MailtrapMailer::new("test-api-key")
+            .base_url(server.uri())
+            .sandbox_inbox_id(invalid_inbox);
+        let err = mailer
+            .deliver(&valid_email())
+            .await
+            .expect_err("invalid sandbox_inbox_id must fail before HTTP");
+        assert!(
+            matches!(err, MailError::Configuration(_)),
+            "expected Configuration error for {invalid_inbox:?}, got {err:?}"
+        );
+        assert!(!err.to_string().contains("evil"));
+        assert!(!err.to_string().contains("frag"));
+    }
+}
+
+#[tokio::test]
+async fn deliver_percent_encodes_sandbox_inbox_id_and_trims_trailing_slash() {
+    let server = MockServer::start().await;
+    let mailer = MailtrapMailer::new("test-api-key")
+        .base_url(format!("{}/", server.uri()))
+        .sandbox_inbox_id("inbox+1@test");
+
+    Mock::given(method("POST"))
+        .and(path("/api/send/inbox%2B1%40test"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = mailer.deliver(&valid_email()).await;
+    assert!(result.is_ok(), "expected Ok, got: {result:?}");
+}

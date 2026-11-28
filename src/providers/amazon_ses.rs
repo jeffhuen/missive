@@ -59,6 +59,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use reqwest::Client;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::address::{encode_rfc2047_phrase, validate_header_component};
@@ -200,25 +201,18 @@ impl AmazonSesMailer {
         }
 
         // Provider options: configuration_set_name
-        if let Some(config_set) = email.provider_options.get("configuration_set_name") {
-            if let Some(name) = config_set.as_str() {
-                params.push(("ConfigurationSetName".to_string(), name.to_string()));
-            }
+        if let Some(name) = super::option_str(email, "configuration_set_name")? {
+            params.push(("ConfigurationSetName".to_string(), name.to_string()));
         }
 
         // Provider options: tags
-        if let Some(tags) = email.provider_options.get("tags") {
-            if let Some(arr) = tags.as_array() {
-                for (i, tag) in arr.iter().enumerate() {
-                    let index = i + 1;
-                    if let (Some(name), Some(value)) = (
-                        tag.get("name").and_then(|v| v.as_str()),
-                        tag.get("value").and_then(|v| v.as_str()),
-                    ) {
-                        params.push((format!("Tags.member.{}.Name", index), name.to_string()));
-                        params.push((format!("Tags.member.{}.Value", index), value.to_string()));
-                    }
-                }
+        if let Some(tags) =
+            super::option_deser::<Vec<SesTag>>(email, "tags", "array of {name, value} objects")?
+        {
+            for (i, tag) in tags.into_iter().enumerate() {
+                let index = i + 1;
+                params.push((format!("Tags.member.{}.Name", index), tag.name));
+                params.push((format!("Tags.member.{}.Value", index), tag.value));
             }
         }
 
@@ -668,6 +662,12 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
     Ok(message.into_bytes())
 }
 
+#[derive(Deserialize)]
+struct SesTag {
+    name: String,
+    value: String,
+}
+
 #[cfg_attr(
     all(target_family = "wasm", target_os = "unknown"),
     async_trait(?Send)
@@ -676,14 +676,9 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
 impl Mailer for AmazonSesMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
+        let security_token = super::option_str(email, "security_token")?;
         let body = self.build_body(email).await?;
         let date_time = Utc::now();
-
-        // Get security token from provider options
-        let security_token = email
-            .provider_options
-            .get("security_token")
-            .and_then(|v| v.as_str());
 
         let headers = self.sign_request(&body, date_time, security_token);
         let url = self.base_url();
