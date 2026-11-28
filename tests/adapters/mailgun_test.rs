@@ -495,6 +495,8 @@ async fn deliver_rejects_mistyped_provider_options_before_http() {
         ("template_name", json!(123)),
         ("template_name", json!(null)),
         ("template_options", json!(sensitive)),
+        ("template_options", json!({"version": false})),
+        ("template_options", json!({"version": 123})),
         ("template_options", json!({"version": {"nested": 1}})),
         ("template_options", json!({"variables": false})),
         ("template_options", json!(null)),

@@ -299,16 +299,35 @@ impl Mailer for BrevoMailer {
         let first_tags = super::option_string_list(first_email, "tags")?;
         let first_schedule_at = super::option_str(first_email, "schedule_at")?;
 
+        let first_is_template = is_template_sender(first_from);
+        let first_mailbox_key = (!first_is_template).then(|| first_from.normalized_mailbox_key());
+
         // Validate provider options and reject unsupported per-email overrides on
         // emails 2..N before attachment I/O or network requests.
         for (idx, email) in emails.iter().enumerate().skip(1) {
             let email_from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
             let email_sender_id = super::option_i64(email, "sender_id")?;
-            let email_sender = prepare_sender(email_from, email_sender_id)?;
             let email_tags = super::option_string_list(email, "tags")?;
             let email_schedule_at = super::option_str(email, "schedule_at")?;
 
-            if email_sender != first_sender {
+            if email_sender_id != first_sender_id {
+                return Err(MailError::UnsupportedFeature(format!(
+                    "Brevo batch sends require all emails to share the same sender_id (email {})",
+                    idx + 1
+                )));
+            }
+
+            let email_is_template = is_template_sender(email_from);
+            let sender_matches = if first_is_template || email_is_template {
+                first_is_template == email_is_template
+            } else {
+                let mailbox_matches = first_mailbox_key.as_deref()
+                    == Some(email_from.normalized_mailbox_key().as_ref());
+                let name_matches = first_sender_id.is_some() || email_from.name == first_from.name;
+                mailbox_matches && name_matches
+            };
+
+            if !sender_matches {
                 return Err(MailError::UnsupportedFeature(format!(
                     "Brevo batch sends require all emails to share the same effective sender (email {})",
                     idx + 1
@@ -469,7 +488,7 @@ fn prepare_message_version(email: &Email) -> Result<BrevoMessageVersion, MailErr
 // Brevo API Types
 // ============================================================================
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Serialize)]
 struct BrevoSender {
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<i64>,

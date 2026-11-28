@@ -214,7 +214,7 @@ impl PostmarkMailer {
         request.track_opens = super::option_bool(email, "track_opens")?;
         request.track_links = super::option_str(email, "track_links")?.map(str::to_owned);
         request.message_stream = super::option_str(email, "message_stream")?.map(str::to_owned);
-        request.metadata = super::option_object(email, "metadata")?.cloned();
+        request.metadata = parse_metadata(email)?;
         request.inline_css = super::option_bool(email, "inline_css")?;
 
         // Template options
@@ -299,6 +299,19 @@ impl PostmarkMailer {
             ),
         }
     }
+}
+
+fn parse_metadata(email: &Email) -> Result<Option<serde_json::Map<String, Value>>, MailError> {
+    let Some(map) = super::option_object(email, "metadata")? else {
+        return Ok(None);
+    };
+    if !map.values().all(Value::is_string) {
+        return Err(super::invalid_provider_option(
+            "metadata",
+            "JSON object with string values",
+        ));
+    }
+    Ok(Some(map.clone()))
 }
 
 #[cfg_attr(

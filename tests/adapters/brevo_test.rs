@@ -993,6 +993,27 @@ async fn deliver_many_rejects_unsupported_per_email_overrides_before_http() {
         .expect_err("extra sender_id on email 2 must fail");
     assert!(matches!(extra_sender_id, MailError::UnsupportedFeature(_)));
 
+    // TEMPLATE senders with differing sender_id must still fail with UnsupportedFeature
+    let template_diff_sender_id = mailer
+        .deliver_many(&[
+            Email::new()
+                .from(("", "TEMPLATE"))
+                .to("steve.rogers@example.com")
+                .provider_option("template_id", 42)
+                .provider_option("sender_id", 10),
+            Email::new()
+                .from(("", "TEMPLATE"))
+                .to("natasha.romanova@example.com")
+                .provider_option("template_id", 42)
+                .provider_option("sender_id", 20),
+        ])
+        .await
+        .expect_err("TEMPLATE senders with differing sender_id must fail");
+    assert!(matches!(
+        template_diff_sender_id,
+        MailError::UnsupportedFeature(_)
+    ));
+
     // Differing `attachments`
     let extra_attachment = mailer
         .deliver_many(&[
@@ -1119,6 +1140,18 @@ async fn deliver_many_allows_identical_effective_wire_senders() {
         .subject("IDN 2")
         .text_body("Hello 2");
 
+    // ASCII domain case-folding resolves to identical mailbox identity
+    let ascii_case_email1 = Email::new()
+        .from("sender@Example.COM")
+        .to("steve.rogers@example.com")
+        .subject("Case 1")
+        .text_body("Hello 1");
+    let ascii_case_email2 = Email::new()
+        .from("sender@example.com")
+        .to("natasha.romanova@example.com")
+        .subject("Case 2")
+        .text_body("Hello 2");
+
     // Same sender_id omits display name on the wire, so differing display names match
     let sender_id_email1 = Email::new()
         .from(("Tony Stark", "tony.stark@example.com"))
@@ -1138,7 +1171,7 @@ async fn deliver_many_allows_identical_effective_wire_senders() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "messageIds": ["<1@example.com>", "<2@example.com>"]
         })))
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
 
@@ -1147,6 +1180,12 @@ async fn deliver_many_allows_identical_effective_wire_senders() {
         .await
         .expect("IDN and Punycode identical senders must succeed in batch");
     assert_eq!(res_idn.len(), 2);
+
+    let res_ascii_case = mailer
+        .deliver_many(&[ascii_case_email1, ascii_case_email2])
+        .await
+        .expect("uppercase vs lowercase ASCII domain senders must succeed in batch");
+    assert_eq!(res_ascii_case.len(), 2);
 
     let res_sender_id = mailer
         .deliver_many(&[sender_id_email1, sender_id_email2])

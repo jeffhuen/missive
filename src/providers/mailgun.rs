@@ -275,15 +275,15 @@ fn parse_template_options(
         return Ok(None);
     };
     for (key, value) in map {
-        let valid = if key == "variables" {
-            value.is_object() || value.is_string()
-        } else {
-            is_flat_form_scalar(value)
+        let valid = match key.as_str() {
+            "variables" => value.is_object() || value.is_string(),
+            "version" => value.is_string(),
+            _ => is_flat_form_scalar(value),
         };
         if !valid {
             return Err(super::invalid_provider_option(
                 "template_options",
-                "JSON object with scalar values (or JSON object for `variables`)",
+                "JSON object with valid template option values (string `version`, scalar flags, or object/string `variables`)",
             ));
         }
     }

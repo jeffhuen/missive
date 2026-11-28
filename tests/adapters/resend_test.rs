@@ -1008,6 +1008,26 @@ async fn deliver_and_batch_reject_mistyped_provider_options_before_http() {
         ("template", json!({"id": ""})),
         ("template", json!({})),
         ("template", json!({"id": "tmpl_1", "variables": false})),
+        (
+            "template",
+            json!({"id": "welcome-template", "variables": {"name": null}}),
+        ),
+        (
+            "template",
+            json!({"id": "welcome-template", "variables": {"active": true}}),
+        ),
+        (
+            "template",
+            json!({"id": "welcome-template", "variables": {"nested": {"a": 1}}}),
+        ),
+        (
+            "template",
+            json!({"id": "welcome-template", "variables": {"items": [1]}}),
+        ),
+        (
+            "template",
+            json!({"id": "welcome-template", "data": {"name": null}}),
+        ),
         ("template", json!(null)),
         ("idempotency_key", json!(123)),
         ("idempotency_key", json!(null)),
@@ -1035,6 +1055,10 @@ async fn deliver_and_batch_reject_mistyped_provider_options_before_http() {
         ("tags", json!([["env", "prod"]])),
         ("template", json!(42)),
         ("template", json!({"id": false})),
+        (
+            "template",
+            json!({"id": "welcome-template", "variables": {"name": null}}),
+        ),
         ("idempotency_key", json!(false)),
         ("scheduled_at", json!(null)),
         ("scheduled_at", json!(12345)),

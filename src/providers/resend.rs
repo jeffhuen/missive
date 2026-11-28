@@ -271,10 +271,21 @@ impl ResendMailer {
     }
 }
 
+fn is_resend_template_var_map(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Object(map)
+            if map
+                .values()
+                .all(|v| matches!(v, Value::String(_) | Value::Number(_)))
+    )
+}
+
 fn parse_resend_template(
     email: &Email,
 ) -> Result<Option<serde_json::Map<String, Value>>, MailError> {
-    const EXPECTED: &str = "JSON object with non-empty string `id` and optional object `variables`";
+    const EXPECTED: &str =
+        "JSON object with non-empty string `id` and optional `variables` mapping to strings or numbers";
     let Some(map) = super::option_object(email, "template")? else {
         return Ok(None);
     };
@@ -285,12 +296,12 @@ fn parse_resend_template(
         return Err(super::invalid_provider_option("template", EXPECTED));
     }
     if let Some(variables) = map.get("variables") {
-        if !variables.is_object() {
+        if !is_resend_template_var_map(variables) {
             return Err(super::invalid_provider_option("template", EXPECTED));
         }
     }
     if let Some(data) = map.get("data") {
-        if !data.is_object() {
+        if !is_resend_template_var_map(data) {
             return Err(super::invalid_provider_option("template", EXPECTED));
         }
     }
