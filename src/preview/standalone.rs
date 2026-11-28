@@ -15,11 +15,14 @@
 //! serve("127.0.0.1:3025", storage)?;
 //! ```
 
+use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use parking_lot::Mutex;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::storage::MemoryStorage;
@@ -142,7 +145,7 @@ pub struct PreviewServerHandle {
 impl PreviewServerHandle {
     /// Stop the server and wait for its request-handling thread to finish.
     ///
-    /// Waits for in-progress requests and attachment downloads to finish.
+    /// Waits for in-progress requests and requests already queued behind them.
     ///
     /// # Errors
     ///
@@ -162,54 +165,125 @@ impl PreviewServerHandle {
 
 const MAX_ATTACHMENT_WORKERS: usize = 8;
 
+// Requests without a peer address share one queue, so none can overtake a pending response.
+// shortcut: the backlog is unbounded until the transport supports per-connection backpressure.
+type ConnectionQueues = Mutex<HashMap<Option<SocketAddr>, VecDeque<Request>>>;
+
 fn run_server(
     server: &Server,
     storage: &Arc<MemoryStorage>,
     config: &PreviewConfig,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    let mut workers = Vec::new();
-    let result = loop {
+    let queues = Arc::new(ConnectionQueues::default());
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
         let request = server.recv();
-        if stop.load(Ordering::Relaxed) {
-            break Ok(());
+        let joined = workers
+            .extract_if(.., |worker| worker.is_finished())
+            .try_for_each(join_worker);
+        if stop.load(Ordering::Relaxed) || joined.is_err() {
+            if let Ok(request) = request {
+                // Dropping a tiny_http Request sends a response too.
+                let peer = request.remote_addr().copied();
+                drop(enqueue_if_active(request, peer, &queues));
+            }
+            break joined;
         }
         match request {
-            Ok(request) => handle_request(request, storage, config, &mut workers),
+            Ok(request) => dispatch_request(request, storage, config, &queues, &mut workers),
             Err(error) => break Err(error),
         }
     };
 
     for worker in workers {
-        let _ = worker.join();
+        result = result.and(join_worker(worker));
     }
     result
 }
 
-fn handle_request(
+fn join_worker(worker: JoinHandle<()>) -> io::Result<()> {
+    worker
+        .join()
+        .map_err(|_| io::Error::other("preview attachment worker panicked"))
+}
+
+fn enqueue_if_active(
+    request: Request,
+    peer: Option<SocketAddr>,
+    queues: &ConnectionQueues,
+) -> Option<Request> {
+    // tiny_http writes responses in request order on each socket. Let the worker
+    // send later responses so the receive loop never waits for its earlier response.
+    if let Some(queue) = queues.lock().get_mut(&peer) {
+        queue.push_back(request);
+        None
+    } else {
+        Some(request)
+    }
+}
+
+fn dispatch_request(
     request: Request,
     storage: &Arc<MemoryStorage>,
     config: &PreviewConfig,
+    queues: &Arc<ConnectionQueues>,
     workers: &mut Vec<JoinHandle<()>>,
 ) {
-    let method = request.method().clone();
-    let path = request.url().to_string();
+    let peer = request.remote_addr().copied();
+    let Some(request) = enqueue_if_active(request, peer, queues) else {
+        return;
+    };
 
-    // Parse query string for CSP nonce overrides
-    let (path, query) = parse_path_and_query(&path);
+    let url = request.url();
+    let path = url.split_once('?').map_or(url, |(path, _)| path);
+    if request.method() != &Method::Get || parse_attachment_path(path).is_none() {
+        handle_request(request, storage, config);
+    } else if workers.len() >= MAX_ATTACHMENT_WORKERS {
+        // No unfinished response on this connection, so this 503 can be sent inline.
+        let _ = request.respond(Response::empty(503));
+    } else {
+        queues.lock().insert(peer, VecDeque::new());
+        let worker_queues = Arc::clone(queues);
+        let storage = Arc::clone(storage);
+        let config = config.clone();
+        match thread::Builder::new().spawn(move || {
+            let mut request = request;
+            loop {
+                handle_request(request, &storage, &config);
+                let mut queues = worker_queues.lock();
+                if let Some(next) = queues.get_mut(&peer).and_then(VecDeque::pop_front) {
+                    request = next;
+                } else {
+                    queues.remove(&peer);
+                    break;
+                }
+            }
+        }) {
+            Ok(worker) => workers.push(worker),
+            Err(error) => {
+                queues.lock().remove(&peer);
+                // tiny_http sends a 500 when the unhandled Request is dropped.
+                tracing::warn!(
+                    error_kind = ?error.kind(),
+                    "could not start preview attachment worker"
+                );
+            }
+        }
+    }
+}
 
-    let response = match (&method, path) {
+fn handle_request(request: Request, storage: &Arc<MemoryStorage>, config: &PreviewConfig) {
+    let (path, query) = parse_path_and_query(request.url());
+    let response = match (request.method(), path) {
         (Method::Get, "/") => handle_index(storage, config, &query),
         (Method::Get, "/json") => handle_list_json(storage),
         (Method::Post, "/clear") => handle_clear(storage),
         (Method::Get, p) => match parse_attachment_path(p) {
-            Some((id, idx)) => {
-                dispatch_attachment(request, id, idx, storage, workers);
-                return;
-            }
+            Some((id, idx)) => handle_attachment(id, idx, storage),
             None => handle_dynamic_route(p, storage),
         },
         _ => not_found(),
@@ -225,33 +299,6 @@ fn parse_attachment_path(path: &str) -> Option<(&str, usize)> {
         Some((id, idx.parse().ok()?))
     } else {
         None
-    }
-}
-
-fn dispatch_attachment(
-    request: Request,
-    id: &str,
-    idx: usize,
-    storage: &Arc<MemoryStorage>,
-    workers: &mut Vec<JoinHandle<()>>,
-) {
-    workers.retain(|worker| !worker.is_finished());
-    if workers.len() >= MAX_ATTACHMENT_WORKERS {
-        let _ = request.respond(Response::empty(503));
-        return;
-    }
-
-    let id = id.to_owned();
-    let storage = Arc::clone(storage);
-    match thread::Builder::new().spawn(move || {
-        let _ = request.respond(handle_attachment(&id, idx, &storage));
-    }) {
-        Ok(worker) => workers.push(worker),
-        // tiny_http sends a 500 when the unhandled Request is dropped.
-        Err(error) => tracing::warn!(
-            error_kind = ?error.kind(),
-            "could not start preview attachment worker"
-        ),
     }
 }
 
@@ -478,9 +525,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn json_responds_while_attachment_read_is_blocked() {
+    fn separate_connection_responds_while_download_and_pipeline_wait() {
         use std::fs::{self, OpenOptions};
-        use std::io::Write;
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
         use std::process::Command;
         use std::sync::mpsc;
         use std::time::Duration;
@@ -511,31 +559,55 @@ mod tests {
                 file.write_all(b"attachment").unwrap();
             }
         });
-        let download_url = format!("http://{address}/{id}/attachments/0");
-        let download = thread::spawn(move || {
-            ureq::get(&download_url)
-                .timeout(Duration::from_secs(15))
-                .call()
-                .unwrap()
-                .into_string()
-                .unwrap()
-        });
+        let mut pipeline = TcpStream::connect(address.to_string()).unwrap();
+        pipeline
+            .write_all(
+                format!(
+                    "GET /{id}/attachments/0 HTTP/1.1\r\nHost: localhost\r\n\r\n\
+                     GET /json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
 
         // The FIFO writer opens only once the attachment reader opens its end.
         let opened = opened_rx.recv_timeout(Duration::from_secs(5));
         fs::remove_file(path).unwrap();
         opened.unwrap();
 
+        pipeline
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let pending = pipeline.peek(&mut [0]);
         let json = ureq::get(&format!("http://{address}/json"))
             .timeout(Duration::from_secs(5))
             .call();
+
         release_tx.send(()).unwrap();
         writer.join().unwrap();
-        let download = download.join().unwrap();
+        pipeline
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut responses = String::new();
+        pipeline.read_to_string(&mut responses).unwrap();
         handle.shutdown().unwrap();
 
+        assert!(matches!(
+            pending.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
         assert_eq!(json.unwrap().status(), 200);
-        assert_eq!(download, "attachment");
+
+        let (download_headers, rest) = responses.split_once("\r\n\r\n").unwrap();
+        assert!(download_headers.starts_with("HTTP/1.1 200 "));
+        let (json_headers, body) = rest
+            .strip_prefix("attachment")
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap();
+        assert!(json_headers.starts_with("HTTP/1.1 200 "));
+        let list: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(list["data"][0]["id"], id);
     }
 
     #[test]
