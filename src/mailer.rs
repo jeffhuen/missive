@@ -197,16 +197,18 @@ pub trait Mailer: MailerThreadSafety {
 
     /// Send multiple already-prepared emails.
     ///
-    /// Default implementation calls `validate_batch()` first (which enforces
-    /// [`PreparedEmail::ensure_provider`] on every email), then calls
-    /// `deliver_prepared()` for each email.
-    /// Providers overriding `deliver_many_prepared` MUST enforce
-    /// `email.ensure_provider(self.provider_name())?` on every email (or call
-    /// `self.validate_batch(emails)?`).
+    /// Default implementation enforces [`PreparedEmail::ensure_all_for_provider`]
+    /// first (independently of any overridden `validate_batch`), then calls
+    /// `validate_batch()` and `deliver_prepared()` for each email.
+    /// Providers overriding `deliver_many_prepared` MUST call
+    /// `PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?`
+    /// directly before performing any delivery I/O (do not rely on
+    /// `validate_batch`, which may be overridden).
     async fn deliver_many_prepared(
         &self,
         emails: &[PreparedEmail],
     ) -> Result<Vec<DeliveryResult>, MailError> {
+        PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         self.validate_batch(emails)?;
 
         let mut results = Vec::with_capacity(emails.len());

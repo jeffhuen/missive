@@ -585,4 +585,47 @@ async fn custom_external_mailer_enforces_prepared_email_provider_scope() {
             .await,
         Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("custom")
     ));
+
+    // A custom Mailer that overrides validate_batch (e.g. checking only attachments)
+    // and uses the default deliver_many_prepared must still reject a mixed batch
+    // containing a foreign-scoped email BEFORE sending any earlier valid email.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CustomBatchOverrideMailer {
+        sent: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Mailer for CustomBatchOverrideMailer {
+        fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+            for email in emails {
+                if !email.attachments().is_empty() {
+                    return Err(MailError::UnsupportedFeature("no attachments".into()));
+                }
+            }
+            Ok(())
+        }
+
+        async fn deliver_prepared(
+            &self,
+            email: &PreparedEmail,
+        ) -> Result<DeliveryResult, MailError> {
+            email.ensure_provider(self.provider_name())?;
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            Ok(DeliveryResult::new("custom-batch-ok"))
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "custom-batch"
+        }
+    }
+
+    let custom_batch = CustomBatchOverrideMailer {
+        sent: AtomicUsize::new(0),
+    };
+    let mixed_batch = vec![standard.clone(), brevo_prepared.clone()];
+    assert!(matches!(
+        custom_batch.deliver_many_prepared(&mixed_batch).await,
+        Err(MailError::BuildError(msg)) if msg.contains("brevo") && msg.contains("custom-batch")
+    ));
+    assert_eq!(custom_batch.sent.load(Ordering::SeqCst), 0);
 }

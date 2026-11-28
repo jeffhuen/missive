@@ -152,6 +152,22 @@ impl PreparedEmail {
         Ok(())
     }
 
+    /// Ensure every prepared email in a batch is allowed to be delivered by `provider`.
+    ///
+    /// Custom [`Mailer`](crate::Mailer) implementations that override
+    /// [`deliver_many_prepared`](crate::Mailer::deliver_many_prepared) should
+    /// call `PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?`
+    /// before performing any delivery I/O.
+    pub fn ensure_all_for_provider(
+        emails: &[Self],
+        provider: &'static str,
+    ) -> Result<(), MailError> {
+        for email in emails {
+            email.ensure_provider(provider)?;
+        }
+        Ok(())
+    }
+
     #[cfg(any(feature = "sendgrid", test))]
     pub(crate) fn with_default_from_allowing_empty_to(
         mut email: Email,
