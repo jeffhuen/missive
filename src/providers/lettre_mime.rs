@@ -253,18 +253,10 @@ fn deduplicate_recipient_field<'a>(
                 filter_raw_mailbox_segments(raw_value, original_len, &kept_indices, &kept_mailboxes)
             {
                 Ok(DeduplicatedField::RawHeader(name, Cow::Owned(filtered)))
-            } else if kept_mailboxes
-                .iter()
-                .any(|mailbox| mailbox.name.as_deref().is_some_and(has_rfc2047_word))
-            {
-                let formatted = kept_mailboxes
-                    .iter()
-                    .map(format_mailbox_preserving_rfc2047)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Ok(DeduplicatedField::RawHeader(name, Cow::Owned(formatted)))
             } else {
-                Ok(DeduplicatedField::Mailboxes(kept_mailboxes))
+                Err(MailError::BuildError(
+                    "Cannot safely deduplicate raw recipient header".into(),
+                ))
             }
         }
         EffectiveRecipients::UnparsedRaw(name, value) => {
@@ -287,14 +279,24 @@ fn filter_raw_mailbox_segments(
     let mut kept_segments = Vec::with_capacity(kept_indices.len());
     for (&idx, expected) in kept_indices.iter().zip(kept_mailboxes.iter()) {
         let segment = *segments.get(idx)?;
-        let parsed = segment.parse::<Mailbox>().ok()?;
-        if &parsed != expected {
+        let parsed: Vec<Mailbox> = segment.parse::<Mailboxes>().ok()?.into_iter().collect();
+        if parsed.as_slice() != std::slice::from_ref(expected) {
             return None;
         }
         kept_segments.push(segment);
     }
 
-    Some(kept_segments.join(", "))
+    let rebuilt = kept_segments.join(", ");
+    let reparsed: Vec<Mailbox> = rebuilt.parse::<Mailboxes>().ok()?.into_iter().collect();
+    if reparsed != kept_mailboxes {
+        return None;
+    }
+
+    Some(rebuilt)
+}
+
+fn trim_ascii_linear_ws(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
 }
 
 fn split_top_level_commas(input: &str) -> Vec<&str> {
@@ -333,33 +335,15 @@ fn split_top_level_commas(input: &str) -> Vec<&str> {
             '<' => angle_depth += 1,
             '>' => angle_depth = angle_depth.saturating_sub(1),
             ',' if angle_depth == 0 => {
-                segments.push(input[start..idx].trim());
+                segments.push(trim_ascii_linear_ws(&input[start..idx]));
                 start = idx + 1;
             }
             _ => {}
         }
     }
 
-    segments.push(input[start..].trim());
+    segments.push(trim_ascii_linear_ws(&input[start..]));
     segments.into_iter().filter(|s| !s.is_empty()).collect()
-}
-
-fn has_rfc2047_word(name: &str) -> bool {
-    name.contains("=?") && name.contains("?=")
-}
-
-fn format_mailbox_preserving_rfc2047(mailbox: &Mailbox) -> String {
-    if let Some(name) = mailbox.name.as_deref() {
-        if has_rfc2047_word(name)
-            && name.is_ascii()
-            && name
-                .bytes()
-                .all(|b| matches!(b, b' '..=b'~') && !matches!(b, b'<' | b'>' | b'"'))
-        {
-            return format!("{name} <{}>", mailbox.email);
-        }
-    }
-    mailbox.to_string()
 }
 
 fn address_to_mailbox(addr: &Address) -> Result<Mailbox, MailError> {
@@ -775,5 +759,59 @@ mod tests {
         let headers = raw.split_once("\r\n\r\n").unwrap().0;
         assert!(headers.contains("To: undisclosed-recipients:;\r\n"));
         assert!(headers.contains("Cc: alice@example.com\r\n"));
+    }
+
+    #[tokio::test]
+    async fn build_message_does_not_dequote_display_name_with_unicode_ws_and_rfc2047_token() {
+        let email = Email::new()
+            .from("sender@example.com")
+            .to("ignored@example.com")
+            .header(
+                "To",
+                "\u{00a0}Alice <alice@example.com>, \"stranger@example.com, =?UTF-8?B?Sm9zw6k=?=\" <bob@example.com>, alice@example.com",
+            )
+            .subject("Recipient injection regression")
+            .text_body("Hello");
+
+        let message = build_message(&email).await.unwrap();
+
+        let envelope_recipients: Vec<String> = message
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            envelope_recipients,
+            vec!["alice@example.com", "bob@example.com"]
+        );
+
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        let headers = raw.split_once("\r\n\r\n").unwrap().0;
+        let unfolded = headers.replace("\r\n ", " ");
+        assert!(
+            unfolded.contains("\"stranger@example.com, =?UTF-8?B?Sm9zw6k=?=\" <bob@example.com>"),
+            "expected Bob display name to stay quoted:\n{headers}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_message_returns_build_error_when_raw_recipient_header_cannot_be_safely_sliced() {
+        // lettre's Mailboxes::from_str strips U+00A0 after commas in a list, so
+        // removing the leading duplicate changes how "\u{00a0}Bob" re-parses at
+        // position 0; build_message must fail explicitly rather than corrupting
+        // or heuristically rewriting the header.
+        let email = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .header("Cc", "alice@example.com,\u{00a0}Bob <bob@example.com>")
+            .subject("Un-rewritable raw Cc")
+            .text_body("Hello");
+
+        let err = build_message(&email).await.unwrap_err();
+        assert!(
+            matches!(err, MailError::BuildError(ref msg) if msg == "Cannot safely deduplicate raw recipient header"),
+            "unexpected error: {err:?}"
+        );
     }
 }
