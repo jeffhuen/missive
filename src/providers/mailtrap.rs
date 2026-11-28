@@ -175,7 +175,7 @@ impl MailtrapMailer {
         if !email.attachments.is_empty() {
             let mut attachments = Vec::with_capacity(email.attachments.len());
             for a in &email.attachments {
-                let mut attachment = MailtrapAttachment {
+                let attachment = MailtrapAttachment {
                     filename: a.filename.clone(),
                     content_type: a.content_type.clone(),
                     content: a.base64_data_async().await?,
@@ -184,11 +184,10 @@ impl MailtrapMailer {
                     } else {
                         "attachment".to_string()
                     },
-                    content_id: None,
+                    content_id: a
+                        .is_inline()
+                        .then(|| a.content_id.as_deref().unwrap_or(&a.filename).to_owned()),
                 };
-                if a.is_inline() {
-                    attachment.content_id = Some(a.filename.clone());
-                }
                 attachments.push(attachment);
             }
             request.attachments = Some(attachments);

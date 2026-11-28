@@ -34,30 +34,17 @@
 //! (shared with the SMTP provider).
 
 use async_trait::async_trait;
-use lettre::{
-    message::{
-        header::{ContentType, HeaderName, HeaderValue},
-        Attachment as LettreAttachment, Mailbox, MultiPart, SinglePart,
-    },
-    Message,
-};
 use reqwest::Client;
 use serde::Deserialize;
 
-use crate::address::Address;
-use crate::attachment::AttachmentType;
-use crate::email::{Email, PreparedEmail};
+use crate::email::PreparedEmail;
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
+use super::lettre_mime::build_message;
+
 const GMAIL_API_URL: &str =
     "https://www.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=media";
-
-fn attachment_content_type(content_type: &str) -> ContentType {
-    content_type
-        .parse()
-        .unwrap_or_else(|_| "application/octet-stream".parse().expect("valid MIME type"))
-}
 
 /// Gmail API email provider.
 #[must_use = "GmailMailer configuration methods return a modified mailer; chain or assign the returned value"]
@@ -95,105 +82,6 @@ impl GmailMailer {
         self.base_url = url.into();
         self
     }
-
-    /// Build a lettre Message from our Email struct (RFC 2822 format).
-    async fn build_message(&self, email: &Email) -> Result<Message, MailError> {
-        let from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
-
-        if email.to.is_empty() {
-            return Err(MailError::MissingField("to"));
-        }
-
-        let mut builder = Message::builder()
-            .from(address_to_mailbox(from)?)
-            .subject(&email.subject);
-
-        // Add recipients
-        for to in &email.to {
-            builder = builder.to(address_to_mailbox(to)?);
-        }
-        for cc in &email.cc {
-            builder = builder.cc(address_to_mailbox(cc)?);
-        }
-        for bcc in &email.bcc {
-            builder = builder.bcc(address_to_mailbox(bcc)?);
-        }
-
-        // Reply-to
-        if let Some(reply_to) = email.reply_to.first() {
-            builder = builder.reply_to(address_to_mailbox(reply_to)?);
-        }
-
-        for (name, value) in &email.headers {
-            let name = HeaderName::new_from_ascii(name.clone())
-                .map_err(|_| MailError::BuildError(format!("Invalid header name: {}", name)))?;
-            builder = builder.raw_header(HeaderValue::new(name, value.clone()));
-        }
-
-        // Build body
-        let message = if email.attachments.is_empty() {
-            // Simple message without attachments
-            match (&email.html_body, &email.text_body) {
-                (Some(html), Some(text)) => builder.multipart(
-                    MultiPart::alternative_plain_html(text.clone(), html.clone()),
-                )?,
-                (Some(html), None) => builder.header(ContentType::TEXT_HTML).body(html.clone())?,
-                (None, Some(text)) => builder.header(ContentType::TEXT_PLAIN).body(text.clone())?,
-                (None, None) => builder
-                    .header(ContentType::TEXT_PLAIN)
-                    .body(String::new())?,
-            }
-        } else {
-            // Message with attachments - build mixed multipart
-            let body_part = match (&email.html_body, &email.text_body) {
-                (Some(html), Some(text)) => {
-                    MultiPart::alternative_plain_html(text.clone(), html.clone())
-                }
-                (Some(html), None) => MultiPart::mixed().singlepart(
-                    SinglePart::builder()
-                        .header(ContentType::TEXT_HTML)
-                        .body(html.clone()),
-                ),
-                (None, Some(text)) => MultiPart::mixed().singlepart(
-                    SinglePart::builder()
-                        .header(ContentType::TEXT_PLAIN)
-                        .body(text.clone()),
-                ),
-                (None, None) => MultiPart::mixed().singlepart(
-                    SinglePart::builder()
-                        .header(ContentType::TEXT_PLAIN)
-                        .body(String::new()),
-                ),
-            };
-
-            // Start with body and add attachments
-            let mut multipart = MultiPart::mixed().multipart(body_part);
-
-            for attachment in &email.attachments {
-                let data = attachment.get_data_async().await?;
-                let content_type = attachment_content_type(&attachment.content_type);
-
-                let lettre_attachment = match attachment.disposition {
-                    AttachmentType::Inline => {
-                        let cid = attachment
-                            .content_id
-                            .as_ref()
-                            .unwrap_or(&attachment.filename);
-                        LettreAttachment::new_inline(cid.clone()).body(data, content_type)
-                    }
-                    AttachmentType::Attachment => {
-                        LettreAttachment::new(attachment.filename.clone()).body(data, content_type)
-                    }
-                };
-
-                multipart = multipart.singlepart(lettre_attachment);
-            }
-
-            builder.multipart(multipart)?
-        };
-
-        Ok(message)
-    }
 }
 
 #[cfg_attr(
@@ -203,7 +91,7 @@ impl GmailMailer {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for GmailMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
-        let message = self.build_message(email).await?;
+        let message = build_message(email).await?;
 
         // Convert lettre Message to RFC 2822 bytes
         let raw_message = message.formatted();
@@ -259,13 +147,6 @@ struct GmailResponse {
     label_ids: Vec<String>,
 }
 
-/// Convert our Address to lettre's Mailbox.
-fn address_to_mailbox(addr: &Address) -> Result<Mailbox, MailError> {
-    let email = addr.to_ascii()?.parse()?;
-
-    Ok(Mailbox::new(addr.name.clone(), email))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,7 +154,6 @@ mod tests {
 
     #[tokio::test]
     async fn build_message_invalid_attachment_content_type_uses_octet_stream() {
-        let mailer = GmailMailer::new("test-token");
         let email = Email::new()
             .from("tony.stark@example.com")
             .to("steve.rogers@example.com")
@@ -284,7 +164,7 @@ mod tests {
                     .content_type("not a valid MIME type"),
             );
 
-        let message = mailer.build_message(&email).await.unwrap();
+        let message = build_message(&email).await.unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
 
         assert!(raw.contains("Content-Type: application/octet-stream"));

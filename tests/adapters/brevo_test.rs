@@ -3,7 +3,7 @@
 //! Ported from Swoosh's brevo_test.exs
 
 use missive::providers::BrevoMailer;
-use missive::{Email, Mailer};
+use missive::{Attachment, Email, Mailer};
 use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -56,6 +56,34 @@ async fn successful_delivery_returns_ok() {
     assert!(result.is_ok());
     let delivery = result.unwrap();
     assert_eq!(delivery.message_id, "<42.11@relay.example.com>");
+}
+
+#[tokio::test]
+async fn deliver_serializes_inline_attachments_as_regular_attachments() {
+    let server = MockServer::start().await;
+    let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());
+    let email = valid_email().attachment(
+        Attachment::from_bytes("logo.png", vec![1, 2, 3])
+            .inline()
+            .content_id("custom-logo"),
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .and(body_json(json!({
+            "sender": {"email": "tony.stark@example.com"},
+            "to": [{"email": "steve.rogers@example.com"}],
+            "textContent": "Hello",
+            "htmlContent": "<h1>Hello</h1>",
+            "subject": "Hello, Avengers!",
+            "attachment": [{"name": "logo.png", "content": "AQID"}]
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
 }
 
 #[tokio::test]

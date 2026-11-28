@@ -92,6 +92,12 @@ mod tests {
     feature = "smtp",
     not(all(target_family = "wasm", target_os = "unknown"))
 ))]
+mod lettre_mime;
+
+#[cfg(all(
+    feature = "smtp",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 mod smtp;
 #[cfg(all(
     feature = "smtp",

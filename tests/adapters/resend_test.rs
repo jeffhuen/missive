@@ -326,6 +326,51 @@ async fn deliver_with_custom_headers_returns_ok() {
 }
 
 #[tokio::test]
+async fn deliver_sets_content_id_only_for_inline_attachments() {
+    let server = MockServer::start().await;
+    let mailer = ResendMailer::new("test-api-key").base_url(server.uri());
+    let email = valid_email()
+        .attachment(
+            Attachment::from_bytes("logo.png", vec![1, 2, 3])
+                .inline()
+                .content_id("custom-logo"),
+        )
+        .attachment(
+            serde_json::from_value(json!({
+                "filename": "fallback.png",
+                "content_type": "image/png",
+                "data": [1, 2, 3],
+                "disposition": "Inline"
+            }))
+            .unwrap(),
+        )
+        .attachment(
+            Attachment::from_bytes("report.txt", b"Report".to_vec()).content_id("not-inline"),
+        );
+
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .and(body_json(json!({
+            "from": "tony.stark@example.com",
+            "to": ["steve.rogers@example.com"],
+            "text": "Hello",
+            "html": "<h1>Hello</h1>",
+            "subject": "Hello, Avengers!",
+            "attachments": [
+                {"filename": "logo.png", "content_type": "image/png", "content": "AQID", "content_id": "custom-logo"},
+                {"filename": "fallback.png", "content_type": "image/png", "content": "AQID", "content_id": "fallback.png"},
+                {"filename": "report.txt", "content_type": "text/plain", "content": "UmVwb3J0"}
+            ]
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+}
+
+#[tokio::test]
 async fn deliver_with_missing_lazy_attachment_returns_attachment_error() {
     let server = MockServer::start().await;
     let mailer = ResendMailer::new("re_123456789").base_url(server.uri());

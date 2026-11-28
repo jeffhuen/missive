@@ -16,25 +16,15 @@
 
 use async_trait::async_trait;
 use lettre::{
-    message::{
-        header::{ContentType, HeaderName, HeaderValue},
-        Attachment as LettreAttachment, Mailbox, MultiPart, SinglePart,
-    },
-    transport::smtp::authentication::Credentials,
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    transport::smtp::authentication::Credentials, AsyncSmtpTransport, AsyncTransport,
+    Tokio1Executor,
 };
 
-use crate::address::Address;
-use crate::attachment::AttachmentType;
-use crate::email::{Email, PreparedEmail};
+use crate::email::PreparedEmail;
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
-fn attachment_content_type(content_type: &str) -> ContentType {
-    content_type
-        .parse()
-        .unwrap_or_else(|_| "application/octet-stream".parse().expect("valid MIME type"))
-}
+use super::lettre_mime::build_message;
 
 /// SMTP email provider.
 #[must_use = "SmtpMailer values should be delivered with or stored for later use"]
@@ -62,105 +52,6 @@ impl SmtpMailer {
 
         Self { transport }
     }
-
-    /// Build a lettre Message from our Email struct.
-    async fn build_message(&self, email: &Email) -> Result<Message, MailError> {
-        let from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
-
-        if email.to.is_empty() {
-            return Err(MailError::MissingField("to"));
-        }
-
-        let mut builder = Message::builder()
-            .from(address_to_mailbox(from)?)
-            .subject(&email.subject);
-
-        // Add recipients
-        for to in &email.to {
-            builder = builder.to(address_to_mailbox(to)?);
-        }
-        for cc in &email.cc {
-            builder = builder.cc(address_to_mailbox(cc)?);
-        }
-        for bcc in &email.bcc {
-            builder = builder.bcc(address_to_mailbox(bcc)?);
-        }
-
-        // Reply-to (supports multiple, use first one for SMTP)
-        if let Some(reply_to) = email.reply_to.first() {
-            builder = builder.reply_to(address_to_mailbox(reply_to)?);
-        }
-
-        for (name, value) in &email.headers {
-            let name = HeaderName::new_from_ascii(name.clone())
-                .map_err(|_| MailError::BuildError(format!("Invalid header name: {}", name)))?;
-            builder = builder.raw_header(HeaderValue::new(name, value.clone()));
-        }
-
-        // Build body
-        let message = if email.attachments.is_empty() {
-            // Simple message without attachments
-            match (&email.html_body, &email.text_body) {
-                (Some(html), Some(text)) => builder.multipart(
-                    MultiPart::alternative_plain_html(text.clone(), html.clone()),
-                )?,
-                (Some(html), None) => builder.header(ContentType::TEXT_HTML).body(html.clone())?,
-                (None, Some(text)) => builder.header(ContentType::TEXT_PLAIN).body(text.clone())?,
-                (None, None) => builder
-                    .header(ContentType::TEXT_PLAIN)
-                    .body(String::new())?,
-            }
-        } else {
-            // Message with attachments - build mixed multipart
-            let body_part = match (&email.html_body, &email.text_body) {
-                (Some(html), Some(text)) => {
-                    MultiPart::alternative_plain_html(text.clone(), html.clone())
-                }
-                (Some(html), None) => MultiPart::mixed().singlepart(
-                    SinglePart::builder()
-                        .header(ContentType::TEXT_HTML)
-                        .body(html.clone()),
-                ),
-                (None, Some(text)) => MultiPart::mixed().singlepart(
-                    SinglePart::builder()
-                        .header(ContentType::TEXT_PLAIN)
-                        .body(text.clone()),
-                ),
-                (None, None) => MultiPart::mixed().singlepart(
-                    SinglePart::builder()
-                        .header(ContentType::TEXT_PLAIN)
-                        .body(String::new()),
-                ),
-            };
-
-            // Start with body and add attachments
-            let mut multipart = MultiPart::mixed().multipart(body_part);
-
-            for attachment in &email.attachments {
-                let data = attachment.get_data_async().await?;
-                let content_type = attachment_content_type(&attachment.content_type);
-
-                let lettre_attachment = match attachment.disposition {
-                    AttachmentType::Inline => {
-                        let cid = attachment
-                            .content_id
-                            .as_ref()
-                            .unwrap_or(&attachment.filename);
-                        LettreAttachment::new_inline(cid.clone()).body(data, content_type)
-                    }
-                    AttachmentType::Attachment => {
-                        LettreAttachment::new(attachment.filename.clone()).body(data, content_type)
-                    }
-                };
-
-                multipart = multipart.singlepart(lettre_attachment);
-            }
-
-            builder.multipart(multipart)?
-        };
-
-        Ok(message)
-    }
 }
 
 #[cfg_attr(
@@ -170,7 +61,7 @@ impl SmtpMailer {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for SmtpMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
-        let message = self.build_message(email).await?;
+        let message = build_message(email).await?;
 
         let response = self.transport.send(message).await?;
 
@@ -268,13 +159,6 @@ impl SmtpBuilder {
     }
 }
 
-/// Convert our Address to lettre's Mailbox.
-fn address_to_mailbox(addr: &Address) -> Result<Mailbox, MailError> {
-    let email = addr.to_ascii()?.parse()?;
-
-    Ok(Mailbox::new(addr.name.clone(), email))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,7 +173,6 @@ mod tests {
         ));
         fs::write(&path, b"assemble").unwrap();
 
-        let mailer = SmtpMailer::localhost();
         let email = Email::new()
             .from("tony.stark@example.com")
             .to("steve.rogers@example.com")
@@ -297,7 +180,7 @@ mod tests {
             .text_body("Hello")
             .attachment(Attachment::from_path_lazy(&path).unwrap());
 
-        let message = mailer.build_message(&email).await.unwrap();
+        let message = build_message(&email).await.unwrap();
         fs::remove_file(&path).unwrap();
 
         let raw = String::from_utf8(message.formatted()).unwrap();
@@ -312,7 +195,6 @@ mod tests {
         ));
         fs::write(&path, b"assemble").unwrap();
 
-        let mailer = SmtpMailer::localhost();
         let email = Email::new()
             .from("tony.stark@example.com")
             .to("steve.rogers@example.com")
@@ -321,13 +203,12 @@ mod tests {
             .attachment(Attachment::from_path_lazy(&path).unwrap());
         fs::remove_file(&path).unwrap();
 
-        let err = mailer.build_message(&email).await.unwrap_err();
+        let err = build_message(&email).await.unwrap_err();
         assert!(matches!(err, MailError::AttachmentFileNotFound(_)));
     }
 
     #[tokio::test]
     async fn build_message_includes_custom_headers() {
-        let mailer = SmtpMailer::localhost();
         let email = Email::new()
             .from("tony.stark@example.com")
             .to("steve.rogers@example.com")
@@ -335,7 +216,7 @@ mod tests {
             .text_body("Hello")
             .header("X-Campaign", "Avengers");
 
-        let message = mailer.build_message(&email).await.unwrap();
+        let message = build_message(&email).await.unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
 
         assert!(raw.contains("\r\nX-Campaign: Avengers\r\n"));
@@ -343,7 +224,6 @@ mod tests {
 
     #[tokio::test]
     async fn build_message_invalid_attachment_content_type_uses_octet_stream() {
-        let mailer = SmtpMailer::localhost();
         let email = Email::new()
             .from("tony.stark@example.com")
             .to("steve.rogers@example.com")
@@ -354,11 +234,103 @@ mod tests {
                     .content_type("not a valid MIME type"),
             );
 
-        let message = mailer.build_message(&email).await.unwrap();
+        let message = build_message(&email).await.unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
 
         assert!(raw.contains("Content-Type: application/octet-stream"));
         assert!(!raw.contains("Content-Type: text/plain; name=payload.bin"));
+    }
+
+    fn message_email() -> Email {
+        Email::new()
+            .from("sender@example.com")
+            .to("recipient@example.com")
+    }
+
+    #[tokio::test]
+    async fn build_message_sends_text_or_html_without_a_multipart_wrapper() {
+        for (email, content_type) in [
+            (message_email().text_body("Hello"), "text/plain"),
+            (message_email().html_body("<h1>Hello</h1>"), "text/html"),
+        ] {
+            let message = build_message(&email).await.unwrap();
+            let raw = String::from_utf8(message.formatted()).unwrap();
+            assert!(raw.contains(&format!("Content-Type: {content_type}")));
+            assert!(!raw.contains("multipart/"));
+        }
+    }
+
+    #[tokio::test]
+    async fn build_message_groups_inline_attachments_with_html() {
+        let mut fallback = Attachment::from_bytes("fallback.png", vec![1, 2, 3]).inline();
+        fallback.content_id = None;
+        let email = message_email()
+            .html_body("<img src=\"cid:logo\">")
+            .attachment(
+                Attachment::from_bytes("logo.png", vec![1, 2, 3])
+                    .inline()
+                    .content_id("<logo>"),
+            )
+            .attachment(fallback);
+
+        let message = build_message(&email).await.unwrap();
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("Content-Type: multipart/related;"));
+        assert!(!raw.contains("multipart/mixed"));
+        assert!(body.contains("Content-Type: text/html;"));
+        assert!(body.contains("Content-ID: <logo>\r\n"));
+        assert!(body.contains("Content-ID: <fallback.png>\r\n"));
+        assert_eq!(body.matches("Content-Disposition: inline\r\n").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn build_message_wraps_related_and_regular_attachments_in_mixed() {
+        let email = message_email()
+            .text_body("Logo")
+            .html_body("<img src=\"cid:logo\">")
+            .attachment(Attachment::from_bytes("report.txt", b"Report".to_vec()))
+            .attachment(
+                Attachment::from_bytes("logo.png", vec![1, 2, 3])
+                    .inline()
+                    .content_id("logo"),
+            );
+
+        let message = build_message(&email).await.unwrap();
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("Content-Type: multipart/mixed;"));
+        let related = body
+            .split_once("Content-Type: multipart/related;")
+            .unwrap()
+            .1;
+        let boundary = related
+            .split_once("boundary=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        let (related, mixed) = related.split_once(&format!("--{boundary}--\r\n")).unwrap();
+        assert!(related.contains("Content-Type: multipart/alternative;"));
+        assert!(related.contains("Content-ID: <logo>\r\n"));
+        assert!(!related.contains("Content-Disposition: attachment"));
+        assert!(mixed.contains("Content-Disposition: attachment; filename=\"report.txt\""));
+    }
+
+    #[tokio::test]
+    async fn build_message_rejects_invalid_inline_content_ids() {
+        for cid in ["<<logo>>", "", "line\r\nbreak"] {
+            let email = message_email().attachment(
+                Attachment::from_bytes("logo.png", vec![1, 2, 3])
+                    .inline()
+                    .content_id(cid),
+            );
+            assert!(matches!(
+                build_message(&email).await,
+                Err(MailError::BuildError(_))
+            ));
+        }
     }
 
     #[test]

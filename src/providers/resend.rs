@@ -242,7 +242,7 @@ impl ResendMailer {
             for a in &email.attachments {
                 // Only include content_id for inline attachments
                 let content_id = if a.is_inline() {
-                    a.content_id.clone()
+                    Some(a.content_id.as_deref().unwrap_or(&a.filename).to_owned())
                 } else {
                     None
                 };

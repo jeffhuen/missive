@@ -28,6 +28,9 @@
 //!     .provider_option("schedule_at", (Utc::now() + Duration::hours(1)).to_rfc3339());
 //! ```
 //!
+//! Brevo attachments expose only a filename and content; inline disposition and
+//! custom content IDs are not represented in its transactional email API.
+//!
 //! ## Provider Options Reference
 //!
 //! * `sender_id` (integer) - Use a sender ID instead of email address

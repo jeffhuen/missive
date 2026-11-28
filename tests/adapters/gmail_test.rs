@@ -154,6 +154,48 @@ async fn deliver_with_attachment_returns_ok() {
     assert!(result.is_ok());
 }
 
+#[tokio::test]
+async fn deliver_groups_inline_attachments_in_related() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(header("Content-Type", "message/rfc822"))
+        .and(body_string_contains("Content-ID: <logo>\r\n"))
+        .respond_with(success_response())
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let inline_only = valid_email()
+        .html_body("<img src=\"cid:logo\">")
+        .attachment(
+            Attachment::from_bytes("logo.png", vec![1, 2, 3])
+                .inline()
+                .content_id("<logo>"),
+        );
+    let mixed = inline_only
+        .clone()
+        .attachment(Attachment::from_bytes("report.txt", b"Report".to_vec()));
+    mailer.deliver(&inline_only).await.unwrap();
+    mailer.deliver(&mixed).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let inline_raw = std::str::from_utf8(&requests[0].body).unwrap();
+    let mixed_raw = std::str::from_utf8(&requests[1].body).unwrap();
+
+    let (headers, body) = inline_raw.split_once("\r\n\r\n").unwrap();
+    assert!(headers.contains("Content-Type: multipart/related;"));
+    assert!(!inline_raw.contains("multipart/mixed"));
+    assert!(body.contains("Content-Disposition: inline"));
+
+    let (headers, body) = mixed_raw.split_once("\r\n\r\n").unwrap();
+    assert!(headers.contains("Content-Type: multipart/mixed;"));
+    assert!(body.contains("Content-Type: multipart/related;"));
+    assert!(body.contains("Content-Disposition: attachment; filename=\"report.txt\""));
+}
+
 // ============================================================================
 // Error Response Tests
 // ============================================================================

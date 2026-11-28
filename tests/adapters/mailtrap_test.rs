@@ -3,7 +3,7 @@
 //! Ported from Swoosh's mailtrap_test.exs
 
 use missive::providers::MailtrapMailer;
-use missive::{Email, Mailer};
+use missive::{Attachment, Email, Mailer};
 use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -57,6 +57,51 @@ async fn successful_delivery_returns_ok() {
     assert!(result.is_ok());
     let delivery = result.unwrap();
     assert_eq!(delivery.message_id, "0c7fd939-02cf-11ed-88c2-0a58a9feac02");
+}
+
+#[tokio::test]
+async fn deliver_preserves_inline_content_id_or_falls_back_to_filename() {
+    let server = MockServer::start().await;
+    let mailer = MailtrapMailer::new("test-api-key").base_url(server.uri());
+    let email = valid_email()
+        .attachment(
+            Attachment::from_bytes("logo.png", vec![1, 2, 3])
+                .inline()
+                .content_id("custom-logo"),
+        )
+        .attachment(
+            serde_json::from_value(json!({
+                "filename": "fallback.png",
+                "content_type": "image/png",
+                "data": [1, 2, 3],
+                "disposition": "Inline"
+            }))
+            .unwrap(),
+        )
+        .attachment(
+            Attachment::from_bytes("report.txt", b"Report".to_vec()).content_id("not-inline"),
+        );
+
+    Mock::given(method("POST"))
+        .and(path("/api/send"))
+        .and(body_json(json!({
+            "from": {"email": "tony.stark@example.com"},
+            "to": [{"email": "steve.rogers@example.com"}],
+            "text": "Hello",
+            "html": "<h1>Hello</h1>",
+            "subject": "Hello, Avengers!",
+            "attachments": [
+                {"filename": "logo.png", "type": "image/png", "content": "AQID", "disposition": "inline", "content_id": "custom-logo"},
+                {"filename": "fallback.png", "type": "image/png", "content": "AQID", "disposition": "inline", "content_id": "fallback.png"},
+                {"filename": "report.txt", "type": "text/plain", "content": "UmVwb3J0", "disposition": "attachment"}
+            ]
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
 }
 
 #[tokio::test]
