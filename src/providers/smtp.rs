@@ -41,7 +41,7 @@ use crate::email::PreparedEmail;
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
-use super::lettre_mime::{BccHeader, build_message, validate_headers};
+use super::lettre_mime::{BccHeader, build_message, validate_message};
 
 /// Default network timeout for SMTP delivery (connect, TLS, auth, and DATA).
 pub(crate) const DEFAULT_SMTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -136,7 +136,7 @@ impl Mailer for SmtpMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for email in emails {
-            validate_headers(email.as_email(), BccHeader::Strip)?;
+            validate_message(email.as_email(), BccHeader::Strip)?;
         }
         Ok(())
     }
@@ -789,6 +789,72 @@ mod tests {
         assert!(
             accepted_rx.try_recv().is_err(),
             "SMTP must not open a TCP connection when batch preflight rejects duplicate headers"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn smtp_deliver_many_rejects_unrewritable_raw_recipient_duplicate_on_email_2_before_connecting()
+     {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            if let Ok((_socket, _peer)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+            }
+        });
+
+        let mailer = SmtpMailer::new("127.0.0.1", port)
+            .no_tls()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+
+        let valid = message_email().subject("Valid 1").text_body("Hi");
+        let unrewritable_cc = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .header("Cc", "alice@example.com,\u{00a0}Bob <bob@example.com>")
+            .subject("Bad raw Cc 2")
+            .text_body("Hi");
+        let invalid_cid = message_email()
+            .subject("Bad cid 2")
+            .text_body("Hi")
+            .attachment(
+                Attachment::from_bytes("logo.png", vec![1, 2, 3])
+                    .inline()
+                    .content_id("bad cid"),
+            );
+
+        for bad in [&unrewritable_cc, &invalid_cid] {
+            let err = mailer
+                .deliver_many(&[valid.clone(), bad.clone()])
+                .await
+                .expect_err("invalid email 2 must fail batch preflight before connecting");
+            assert!(
+                matches!(err, MailError::BuildError(_)),
+                "unexpected error: {err:?}"
+            );
+
+            let prepared = vec![
+                PreparedEmail::new(valid.clone()).unwrap(),
+                PreparedEmail::new(bad.clone()).unwrap(),
+            ];
+            let err_prepared = mailer
+                .deliver_many_prepared(&prepared)
+                .await
+                .expect_err("deliver_many_prepared must preflight email 2 before connecting");
+            assert!(
+                matches!(err_prepared, MailError::BuildError(_)),
+                "unexpected error: {err_prepared:?}"
+            );
+        }
+
+        assert!(
+            accepted_rx.try_recv().is_err(),
+            "SMTP must not open a TCP connection when batch preflight rejects email 2"
         );
         server.abort();
     }

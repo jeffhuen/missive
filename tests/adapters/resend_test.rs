@@ -1172,3 +1172,110 @@ async fn deliver_and_batch_reject_duplicate_headers_before_http() {
         assert!(matches!(err_prepared, MailError::UnsupportedFeature(_)));
     }
 }
+
+#[tokio::test]
+async fn deliver_http_connection_refused_strips_url_credentials_and_query_tokens() {
+    use missive::{MailerConfig, ResendConfig};
+    use std::error::Error as StdError;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let url = format!("http://alice:super_secret_pw@127.0.0.1:{port}/v1?token=secret_q");
+    let mailer = MailerConfig::Resend(ResendConfig::new("re_key").unwrap().with_base_url(url))
+        .into_mailer()
+        .unwrap();
+
+    let err = mailer
+        .deliver(&valid_email())
+        .await
+        .expect_err("connection refused must return MailError::HttpError");
+    assert!(
+        matches!(err, MailError::HttpError(_)),
+        "expected MailError::HttpError, got {err:?}"
+    );
+    assert!(StdError::source(&err).is_some());
+
+    let display = err.to_string();
+    let debug = format!("{err:?}");
+    for leaked in ["super_secret_pw", "secret_q", "alice"] {
+        assert!(
+            !display.contains(leaked),
+            "HttpError Display leaked {leaked:?}: {display}"
+        );
+        assert!(
+            !debug.contains(leaked),
+            "HttpError Debug leaked {leaked:?}: {debug}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deliver_http_timeout_and_invalid_url_strip_url_credentials_and_query_tokens() {
+    use std::error::Error as StdError;
+    use std::time::Duration;
+
+    // 1. Timeout on stalled server
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (_socket, _peer) = listener.accept().await.unwrap();
+        let _ = accepted_tx.send(());
+        let _ = release_rx.await;
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let timeout_url = format!("http://alice:super_secret_pw@127.0.0.1:{port}/v1?token=secret_q");
+    let timeout_mailer = ResendMailer::with_client("re_key", client).base_url(timeout_url);
+
+    let timeout_err = timeout_mailer
+        .deliver(&valid_email())
+        .await
+        .expect_err("stalled server must time out with MailError::HttpError");
+    let _ = tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+        .await
+        .expect("server accept should complete");
+    drop(release_tx);
+    server.await.unwrap();
+
+    assert!(
+        matches!(timeout_err, MailError::HttpError(_)),
+        "expected MailError::HttpError on timeout, got {timeout_err:?}"
+    );
+    assert!(StdError::source(&timeout_err).is_some());
+
+    // 2. Invalid URL parse/builder error
+    let invalid_mailer = ResendMailer::new("re_key")
+        .base_url("http://alice:super_secret_pw@bad host:99999/v1?token=secret_q");
+    let invalid_err = invalid_mailer
+        .deliver(&valid_email())
+        .await
+        .expect_err("invalid base URL must return MailError::HttpError");
+    assert!(
+        matches!(invalid_err, MailError::HttpError(_)),
+        "expected MailError::HttpError on invalid URL, got {invalid_err:?}"
+    );
+    assert!(StdError::source(&invalid_err).is_some());
+
+    for err in [&timeout_err, &invalid_err] {
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        for leaked in ["super_secret_pw", "secret_q", "alice"] {
+            assert!(
+                !display.contains(leaked),
+                "HttpError Display leaked {leaked:?}: {display}"
+            );
+            assert!(
+                !debug.contains(leaked),
+                "HttpError Debug leaked {leaked:?}: {debug}"
+            );
+        }
+    }
+}

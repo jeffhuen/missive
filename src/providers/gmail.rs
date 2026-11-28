@@ -48,7 +48,7 @@ use crate::email::PreparedEmail;
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
-use super::lettre_mime::{BccHeader, build_message, validate_headers};
+use super::lettre_mime::{BccHeader, build_message, validate_message};
 
 const GMAIL_API_URL: &str =
     "https://www.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=media";
@@ -100,7 +100,7 @@ impl Mailer for GmailMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for email in emails {
-            validate_headers(email.as_email(), BccHeader::Keep)?;
+            validate_message(email.as_email(), BccHeader::Keep)?;
         }
         Ok(())
     }

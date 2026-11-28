@@ -766,3 +766,169 @@ fn unique_recipients_matches_domain_case_and_idn_while_preserving_local_part_cas
         ]
     );
 }
+
+#[test]
+fn quoted_local_part_with_at_works_with_prepared_email_and_unique_recipients() {
+    use missive::PreparedEmail;
+
+    let parsed = Address::parse("\"team@ops\"@example.com").unwrap();
+    assert_eq!(parsed.email(), "\"team@ops\"@example.com");
+    assert_eq!(parsed.to_ascii().unwrap(), "\"team@ops\"@example.com");
+
+    let upper = Address::parse("\"team@ops\"@Example.COM").unwrap();
+    assert_eq!(upper.to_ascii().unwrap(), "\"team@ops\"@example.com");
+
+    let idn = Address::parse("\"team@ops\"@例え.jp").unwrap();
+    assert_eq!(idn.to_ascii().unwrap(), "\"team@ops\"@xn--r8jz45g.jp");
+
+    let email = Email::new()
+        .from("\"sender@hq\"@example.com")
+        .to("\"team@ops\"@example.com")
+        .to("\"Team@ops\"@example.com")
+        .cc("\"team@ops\"@Example.COM")
+        .bcc("\"team@ops\"@例え.jp")
+        .bcc("\"team@ops\"@xn--r8jz45g.jp")
+        .subject("Quoted local part with at")
+        .text_body("Hello");
+
+    let expected = vec![
+        "\"team@ops\"@example.com",
+        "\"Team@ops\"@example.com",
+        "\"team@ops\"@例え.jp",
+    ];
+    let unique: Vec<&str> = email
+        .unique_recipients()
+        .into_iter()
+        .map(Address::email)
+        .collect();
+    assert_eq!(unique, expected);
+
+    let prepared = PreparedEmail::new(email).unwrap();
+    let prepared_unique: Vec<&str> = prepared
+        .unique_recipients()
+        .into_iter()
+        .map(Address::email)
+        .collect();
+    assert_eq!(prepared_unique, expected);
+}
+
+// ============================================================================
+// Debug Redaction Tests
+// ============================================================================
+
+#[test]
+fn prepared_email_and_prepare_context_debug_emit_only_non_sensitive_metadata() {
+    use missive::{Attachment, PrepareContext, PreparedEmail};
+
+    let email = Email::new()
+        .from("sender@example.com")
+        .to("alice@example.com")
+        .cc("bob@example.com")
+        .bcc("carol@example.com")
+        .reply_to("reply@example.com")
+        .subject("Secret Reset Code 987654")
+        .text_body("Reset link: https://example.com/reset?token=body_secret_text")
+        .html_body("<a href=\"https://example.com/reset?token=body_secret_html\">Reset</a>")
+        .header("X-Secret-Header", "header_secret_val")
+        .attachment(Attachment::from_bytes(
+            "secret-invoice.pdf",
+            b"pdf-bytes".to_vec(),
+        ))
+        .provider_option("security_token", "aws_session_secret_123")
+        .provider_option("configuration_set_name", "my-secret-config-set");
+
+    let prepared = PreparedEmail::new(email.clone()).unwrap();
+    let ctx = PrepareContext::new(email, Some(Address::new("default@example.com")));
+
+    let prepared_debug = format!("{prepared:?}");
+    let ctx_debug = format!("{ctx:?}");
+
+    let forbidden = [
+        "aws_session_secret_123",
+        "my-secret-config-set",
+        "sender@example.com",
+        "alice@example.com",
+        "bob@example.com",
+        "carol@example.com",
+        "reply@example.com",
+        "default@example.com",
+        "Secret Reset Code 987654",
+        "body_secret_text",
+        "body_secret_html",
+        "header_secret_val",
+        "secret-invoice.pdf",
+        "applied_interceptors",
+    ];
+
+    for output in [&prepared_debug, &ctx_debug] {
+        for leaked in forbidden {
+            assert!(
+                !output.contains(leaked),
+                "Debug output leaked sensitive value {leaked:?}: {output}"
+            );
+        }
+        for expected in [
+            "has_from: true",
+            "to_count: 1",
+            "cc_count: 1",
+            "bcc_count: 1",
+            "reply_to_count: 1",
+            "attachment_count: 1",
+            "header_count: 1",
+            "provider_option_keys: [\"configuration_set_name\", \"security_token\"]",
+            "has_text_body: true",
+            "has_html_body: true",
+        ] {
+            assert!(
+                output.contains(expected),
+                "Debug output missing metadata {expected:?}: {output}"
+            );
+        }
+    }
+
+    assert!(
+        prepared_debug.contains("provider_scope: None"),
+        "PreparedEmail Debug missing provider_scope: {prepared_debug}"
+    );
+    assert!(
+        ctx_debug.contains("has_default_from: true"),
+        "PrepareContext Debug missing has_default_from: {ctx_debug}"
+    );
+}
+
+#[test]
+fn email_debug_redacts_sensitive_provider_options() {
+    let email = Email::new()
+        .from("sender@example.com")
+        .to("alice@example.com")
+        .provider_option("security_token", "aws_session_secret_123")
+        .provider_option("Authorization", "Bearer top_secret_bearer")
+        .provider_option("API_KEY", "re_live_secret_key")
+        .provider_option("webhook_secret", "whsec_secret_123")
+        .provider_option("password", "hunter2_secret")
+        .provider_option("token", "raw_token_secret")
+        .provider_option("secret", "raw_secret_val")
+        .provider_option("access_token", "access_secret_val")
+        .provider_option("signing_key", "signing_secret_val")
+        .provider_option("configuration_set_name", "my-config-set");
+
+    let debug = format!("{email:?}");
+    for leaked in [
+        "aws_session_secret_123",
+        "top_secret_bearer",
+        "re_live_secret_key",
+        "whsec_secret_123",
+        "hunter2_secret",
+        "raw_token_secret",
+        "raw_secret_val",
+        "access_secret_val",
+        "signing_secret_val",
+    ] {
+        assert!(
+            !debug.contains(leaked),
+            "Email Debug leaked sensitive provider option {leaked:?}: {debug}"
+        );
+    }
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+    assert!(debug.contains("my-config-set"), "{debug}");
+}

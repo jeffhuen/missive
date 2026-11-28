@@ -7,11 +7,11 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::attachment::{Attachment, AttachmentType};
+use crate::email::{REDACTED_PROVIDER_OPTION, is_sensitive_provider_option_key};
 use crate::error::MailError;
 use crate::storage::{MemoryStorage, Storage, StoredEmail};
 
 const DEFAULT_ATTACHMENT_CONTENT_TYPE: &str = "application/octet-stream";
-const REDACTED_PROVIDER_OPTION: &str = "[REDACTED]";
 
 // ============================================================================
 // Configuration
@@ -93,16 +93,6 @@ pub struct AttachmentInfo {
     pub headers: Vec<(String, String)>,
     /// Eagerly loaded byte size (`0` for unloaded lazy attachments).
     pub size: usize,
-}
-
-fn is_sensitive_provider_option_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "security_token" | "token" | "secret" | "password" | "api_key" | "authorization"
-    ) || lower.ends_with("_token")
-        || lower.ends_with("_secret")
-        || lower.ends_with("_key")
 }
 
 impl From<&StoredEmail> for EmailListItem {

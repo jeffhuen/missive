@@ -67,6 +67,8 @@ use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 use crate::providers::SmtpMailer;
 
+use super::lettre_mime::{BccHeader, validate_message};
+
 /// Proton Bridge email provider.
 ///
 /// A thin wrapper around [`SmtpMailer`] pre-configured for Proton Bridge's
@@ -142,7 +144,10 @@ impl ProtonBridgeBuilder {
 impl Mailer for ProtonBridgeMailer {
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
-        self.inner.validate_batch(emails)
+        for email in emails {
+            validate_message(email.as_email(), BccHeader::Strip)?;
+        }
+        Ok(())
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
@@ -192,5 +197,33 @@ mod tests {
             .validate_batch(&[valid, duplicate])
             .expect_err("duplicate header must fail batch validation");
         assert!(matches!(err, MailError::UnsupportedFeature(_)));
+    }
+
+    #[test]
+    fn validate_batch_rejects_unrewritable_raw_recipient_duplicate_on_email_2() {
+        let mailer = ProtonBridgeMailer::new("user", "pass").build().unwrap();
+        let valid = PreparedEmail::new(
+            Email::new()
+                .from("sender@example.com")
+                .to("recipient@example.com")
+                .subject("Valid"),
+        )
+        .unwrap();
+        let bad_cc = PreparedEmail::new(
+            Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .header("Cc", "alice@example.com,\u{00a0}Bob <bob@example.com>")
+                .subject("Unrewritable raw Cc"),
+        )
+        .unwrap();
+
+        let err = mailer.validate_batch(&[valid, bad_cc]).expect_err(
+            "un-rewritable raw recipient duplicate on email 2 must fail batch preflight",
+        );
+        assert!(matches!(
+            err,
+            MailError::BuildError(ref msg) if msg == "Cannot safely deduplicate raw recipient header"
+        ));
     }
 }

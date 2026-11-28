@@ -841,3 +841,62 @@ async fn deliver_and_batch_reject_duplicate_headers_before_http() {
         assert!(matches!(err_prepared, MailError::UnsupportedFeature(_)));
     }
 }
+
+#[tokio::test]
+async fn deliver_many_rejects_unparseable_non_ascii_raw_bcc_on_email_2_before_http() {
+    use missive::{Attachment, MailError, PreparedEmail};
+
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony@example.com")
+        .subject("Valid email 1")
+        .text_body("Hello");
+
+    let unparseable_non_ascii_bcc = valid.clone().header("Bcc", "not a mailbox ☃");
+    let unrewritable_raw_cc = valid
+        .clone()
+        .header("Cc", "tony@example.com,\u{00a0}Bob <bob@example.com>");
+    let invalid_inline_cid = valid.clone().attachment(
+        Attachment::from_bytes("logo.png", vec![1, 2, 3])
+            .inline()
+            .content_id("bad cid"),
+    );
+
+    for bad in [
+        &unparseable_non_ascii_bcc,
+        &unrewritable_raw_cc,
+        &invalid_inline_cid,
+    ] {
+        let err_batch = mailer
+            .deliver_many(&[valid.clone(), bad.clone()])
+            .await
+            .expect_err("invalid batch email 2 must fail preflight before sending email 1");
+        assert!(
+            matches!(err_batch, MailError::BuildError(_)),
+            "expected BuildError, got {err_batch:?}"
+        );
+
+        let prepared = vec![
+            PreparedEmail::new(valid.clone()).unwrap(),
+            PreparedEmail::new(bad.clone()).unwrap(),
+        ];
+        let err_prepared = mailer
+            .deliver_many_prepared(&prepared)
+            .await
+            .expect_err("deliver_many_prepared must preflight email 2 before sending email 1");
+        assert!(
+            matches!(err_prepared, MailError::BuildError(_)),
+            "expected BuildError, got {err_prepared:?}"
+        );
+    }
+}

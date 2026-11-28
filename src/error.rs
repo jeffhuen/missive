@@ -90,7 +90,7 @@ pub enum MailError {
     /// HTTP request failed.
     #[cfg(feature = "_http")]
     #[error("HTTP error: {0}")]
-    HttpError(#[from] reqwest::Error),
+    HttpError(#[source] reqwest::Error),
 
     /// JSON serialization/deserialization error.
     #[error("JSON error: {0}")]
@@ -271,5 +271,12 @@ impl MailError {
             MailError::BatchFailure { results, .. } => Some(results.as_slice()),
             _ => None,
         }
+    }
+}
+
+#[cfg(feature = "_http")]
+impl From<reqwest::Error> for MailError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::HttpError(err.without_url())
     }
 }

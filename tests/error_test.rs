@@ -192,3 +192,51 @@ fn provider_error_exposes_status_and_structured_code() {
     assert_eq!(MailError::NotConfigured.provider_status(), None);
     assert_eq!(MailError::NotConfigured.provider_code(), None);
 }
+
+#[cfg(feature = "resend")]
+#[tokio::test]
+async fn http_error_strips_url_credentials_and_preserves_source_chain() {
+    use missive::{Email, MailerConfig, ResendConfig};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let url = format!("http://alice:super_secret_pw@127.0.0.1:{port}/v1?token=secret_q");
+    let mailer = MailerConfig::Resend(ResendConfig::new("re_key").unwrap().with_base_url(url))
+        .into_mailer()
+        .unwrap();
+
+    let email = Email::new()
+        .from("sender@example.com")
+        .to("recipient@example.com")
+        .subject("HTTP error URL stripping")
+        .text_body("Hello");
+
+    let err = mailer
+        .deliver(&email)
+        .await
+        .expect_err("delivery to closed loopback port must fail with HttpError");
+    assert!(
+        matches!(err, MailError::HttpError(_)),
+        "expected MailError::HttpError, got {err:?}"
+    );
+    assert_eq!(err.kind(), "http_error");
+    assert!(
+        StdError::source(&err).is_some(),
+        "HttpError must preserve reqwest::Error source chain"
+    );
+
+    let display = err.to_string();
+    let debug = format!("{err:?}");
+    for leaked in ["super_secret_pw", "secret_q", "alice"] {
+        assert!(
+            !display.contains(leaked),
+            "HttpError Display leaked {leaked:?}: {display}"
+        );
+        assert!(
+            !debug.contains(leaked),
+            "HttpError Debug leaked {leaked:?}: {debug}"
+        );
+    }
+}

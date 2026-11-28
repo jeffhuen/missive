@@ -332,7 +332,7 @@ pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, Mail
         ));
     }
 
-    let Some((local_part, domain)) = email.split_once('@') else {
+    let Some((local_part, domain)) = email.rsplit_once('@') else {
         return Err(MailError::InvalidAddress(
             "email address is missing '@' separator".into(),
         ));
@@ -350,12 +350,6 @@ pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, Mail
         ));
     }
 
-    if domain.contains('@') {
-        return Err(MailError::InvalidAddress(
-            "email address contains multiple '@' separators".into(),
-        ));
-    }
-
     if domain.chars().any(char::is_whitespace) {
         return Err(MailError::InvalidAddress(
             "email address domain must not contain whitespace".into(),
@@ -364,6 +358,11 @@ pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, Mail
 
     let is_quoted_local =
         local_part.len() >= 2 && local_part.starts_with('"') && local_part.ends_with('"');
+    if !is_quoted_local && local_part.contains('@') {
+        return Err(MailError::InvalidAddress(
+            "email address contains multiple '@' separators".into(),
+        ));
+    }
     if !is_quoted_local && local_part.chars().any(char::is_whitespace) {
         return Err(MailError::InvalidAddress(
             "email address must not contain whitespace in unquoted local part".into(),
@@ -1345,5 +1344,65 @@ mod tests {
             Address::new("User@BAD..EXAMPLE.COM").normalized_mailbox_key(),
             "User@bad..example.com"
         );
+    }
+
+    #[test]
+    fn test_quoted_local_part_with_at_symbol_is_accepted_and_normalized() {
+        let ascii = Address::parse("\"team@ops\"@example.com").unwrap();
+        assert_eq!(ascii.email(), "\"team@ops\"@example.com");
+        assert_eq!(ascii.to_ascii().unwrap(), "\"team@ops\"@example.com");
+        assert!(ascii.validate().is_ok());
+
+        let parsed: Address = "\"team@ops\"@example.com".parse().unwrap();
+        assert_eq!(parsed.email(), "\"team@ops\"@example.com");
+
+        let upper = Address::parse("\"team@ops\"@Example.COM").unwrap();
+        assert_eq!(upper.to_ascii().unwrap(), "\"team@ops\"@example.com");
+        assert!(upper.validate().is_ok());
+
+        let idn = Address::parse("\"team@ops\"@例え.jp").unwrap();
+        assert_eq!(idn.to_ascii().unwrap(), "\"team@ops\"@xn--r8jz45g.jp");
+        assert!(idn.validate().is_ok());
+
+        let ip_literal = Address::parse("\"team@ops\"@[127.0.0.1]").unwrap();
+        assert_eq!(ip_literal.to_ascii().unwrap(), "\"team@ops\"@[127.0.0.1]");
+        assert!(ip_literal.validate().is_ok());
+
+        assert_eq!(
+            ascii.normalized_mailbox_key(),
+            upper.normalized_mailbox_key()
+        );
+        assert_eq!(
+            idn.normalized_mailbox_key(),
+            Address::new("\"team@ops\"@xn--r8jz45g.jp").normalized_mailbox_key()
+        );
+        assert_ne!(
+            Address::parse("\"Team@ops\"@example.com")
+                .unwrap()
+                .normalized_mailbox_key(),
+            ascii.normalized_mailbox_key()
+        );
+
+        for invalid in [
+            "team@ops@example.com",
+            "\"team\"@ops@example.com",
+            "\"team\"@\"ops\"@example.com",
+            "\"team@ops\"@",
+            "\"team@ops\"@bad..example.com",
+            "\"team@ops\"@ex ample.com",
+            "\"team\r\n@ops\"@example.com",
+        ] {
+            assert!(
+                matches!(Address::parse(invalid), Err(MailError::InvalidAddress(_))),
+                "expected InvalidAddress for {invalid:?}"
+            );
+            assert!(
+                matches!(
+                    Address::new(invalid).to_ascii(),
+                    Err(MailError::InvalidAddress(_))
+                ),
+                "expected to_ascii InvalidAddress for {invalid:?}"
+            );
+        }
     }
 }

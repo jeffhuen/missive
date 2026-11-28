@@ -6,14 +6,14 @@ use std::collections::HashSet;
 use lettre::{
     Message,
     message::{
-        Attachment as LettreAttachment, Mailbox, Mailboxes, MultiPart, MultiPartBuilder,
-        SinglePart,
+        Attachment as LettreAttachment, Mailbox, Mailboxes, MessageBuilder, MultiPart,
+        MultiPartBuilder, SinglePart,
         header::{ContentType, HeaderName, HeaderValue},
     },
 };
 
 use crate::address::Address;
-use crate::attachment::AttachmentType;
+use crate::attachment::{Attachment, AttachmentType};
 use crate::email::Email;
 use crate::error::MailError;
 
@@ -44,14 +44,23 @@ impl BccHeader {
     }
 }
 
-pub(super) fn validate_headers(email: &Email, bcc_header: BccHeader) -> Result<(), MailError> {
+pub(super) fn validate_message(email: &Email, bcc_header: BccHeader) -> Result<(), MailError> {
+    let builder = prepare_message_builder(email, bcc_header)?;
+    validate_attachments(email)?;
+    let _ = builder
+        .header(ContentType::TEXT_PLAIN)
+        .body(String::new())?;
+    Ok(())
+}
+
+fn validate_headers(email: &Email, bcc_header: BccHeader) -> Result<(), MailError> {
     super::ensure_unique_header_names(&email.headers, bcc_header.provider_label())
 }
 
-pub(super) async fn build_message(
+fn prepare_message_builder(
     email: &Email,
     bcc_header: BccHeader,
-) -> Result<Message, MailError> {
+) -> Result<MessageBuilder, MailError> {
     let from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
     if email.to.is_empty() {
         return Err(MailError::MissingField("to"));
@@ -179,6 +188,55 @@ pub(super) async fn build_message(
         builder = builder.raw_header(HeaderValue::new(name, header_value));
     }
 
+    Ok(builder)
+}
+
+fn parse_attachment_content_type(attachment: &Attachment) -> Result<ContentType, MailError> {
+    attachment
+        .content_type
+        .parse()
+        .or_else(|_| ContentType::parse("application/octet-stream"))
+        .map_err(|_| MailError::BuildError("Invalid attachment content type".into()))
+}
+
+fn validate_inline_content_id(attachment: &Attachment) -> Result<&str, MailError> {
+    let cid = attachment
+        .content_id
+        .as_deref()
+        .unwrap_or(&attachment.filename);
+    let cid = cid
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(cid);
+    if cid.is_empty()
+        || !cid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.@".contains(&b))
+    {
+        return Err(MailError::BuildError(
+            "Invalid attachment content ID. Set a safe ASCII content_id such as logo.png".into(),
+        ));
+    }
+    Ok(cid)
+}
+
+fn validate_attachments(email: &Email) -> Result<(), MailError> {
+    for attachment in &email.attachments {
+        let _ = parse_attachment_content_type(attachment)?;
+        if matches!(attachment.disposition, AttachmentType::Inline) {
+            let _ = validate_inline_content_id(attachment)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn build_message(
+    email: &Email,
+    bcc_header: BccHeader,
+) -> Result<Message, MailError> {
+    let builder = prepare_message_builder(email, bcc_header)?;
+    validate_attachments(email)?;
+
     let (mut body, root_type) = match (&email.html_body, &email.text_body) {
         (Some(html), Some(text)) => (
             Body::Multi(MultiPart::alternative_plain_html(
@@ -200,30 +258,10 @@ pub(super) async fn build_message(
     let mut regular = Vec::new();
     for attachment in &email.attachments {
         let data = attachment.get_data_async().await?;
-        let content_type = attachment
-            .content_type
-            .parse()
-            .or_else(|_| ContentType::parse("application/octet-stream"))
-            .map_err(|_| MailError::BuildError("Invalid attachment content type".into()))?;
+        let content_type = parse_attachment_content_type(attachment)?;
         match attachment.disposition {
             AttachmentType::Inline => {
-                let cid = attachment
-                    .content_id
-                    .as_deref()
-                    .unwrap_or(&attachment.filename);
-                let cid = cid
-                    .strip_prefix('<')
-                    .and_then(|s| s.strip_suffix('>'))
-                    .unwrap_or(cid);
-                if cid.is_empty()
-                    || !cid
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.@".contains(&b))
-                {
-                    return Err(MailError::BuildError(
-                        "Invalid attachment content ID. Set a safe ASCII content_id such as logo.png".into(),
-                    ));
-                }
+                let cid = validate_inline_content_id(attachment)?;
                 inline.push(LettreAttachment::new_inline(cid.to_owned()).body(data, content_type));
             }
             AttachmentType::Attachment => regular
@@ -1550,5 +1588,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn validate_message_catches_non_io_build_errors_without_reading_attachments() {
+        let base = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .subject("Preflight")
+            .text_body("Hello");
+
+        // Unparseable non-ASCII raw Bcc fails Keep (Gmail) and passes Strip (SMTP)
+        let bad_bcc = base.clone().header("Bcc", "not a mailbox ☃");
+        assert!(matches!(
+            validate_message(&bad_bcc, BccHeader::Keep),
+            Err(MailError::BuildError(ref msg)) if msg == "Cannot safely encode non-ASCII raw Bcc header"
+        ));
+        assert!(validate_message(&bad_bcc, BccHeader::Strip).is_ok());
+
+        // Un-rewritable raw recipient duplicate fails both modes
+        let bad_cc = base
+            .clone()
+            .header("Cc", "alice@example.com,\u{00a0}Bob <bob@example.com>");
+        for mode in [BccHeader::Strip, BccHeader::Keep] {
+            assert!(matches!(
+                validate_message(&bad_cc, mode),
+                Err(MailError::BuildError(ref msg)) if msg == "Cannot safely deduplicate raw recipient header"
+            ));
+        }
+
+        // Invalid inline attachment content_id fails both modes
+        let bad_cid = base.clone().attachment(
+            Attachment::from_bytes("logo.png", vec![1, 2, 3])
+                .inline()
+                .content_id("bad cid"),
+        );
+        for mode in [BccHeader::Strip, BccHeader::Keep] {
+            assert!(matches!(
+                validate_message(&bad_cid, mode),
+                Err(MailError::BuildError(_))
+            ));
+        }
+
+        // Invalid custom header name fails both modes
+        let bad_header_name = base.clone().header("X Bad", "value");
+        for mode in [BccHeader::Strip, BccHeader::Keep] {
+            assert!(matches!(
+                validate_message(&bad_header_name, mode),
+                Err(MailError::BuildError(_))
+            ));
+        }
+
+        // Unparseable raw To override with no Cc/Bcc fails envelope construction in both modes
+        let no_envelope_to = base.clone().header("To", "undisclosed-recipients:;");
+        for mode in [BccHeader::Strip, BccHeader::Keep] {
+            assert!(matches!(
+                validate_message(&no_envelope_to, mode),
+                Err(MailError::LettreBuildError(_))
+            ));
+        }
+
+        // Lazy attachment with deleted file passes sync preflight (no file I/O)
+        // and only fails when build_message reads the file.
+        let path = std::env::temp_dir().join(format!(
+            "missive-lettre-mime-preflight-lazy-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"payload").unwrap();
+        let lazy_email = base
+            .clone()
+            .attachment(Attachment::from_path_lazy(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(validate_message(&lazy_email, BccHeader::Strip).is_ok());
+        assert!(validate_message(&lazy_email, BccHeader::Keep).is_ok());
+        assert!(matches!(
+            build_message(&lazy_email, BccHeader::Strip).await,
+            Err(MailError::AttachmentFileNotFound(_))
+        ));
     }
 }

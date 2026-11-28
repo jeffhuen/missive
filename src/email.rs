@@ -99,7 +99,7 @@ type ProviderState = Arc<dyn Any + Send + Sync>;
 ///
 /// Use [`Email::unique_recipients`] to inspect the deduplicated configured
 /// top-level `to`, `cc`, and `bcc` recipient list in `To -> Cc -> Bcc` order.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Email {
     /// Sender address
     pub(crate) from: Option<Address>,
@@ -128,6 +128,75 @@ pub struct Email {
     pub(crate) private: HashMap<String, serde_json::Value>,
     /// Provider-specific options (e.g., tracking, tags, templates)
     pub(crate) provider_options: HashMap<String, serde_json::Value>,
+}
+
+pub(crate) const REDACTED_PROVIDER_OPTION: &str = "[REDACTED]";
+
+pub(crate) fn is_sensitive_provider_option_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "security_token" | "token" | "secret" | "password" | "api_key" | "authorization"
+    ) || lower.ends_with("_token")
+        || lower.ends_with("_secret")
+        || lower.ends_with("_key")
+}
+
+struct RedactedProviderOptions<'a>(&'a HashMap<String, serde_json::Value>);
+
+impl std::fmt::Debug for RedactedProviderOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (key, value) in self.0 {
+            if is_sensitive_provider_option_key(key) {
+                map.entry(key, &REDACTED_PROVIDER_OPTION);
+            } else {
+                map.entry(key, value);
+            }
+        }
+        map.finish()
+    }
+}
+
+fn debug_email_metadata(debug: &mut std::fmt::DebugStruct<'_, '_>, email: &Email) {
+    let mut provider_option_keys: Vec<&str> =
+        email.provider_options.keys().map(String::as_str).collect();
+    provider_option_keys.sort_unstable();
+
+    debug
+        .field("has_from", &email.from.is_some())
+        .field("to_count", &email.to.len())
+        .field("cc_count", &email.cc.len())
+        .field("bcc_count", &email.bcc.len())
+        .field("reply_to_count", &email.reply_to.len())
+        .field("attachment_count", &email.attachments.len())
+        .field("header_count", &email.headers.len())
+        .field("provider_option_keys", &provider_option_keys)
+        .field("has_text_body", &email.text_body.is_some())
+        .field("has_html_body", &email.html_body.is_some());
+}
+
+impl std::fmt::Debug for Email {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Email")
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("cc", &self.cc)
+            .field("bcc", &self.bcc)
+            .field("reply_to", &self.reply_to)
+            .field("subject", &self.subject)
+            .field("text_body", &self.text_body)
+            .field("html_body", &self.html_body)
+            .field("attachments", &self.attachments)
+            .field("headers", &self.headers)
+            .field("assigns", &self.assigns)
+            .field("private", &self.private)
+            .field(
+                "provider_options",
+                &RedactedProviderOptions(&self.provider_options),
+            )
+            .finish()
+    }
 }
 
 /// An email that has passed Missive's shared delivery validation.
@@ -171,10 +240,10 @@ pub struct PreparedEmail {
 
 impl std::fmt::Debug for PreparedEmail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreparedEmail")
-            .field("email", &self.email)
-            .field("provider_scope", &self.provider_scope)
-            .finish_non_exhaustive()
+        let mut debug = f.debug_struct("PreparedEmail");
+        debug.field("provider_scope", &self.provider_scope);
+        debug_email_metadata(&mut debug, &self.email);
+        debug.finish_non_exhaustive()
     }
 }
 
@@ -253,10 +322,10 @@ impl PrepareContext {
 
 impl std::fmt::Debug for PrepareContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PrepareContext")
-            .field("email", &self.email)
-            .field("default_from", &self.default_from)
-            .finish_non_exhaustive()
+        let mut debug = f.debug_struct("PrepareContext");
+        debug.field("has_default_from", &self.default_from.is_some());
+        debug_email_metadata(&mut debug, &self.email);
+        debug.finish_non_exhaustive()
     }
 }
 
