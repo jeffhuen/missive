@@ -334,19 +334,22 @@ fn is_valid_rfc2047_part(part: &str) -> bool {
 }
 
 fn contains_rfc2047_encoded_word(mut input: &str) -> bool {
-    while let Some(idx) = input.find("=?") {
-        let after_start = &input[idx + 2..];
+    while let Some((_, after_start)) = input.split_once("=?") {
         let is_encoded_word = after_start
             .split_once('?')
             .and_then(|(charset, rest)| {
-                let (encoding, rest) = rest.split_once('?')?;
-                let (encoded_text, _) = rest.split_once("?=")?;
-                Some((charset, encoding, encoded_text))
+                let after_encoding = rest
+                    .strip_prefix("B?")
+                    .or_else(|| rest.strip_prefix("b?"))
+                    .or_else(|| rest.strip_prefix("Q?"))
+                    .or_else(|| rest.strip_prefix("q?"))?;
+                let (encoded_text, after_question) = after_encoding.split_once('?')?;
+                after_question
+                    .starts_with('=')
+                    .then_some((charset, encoded_text))
             })
-            .is_some_and(|(charset, encoding, encoded_text)| {
-                matches!(encoding, "B" | "b" | "Q" | "q")
-                    && is_valid_rfc2047_part(charset)
-                    && is_valid_rfc2047_part(encoded_text)
+            .is_some_and(|(charset, encoded_text)| {
+                is_valid_rfc2047_part(charset) && is_valid_rfc2047_part(encoded_text)
             });
         if is_encoded_word {
             return true;
@@ -1292,5 +1295,22 @@ mod tests {
             header_line(&headers, "Bcc"),
             Some("Bcc: undisclosed-recipients:;")
         );
+    }
+
+    #[test]
+    fn contains_rfc2047_encoded_word_handles_repeated_incomplete_starts_and_embedded_tokens() {
+        let repeated_incomplete = "=?a?b?".repeat(10_000);
+        assert!(!contains_rfc2047_encoded_word(&repeated_incomplete));
+        assert!(!contains_rfc2047_encoded_word("José=?"));
+        assert!(!contains_rfc2047_encoded_word("=?UTF-8?B??="));
+        assert!(!contains_rfc2047_encoded_word("=?UTF-8?B?a b?="));
+        assert!(!contains_rfc2047_encoded_word("=?UTF-8?B?a?b?="));
+        assert!(!contains_rfc2047_encoded_word("=?UTF-8?X?YQ==?="));
+
+        assert!(contains_rfc2047_encoded_word("=?a?b?=?UTF-8?B?Sm9zw6k=?="));
+        assert!(contains_rfc2047_encoded_word(
+            "=?UTF-8?B?a?b?==?UTF-8?B?YQ==?="
+        ));
+        assert!(contains_rfc2047_encoded_word("=?utf-8?q?Jos=C3=A9?="));
     }
 }
