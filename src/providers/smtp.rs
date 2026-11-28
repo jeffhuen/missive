@@ -24,8 +24,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lettre::{
-    transport::smtp::authentication::Credentials, AsyncSmtpTransport, AsyncTransport,
-    Tokio1Executor,
+    address::Envelope,
+    transport::smtp::{
+        authentication::{Credentials, DEFAULT_MECHANISMS},
+        client::{AsyncSmtpConnection, Tls, TlsParameters},
+        extension::ClientId,
+        response::Response,
+    },
 };
 
 use crate::email::PreparedEmail;
@@ -34,8 +39,11 @@ use crate::mailer::{DeliveryResult, Mailer};
 
 use super::lettre_mime::build_message;
 
-/// Default network timeout for SMTP connections.
+/// Default network timeout for SMTP delivery (connect, TLS, auth, and DATA).
 const DEFAULT_SMTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Best-effort timeout for sending QUIT after the server accepts DATA with 250.
+const SMTP_QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Standard port for implicit TLS SMTP submission (RFC 8314).
 const SMTP_IMPLICIT_TLS_PORT: u16 = 465;
@@ -43,7 +51,11 @@ const SMTP_IMPLICIT_TLS_PORT: u16 = 465;
 /// SMTP email provider.
 #[must_use = "SmtpMailer values should be delivered with or stored for later use"]
 pub struct SmtpMailer {
-    transport: AsyncSmtpTransport<Tokio1Executor>,
+    host: String,
+    port: u16,
+    hello_name: ClientId,
+    credentials: Option<Credentials>,
+    tls: Tls,
     timeout: Option<Duration>,
 }
 
@@ -66,15 +78,45 @@ impl SmtpMailer {
 
     /// Create a new SMTP mailer for localhost (no TLS, no auth, 30-second timeout).
     pub fn localhost() -> Self {
-        let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("localhost")
-            .port(25)
-            .timeout(Some(DEFAULT_SMTP_TIMEOUT))
-            .build();
-
         Self {
-            transport,
+            host: "localhost".to_string(),
+            port: 25,
+            hello_name: ClientId::default(),
+            credentials: None,
+            tls: Tls::None,
             timeout: Some(DEFAULT_SMTP_TIMEOUT),
         }
+    }
+
+    async fn send_before_quit(
+        &self,
+        envelope: &Envelope,
+        formatted: &[u8],
+    ) -> Result<(AsyncSmtpConnection, Response), MailError> {
+        let implicit_tls = match &self.tls {
+            Tls::Wrapper(tls_parameters) => Some(tls_parameters.clone()),
+            _ => None,
+        };
+        let mut conn = AsyncSmtpConnection::connect_tokio1(
+            (self.host.as_str(), self.port),
+            self.timeout,
+            &self.hello_name,
+            implicit_tls,
+            None,
+        )
+        .await?;
+
+        if let Tls::Required(tls_parameters) = &self.tls {
+            conn.starttls(tls_parameters.clone(), &self.hello_name)
+                .await?;
+        }
+
+        if let Some(credentials) = &self.credentials {
+            conn.auth(DEFAULT_MECHANISMS, credentials).await?;
+        }
+
+        let response = conn.send(envelope, formatted).await?;
+        Ok((conn, response))
     }
 }
 
@@ -86,15 +128,25 @@ impl SmtpMailer {
 impl Mailer for SmtpMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         let message = build_message(email).await?;
+        let envelope = message.envelope();
+        let formatted = message.formatted();
 
-        let response = match self.timeout {
-            Some(timeout) => tokio::time::timeout(timeout, self.transport.send(message))
+        let send_future = self.send_before_quit(envelope, &formatted);
+        let (mut conn, response) = match self.timeout {
+            Some(timeout) => tokio::time::timeout(timeout, send_future)
                 .await
                 .map_err(|_| {
                     MailError::SendError(format!("SMTP delivery timed out after {timeout:?}"))
                 })??,
-            None => self.transport.send(message).await?,
+            None => send_future.await?,
         };
+
+        // DATA has already been accepted with 250; bound QUIT cleanup separately
+        // and ignore QUIT timeouts or errors so accepted mail is not reported failed.
+        let quit_timeout = self
+            .timeout
+            .map_or(SMTP_QUIT_TIMEOUT, |timeout| timeout.min(SMTP_QUIT_TIMEOUT));
+        let _ = tokio::time::timeout(quit_timeout, conn.abort()).await;
 
         // Extract message ID from SMTP response, or generate one
         let message_id = response
@@ -184,20 +236,18 @@ impl SmtpBuilder {
     /// never silently downgraded; use [`SmtpBuilder::no_tls`] for explicit
     /// plaintext SMTP.
     pub fn build(self) -> Result<SmtpMailer, MailError> {
-        let mut transport = match self.tls {
-            TlsMode::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.host),
-            TlsMode::StartTls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.host)?,
-            TlsMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&self.host)?,
-        }
-        .port(self.port)
-        .timeout(self.timeout);
-
-        if let Some(creds) = self.credentials {
-            transport = transport.credentials(creds);
-        }
+        let tls = match self.tls {
+            TlsMode::None => Tls::None,
+            TlsMode::StartTls => Tls::Required(TlsParameters::new(self.host.clone())?),
+            TlsMode::Tls => Tls::Wrapper(TlsParameters::new(self.host.clone())?),
+        };
 
         Ok(SmtpMailer {
-            transport: transport.build(),
+            host: self.host,
+            port: self.port,
+            hello_name: ClientId::default(),
+            credentials: self.credentials,
+            tls,
             timeout: self.timeout,
         })
     }
@@ -445,9 +495,8 @@ mod tests {
         assert_eq!(builder.tls, TlsMode::Tls);
 
         let mailer = builder.build().unwrap();
-        let transport = format!("{:?}", mailer.transport);
-        assert!(transport.contains("port: 465"), "{transport}");
-        assert!(transport.contains("tls: Wrapper"), "{transport}");
+        assert_eq!(mailer.port, 465);
+        assert!(matches!(mailer.tls, Tls::Wrapper(_)));
     }
 
     #[test]
@@ -456,9 +505,8 @@ mod tests {
         assert_eq!(builder.tls, TlsMode::StartTls);
 
         let mailer = builder.build().unwrap();
-        let transport = format!("{:?}", mailer.transport);
-        assert!(transport.contains("port: 587"), "{transport}");
-        assert!(transport.contains("tls: Required"), "{transport}");
+        assert_eq!(mailer.port, 587);
+        assert!(matches!(mailer.tls, Tls::Required(_)));
     }
 
     #[test]
@@ -472,20 +520,23 @@ mod tests {
             assert_eq!(builder.timeout, Some(DEFAULT_SMTP_TIMEOUT));
 
             let mailer = builder.build().unwrap();
+            assert_eq!(mailer.port, port);
             assert_eq!(mailer.timeout, Some(DEFAULT_SMTP_TIMEOUT));
-            let transport = format!("{:?}", mailer.transport);
-            assert!(transport.contains("timeout: Some(30s)"), "{transport}");
+            match mode {
+                TlsMode::None => assert!(matches!(mailer.tls, Tls::None)),
+                TlsMode::StartTls => assert!(matches!(mailer.tls, Tls::Required(_))),
+                TlsMode::Tls => assert!(matches!(mailer.tls, Tls::Wrapper(_))),
+            }
         }
     }
 
     #[test]
     fn smtp_localhost_sets_default_timeout() {
         let mailer = SmtpMailer::localhost();
+        assert_eq!(mailer.host, "localhost");
+        assert_eq!(mailer.port, 25);
+        assert!(matches!(mailer.tls, Tls::None));
         assert_eq!(mailer.timeout, Some(DEFAULT_SMTP_TIMEOUT));
-        let transport = format!("{:?}", mailer.transport);
-
-        assert!(transport.contains("port: 25"), "{transport}");
-        assert!(transport.contains("timeout: Some(30s)"), "{transport}");
     }
 
     #[test]
@@ -496,8 +547,6 @@ mod tests {
 
         let mailer = builder.build().unwrap();
         assert_eq!(mailer.timeout, Some(custom));
-        let transport = format!("{:?}", mailer.transport);
-        assert!(transport.contains("timeout: Some(7s)"), "{transport}");
     }
 
     #[test]
@@ -507,8 +556,6 @@ mod tests {
 
         let mailer = builder.build().unwrap();
         assert_eq!(mailer.timeout, None);
-        let transport = format!("{:?}", mailer.transport);
-        assert!(transport.contains("timeout: None"), "{transport}");
     }
 
     #[tokio::test]
@@ -533,11 +580,17 @@ mod tests {
             PreparedEmail::new(message_email().subject("Timeout test").text_body("Hello")).unwrap();
 
         let started = std::time::Instant::now();
-        let err = mailer.deliver_prepared(&prepared).await.unwrap_err();
+        let err = tokio::time::timeout(Duration::from_secs(2), mailer.deliver_prepared(&prepared))
+            .await
+            .expect("deliver_prepared should time out instead of hanging")
+            .unwrap_err();
         let elapsed = started.elapsed();
 
+        let accepted = tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("server accept signal should not hang");
         assert!(
-            accepted_rx.await.is_ok(),
+            accepted.is_ok(),
             "server should have accepted TCP before SMTP greeting timed out"
         );
         drop(release_tx);
@@ -551,6 +604,118 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "delivery should time out promptly, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn smtp_deliver_succeeds_when_server_withholds_quit_reply_after_data_250() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (quit_seen_tx, quit_seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (socket, _peer) = listener.accept().await.unwrap();
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+
+            writer
+                .write_all(b"220 localhost ESMTP test\r\n")
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // EHLO
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.to_ascii_uppercase().starts_with("EHLO"), "{line}");
+            writer.write_all(b"250 localhost\r\n").await.unwrap();
+            writer.flush().await.unwrap();
+
+            // MAIL FROM
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(
+                line.to_ascii_uppercase().starts_with("MAIL FROM:"),
+                "{line}"
+            );
+            writer.write_all(b"250 OK\r\n").await.unwrap();
+            writer.flush().await.unwrap();
+
+            // RCPT TO
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.to_ascii_uppercase().starts_with("RCPT TO:"), "{line}");
+            writer.write_all(b"250 OK\r\n").await.unwrap();
+            writer.flush().await.unwrap();
+
+            // DATA
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.to_ascii_uppercase(), "DATA\r\n");
+            writer
+                .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // Read message body until CRLF.CRLF
+            loop {
+                line.clear();
+                let read = reader.read_line(&mut line).await.unwrap();
+                assert!(read > 0, "unexpected EOF while reading DATA");
+                if line == ".\r\n" {
+                    break;
+                }
+            }
+            writer
+                .write_all(b"250 2.0.0 Ok: queued as msg-123\r\n")
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // Read QUIT and intentionally withhold any reply until released.
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.to_ascii_uppercase(), "QUIT\r\n");
+            let _ = quit_seen_tx.send(());
+            let _ = release_rx.await;
+        });
+
+        let mailer = SmtpMailer::new("127.0.0.1", port)
+            .no_tls()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let prepared = PreparedEmail::new(
+            message_email()
+                .subject("Stalled QUIT test")
+                .text_body("Hello"),
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), mailer.deliver_prepared(&prepared))
+                .await
+                .expect("deliver_prepared should not hang on stalled QUIT")
+                .expect("accepted DATA 250 should succeed even if QUIT stalls");
+        let elapsed = started.elapsed();
+
+        let quit_seen = tokio::time::timeout(Duration::from_secs(2), quit_seen_rx)
+            .await
+            .expect("server should have observed QUIT");
+        assert!(quit_seen.is_ok());
+        drop(release_tx);
+        server.await.unwrap();
+
+        assert_eq!(result.message_id, "2.0.0 Ok: queued as msg-123");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "delivery should return promptly after stalled QUIT, took {elapsed:?}"
         );
     }
 }
