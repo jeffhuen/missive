@@ -195,14 +195,14 @@ fn render_index_renders_emails_escapes_html_and_sandboxes_iframe() {
     assert!(html.contains("3 messages"));
     assert!(html.contains("&lt;b&gt;Urgent&lt;/b&gt; &amp; &#x27;quoted&#x27;"));
     assert!(!html.contains("<b>Urgent</b>"));
-    assert!(html.contains(r#"<iframe src="${basePath}/${emailId}/html" sandbox=""></iframe>"#));
+    assert!(html.contains(r#"<iframe src="${htmlUrl}" sandbox=""></iframe>"#));
     assert!(!html.contains("allow-same-origin"));
     assert!(!html.contains("allow-scripts"));
 }
 
 #[test]
-fn render_index_escapes_malicious_email_id_without_inline_onclick() {
-    let malicious_id = "\"><script>alert(1)</script>'\"";
+fn render_index_escapes_malicious_email_id_and_guards_fetch_and_detail_urls() {
+    let malicious_id = "../admin\" onclick=\"x\"><script>alert(1)</script>'";
     let item = EmailListItem {
         id: malicious_id.to_string(),
         subject: "Untrusted ID".to_string(),
@@ -221,12 +221,24 @@ fn render_index_escapes_malicious_email_id_without_inline_onclick() {
 
     let html = core::render_index(&[item], None, None);
 
-    assert!(
-        html.contains(r#"data-id="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&#x27;&quot;""#)
-    );
+    assert!(html.contains(
+        r#"data-id="../admin&quot; onclick=&quot;x&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&#x27;""#
+    ));
     assert!(!html.contains("<script>alert(1)</script>"));
     assert!(!html.contains("onclick=\"selectEmail("));
     assert!(html.contains("addEventListener('click'"));
+    assert!(html.contains("function isValidEmailId(id)"));
+    assert!(html.contains("function isValidAttachmentIndex(index)"));
+    assert!(html.contains("if (!isValidEmailId(id))"));
+    assert!(html.contains("fetch(`${basePath}/${encodeURIComponent(id)}`)"));
+    assert!(html.contains("if (!email || !isValidEmailId(email.id))"));
+    assert!(html.contains("const htmlUrl = escapeHtml(`${basePath}/${encodedId}/html`);"));
+    assert!(html.contains(
+        "const attachmentUrl = escapeHtml(`${basePath}/${encodedId}/attachments/${att.index}`);"
+    ));
+    assert!(!html.contains("fetch(`${basePath}/${id}`)"));
+    assert!(!html.contains("src=\"${basePath}/${emailId}/html\""));
+    assert!(!html.contains("href=\"${basePath}/${email.id}/attachments/${att.index}\""));
 }
 
 #[test]

@@ -60,8 +60,18 @@ function formatRelativeDate(isoString) {
 }
 
 // ============================================================================
-// State
+// State & Validation
 // ============================================================================
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidEmailId(id) {
+    return typeof id === 'string' && UUID_RE.test(id);
+}
+
+function isValidAttachmentIndex(index) {
+    return Number.isInteger(index) && index >= 0;
+}
 
 let currentEmailId = null;
 const basePath = window.location.pathname.replace(/\/?$/, '');
@@ -71,6 +81,10 @@ const basePath = window.location.pathname.replace(/\/?$/, '');
 // ============================================================================
 
 async function selectEmail(id) {
+    if (!isValidEmailId(id)) {
+        return;
+    }
+
     // Update selection UI
     document.querySelectorAll('.email-item').forEach(item => {
         item.classList.toggle('selected', item.dataset.id === id);
@@ -79,7 +93,7 @@ async function selectEmail(id) {
     currentEmailId = id;
 
     try {
-        const response = await fetch(`${basePath}/${id}`);
+        const response = await fetch(`${basePath}/${encodeURIComponent(id)}`);
         if (!response.ok) throw new Error('Failed to load email');
 
         const email = await response.json();
@@ -99,6 +113,15 @@ async function selectEmail(id) {
 // ============================================================================
 
 function renderEmail(email) {
+    if (!email || !isValidEmailId(email.id)) {
+        document.getElementById('email-view').innerHTML = `
+            <div class="no-selection">
+                <p>Invalid email ID</p>
+            </div>
+        `;
+        return;
+    }
+
     const hasHtml = email.html_body != null;
     const hasText = email.text_body != null;
 
@@ -223,31 +246,43 @@ function renderTextBody(textBody, expanded = false) {
 }
 
 function renderHtmlBody(emailId) {
+    if (!isValidEmailId(emailId)) return '';
+
+    const encodedId = encodeURIComponent(emailId);
+    const htmlUrl = escapeHtml(`${basePath}/${encodedId}/html`);
     const externalSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>`;
 
     return `
         <div class="html-body-section">
             <div class="section-header">
                 <span>HTML body</span>
-                <a href="${basePath}/${emailId}/html" target="_blank" class="open-external" title="Open in new tab">
+                <a href="${htmlUrl}" target="_blank" class="open-external" title="Open in new tab">
                     ${externalSvg}
                 </a>
             </div>
             <div class="html-body-content">
-                <iframe src="${basePath}/${emailId}/html" sandbox=""></iframe>
+                <iframe src="${htmlUrl}" sandbox=""></iframe>
             </div>
         </div>
     `;
 }
 
 function renderAttachments(email) {
-    if (!email.attachments || email.attachments.length === 0) return '';
+    if (!email || !isValidEmailId(email.id) || !email.attachments || email.attachments.length === 0) {
+        return '';
+    }
 
+    const encodedId = encodeURIComponent(email.id);
     const paperclipSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>`;
 
-    const attachmentsHtml = email.attachments
-        .map(att => `
-            <a href="${basePath}/${email.id}/attachments/${att.index}"
+    const validAttachments = email.attachments.filter(att => att && isValidAttachmentIndex(att.index));
+    if (validAttachments.length === 0) return '';
+
+    const attachmentsHtml = validAttachments
+        .map(att => {
+            const attachmentUrl = escapeHtml(`${basePath}/${encodedId}/attachments/${att.index}`);
+            return `
+            <a href="${attachmentUrl}"
                class="attachment-card"
                download="${escapeHtml(att.filename)}"
                target="_blank">
@@ -257,12 +292,13 @@ function renderAttachments(email) {
                     <div class="attachment-meta">${escapeHtml(att.content_type)} - ${formatBytes(att.size)}</div>
                 </div>
             </a>
-        `)
+        `;
+        })
         .join('');
 
     return `
         <div class="attachments-section">
-            <div class="attachments-title">Attachments (${email.attachments.length})</div>
+            <div class="attachments-title">Attachments (${validAttachments.length})</div>
             <div class="attachments-grid">${attachmentsHtml}</div>
         </div>
     `;
@@ -329,7 +365,7 @@ const emailList = document.querySelector('.email-list');
 if (emailList) {
     emailList.addEventListener('click', (event) => {
         const item = event.target.closest('.email-item');
-        if (item && emailList.contains(item) && item.dataset.id != null) {
+        if (item && emailList.contains(item) && isValidEmailId(item.dataset.id)) {
             selectEmail(item.dataset.id);
         }
     });
@@ -337,6 +373,6 @@ if (emailList) {
 
 // Auto-select first email if available
 const firstItem = document.querySelector('.email-item');
-if (firstItem) {
+if (firstItem && isValidEmailId(firstItem.dataset.id)) {
     selectEmail(firstItem.dataset.id);
 }
