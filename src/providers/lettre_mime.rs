@@ -1,5 +1,6 @@
 //! Shared MIME assembly for SMTP and Gmail.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use lettre::{
@@ -25,8 +26,8 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
     // Raw To/Cc/Bcc headers in `email.headers` override the corresponding
     // structured fields. Parse them into effective recipient lists before
     // deduplicating in To > Cc > Bcc order so overrides participate in
-    // deduplication as both sources and targets without dropping or
-    // duplicating recipients.
+    // deduplication as both sources and targets while preserving verbatim raw
+    // header syntax (avoiding RFC 2047 double-encoding).
     let to_field = resolve_recipient_field(&email.to, &email.headers, "to");
     let cc_field = resolve_recipient_field(&email.cc, &email.headers, "cc");
     let bcc_field = resolve_recipient_field(&email.bcc, &email.headers, "bcc");
@@ -39,14 +40,14 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
     let mut builder = Message::builder()
         .from(address_to_mailbox(from)?)
         .subject(&email.subject);
-    let mut unparsed_headers = Vec::new();
+    let mut raw_recipient_headers = Vec::new();
     match to_resolved {
         DeduplicatedField::Mailboxes(mailboxes) => {
             for to in mailboxes {
                 builder = builder.to(to);
             }
         }
-        DeduplicatedField::RawHeader(name, value) => unparsed_headers.push((name, value)),
+        DeduplicatedField::RawHeader(name, value) => raw_recipient_headers.push((name, value)),
     }
     match cc_resolved {
         DeduplicatedField::Mailboxes(mailboxes) => {
@@ -54,7 +55,7 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
                 builder = builder.cc(cc);
             }
         }
-        DeduplicatedField::RawHeader(name, value) => unparsed_headers.push((name, value)),
+        DeduplicatedField::RawHeader(name, value) => raw_recipient_headers.push((name, value)),
     }
     match bcc_resolved {
         DeduplicatedField::Mailboxes(mailboxes) => {
@@ -62,7 +63,7 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
                 builder = builder.bcc(bcc);
             }
         }
-        DeduplicatedField::RawHeader(name, value) => unparsed_headers.push((name, value)),
+        DeduplicatedField::RawHeader(name, value) => raw_recipient_headers.push((name, value)),
     }
     if let Some(reply_to) = email.reply_to.first() {
         builder = builder.reply_to(address_to_mailbox(reply_to)?);
@@ -75,10 +76,10 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
             .map_err(|_| MailError::BuildError("Invalid header name".into()))?;
         builder = builder.raw_header(HeaderValue::new(name, value.clone()));
     }
-    for (name, value) in unparsed_headers {
+    for (name, value) in raw_recipient_headers {
         let name = HeaderName::new_from_ascii(name.to_owned())
             .map_err(|_| MailError::BuildError("Invalid header name".into()))?;
-        builder = builder.raw_header(HeaderValue::new(name, value.to_owned()));
+        builder = builder.raw_header(HeaderValue::new(name, value.into_owned()));
     }
 
     let (mut body, root_type) = match (&email.html_body, &email.text_body) {
@@ -161,7 +162,11 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
 
 enum EffectiveRecipients<'a> {
     Structured(&'a [Address]),
-    ParsedRaw(Vec<Mailbox>),
+    ParsedRaw {
+        name: &'a str,
+        raw_value: &'a str,
+        mailboxes: Vec<Mailbox>,
+    },
     UnparsedRaw(&'a str, &'a str),
 }
 
@@ -191,7 +196,11 @@ fn resolve_recipient_field<'a>(
             if parsed.is_empty() {
                 EffectiveRecipients::UnparsedRaw(name, value)
             } else {
-                EffectiveRecipients::ParsedRaw(parsed)
+                EffectiveRecipients::ParsedRaw {
+                    name,
+                    raw_value: value,
+                    mailboxes: parsed,
+                }
             }
         }
         Err(_) => EffectiveRecipients::UnparsedRaw(name, value),
@@ -200,7 +209,7 @@ fn resolve_recipient_field<'a>(
 
 enum DeduplicatedField<'a> {
     Mailboxes(Vec<Mailbox>),
-    RawHeader(&'a str, &'a str),
+    RawHeader(&'a str, Cow<'a, str>),
 }
 
 fn deduplicate_recipient_field<'a>(
@@ -217,23 +226,140 @@ fn deduplicate_recipient_field<'a>(
             }
             Ok(DeduplicatedField::Mailboxes(mailboxes))
         }
-        EffectiveRecipients::ParsedRaw(parsed) => {
-            let mut mailboxes = Vec::with_capacity(parsed.len());
-            for mailbox in parsed {
+        EffectiveRecipients::ParsedRaw {
+            name,
+            raw_value,
+            mailboxes: parsed,
+        } => {
+            let original_len = parsed.len();
+            let mut kept_indices = Vec::with_capacity(original_len);
+            let mut kept_mailboxes = Vec::with_capacity(original_len);
+            for (idx, mailbox) in parsed.into_iter().enumerate() {
                 let raw_email: &str = mailbox.email.as_ref();
                 let key = Address::new(raw_email)
                     .normalized_mailbox_key()
                     .into_owned();
                 if seen.insert(key) {
-                    mailboxes.push(mailbox);
+                    kept_indices.push(idx);
+                    kept_mailboxes.push(mailbox);
                 }
             }
-            Ok(DeduplicatedField::Mailboxes(mailboxes))
+
+            if kept_mailboxes.is_empty() {
+                Ok(DeduplicatedField::Mailboxes(Vec::new()))
+            } else if kept_mailboxes.len() == original_len {
+                Ok(DeduplicatedField::RawHeader(name, Cow::Borrowed(raw_value)))
+            } else if let Some(filtered) =
+                filter_raw_mailbox_segments(raw_value, original_len, &kept_indices, &kept_mailboxes)
+            {
+                Ok(DeduplicatedField::RawHeader(name, Cow::Owned(filtered)))
+            } else if kept_mailboxes
+                .iter()
+                .any(|mailbox| mailbox.name.as_deref().is_some_and(has_rfc2047_word))
+            {
+                let formatted = kept_mailboxes
+                    .iter()
+                    .map(format_mailbox_preserving_rfc2047)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Ok(DeduplicatedField::RawHeader(name, Cow::Owned(formatted)))
+            } else {
+                Ok(DeduplicatedField::Mailboxes(kept_mailboxes))
+            }
         }
         EffectiveRecipients::UnparsedRaw(name, value) => {
-            Ok(DeduplicatedField::RawHeader(name, value))
+            Ok(DeduplicatedField::RawHeader(name, Cow::Borrowed(value)))
         }
     }
+}
+
+fn filter_raw_mailbox_segments(
+    raw_value: &str,
+    original_len: usize,
+    kept_indices: &[usize],
+    kept_mailboxes: &[Mailbox],
+) -> Option<String> {
+    let segments = split_top_level_commas(raw_value);
+    if segments.len() != original_len {
+        return None;
+    }
+
+    let mut kept_segments = Vec::with_capacity(kept_indices.len());
+    for (&idx, expected) in kept_indices.iter().zip(kept_mailboxes.iter()) {
+        let segment = *segments.get(idx)?;
+        let parsed = segment.parse::<Mailbox>().ok()?;
+        if &parsed != expected {
+            return None;
+        }
+        kept_segments.push(segment);
+    }
+
+    Some(kept_segments.join(", "))
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut comment_depth: usize = 0;
+    let mut angle_depth: usize = 0;
+
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        if comment_depth > 0 {
+            match ch {
+                '\\' => escaped = true,
+                '(' => comment_depth += 1,
+                ')' => comment_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '(' => comment_depth = 1,
+            '<' => angle_depth += 1,
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            ',' if angle_depth == 0 => {
+                segments.push(input[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    segments.push(input[start..].trim());
+    segments.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+fn has_rfc2047_word(name: &str) -> bool {
+    name.contains("=?") && name.contains("?=")
+}
+
+fn format_mailbox_preserving_rfc2047(mailbox: &Mailbox) -> String {
+    if let Some(name) = mailbox.name.as_deref() {
+        if has_rfc2047_word(name)
+            && name.is_ascii()
+            && name
+                .bytes()
+                .all(|b| matches!(b, b' '..=b'~') && !matches!(b, b'<' | b'>' | b'"'))
+        {
+            return format!("{name} <{}>", mailbox.email);
+        }
+    }
+    mailbox.to_string()
 }
 
 fn address_to_mailbox(addr: &Address) -> Result<Mailbox, MailError> {
@@ -477,11 +603,11 @@ mod tests {
         let headers = raw.split_once("\r\n\r\n").unwrap().0;
         let unfolded = headers.replace("\r\n ", " ");
         assert!(
-            unfolded.contains("To: Bob <bob@example.com>, user@例え.jp"),
+            unfolded.contains("to: Bob <bob@example.com>,"),
             "unexpected headers:\n{headers}"
         );
         assert!(
-            unfolded.contains("Cc: carol@example.com"),
+            unfolded.contains("CC: carol@example.com"),
             "unexpected headers:\n{headers}"
         );
         assert!(!unfolded.contains("Bcc:"));
@@ -516,6 +642,113 @@ mod tests {
         assert!(headers.contains("To: bob@example.com\r\n"));
         assert!(!headers.contains("Cc:"));
         assert!(!headers.contains("Bcc:"));
+        assert!(!headers.contains("secret@example.com"));
+    }
+
+    #[tokio::test]
+    async fn build_message_preserves_rfc2047_raw_to_verbatim_and_deduplicates_cc() {
+        let email = Email::new()
+            .from("sender@example.com")
+            .to("ignored@example.com")
+            .cc("alice@example.com")
+            .cc("bob@example.com")
+            .header("To", "=?UTF-8?B?Sm9zw6k=?= <alice@example.com>")
+            .subject("RFC 2047 verbatim raw To")
+            .text_body("Hello");
+
+        let message = build_message(&email).await.unwrap();
+
+        let envelope_recipients: Vec<String> = message
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            envelope_recipients,
+            vec!["alice@example.com", "bob@example.com"]
+        );
+
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        let headers = raw.split_once("\r\n\r\n").unwrap().0;
+        assert!(
+            headers.contains("To: =?UTF-8?B?Sm9zw6k=?= <alice@example.com>\r\n"),
+            "expected verbatim RFC 2047 To header without double-encoding:\n{headers}"
+        );
+        assert!(
+            headers.contains("Cc: bob@example.com\r\n"),
+            "expected Cc to deduplicate alice@example.com:\n{headers}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_message_preserves_rfc2047_when_filtering_in_header_duplicate() {
+        let email = Email::new()
+            .from("sender@example.com")
+            .to("ignored@example.com")
+            .cc("alice@Example.COM")
+            .header(
+                "To",
+                "=?UTF-8?B?Sm9zw6k=?= <alice@example.com>, Alice <alice@example.com>",
+            )
+            .subject("RFC 2047 filtered raw To")
+            .text_body("Hello");
+
+        let message = build_message(&email).await.unwrap();
+
+        let envelope_recipients: Vec<String> = message
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(envelope_recipients, vec!["alice@example.com"]);
+
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        let headers = raw.split_once("\r\n\r\n").unwrap().0;
+        assert!(
+            headers.contains("To: =?UTF-8?B?Sm9zw6k=?= <alice@example.com>\r\n"),
+            "expected filtered raw To to preserve single RFC 2047 encoding:\n{headers}"
+        );
+        assert!(!headers.contains("Cc:"));
+    }
+
+    #[tokio::test]
+    async fn build_message_raw_bcc_override_matches_structured_bcc_envelope_and_strips_header() {
+        let structured_email = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .bcc("secret@example.com")
+            .subject("Structured Bcc")
+            .text_body("Hello");
+
+        let raw_unchanged = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .header("bcc", "secret@example.com")
+            .subject("Raw unchanged Bcc")
+            .text_body("Hello");
+
+        let raw_filtered = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .header("bcc", "alice@Example.COM, secret@example.com")
+            .subject("Raw filtered Bcc")
+            .text_body("Hello");
+
+        let structured_msg = build_message(&structured_email).await.unwrap();
+        let unchanged_msg = build_message(&raw_unchanged).await.unwrap();
+        let filtered_msg = build_message(&raw_filtered).await.unwrap();
+
+        assert_eq!(unchanged_msg.envelope(), structured_msg.envelope());
+        assert_eq!(filtered_msg.envelope(), structured_msg.envelope());
+
+        for msg in [&unchanged_msg, &filtered_msg] {
+            let raw = String::from_utf8(msg.formatted()).unwrap();
+            let headers = raw.split_once("\r\n\r\n").unwrap().0;
+            assert!(!headers.to_ascii_lowercase().contains("bcc:"));
+            assert!(!headers.contains("secret@example.com"));
+        }
     }
 
     #[tokio::test]
