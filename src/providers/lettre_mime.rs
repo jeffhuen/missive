@@ -72,7 +72,9 @@ pub(super) async fn build_message(
                 builder = builder.to(to);
             }
         }
-        DeduplicatedField::RawHeader(name, value) => raw_recipient_headers.push((name, value)),
+        DeduplicatedField::RawHeader { name, value, .. } => {
+            raw_recipient_headers.push((name, value));
+        }
     }
     match cc_resolved {
         DeduplicatedField::Mailboxes(mailboxes) => {
@@ -80,7 +82,9 @@ pub(super) async fn build_message(
                 builder = builder.cc(cc);
             }
         }
-        DeduplicatedField::RawHeader(name, value) => raw_recipient_headers.push((name, value)),
+        DeduplicatedField::RawHeader { name, value, .. } => {
+            raw_recipient_headers.push((name, value));
+        }
     }
     match bcc_resolved {
         DeduplicatedField::Mailboxes(mailboxes) => {
@@ -88,7 +92,21 @@ pub(super) async fn build_message(
                 builder = builder.bcc(bcc);
             }
         }
-        DeduplicatedField::RawHeader(name, value) => raw_recipient_headers.push((name, value)),
+        DeduplicatedField::RawHeader {
+            name,
+            value,
+            parsed_mailboxes,
+        } => match (bcc_header, parsed_mailboxes) {
+            // HeaderValue::new RFC 2047-encodes non-ASCII addr-specs, which breaks
+            // Gmail's RFC 2822 recipient parsing; convert parsed non-ASCII raw Bcc
+            // headers to structured Punycode mailboxes instead.
+            (BccHeader::Keep, Some(mailboxes)) if !value.is_ascii() => {
+                for bcc in normalize_non_ascii_raw_bcc(mailboxes)? {
+                    builder = builder.bcc(bcc);
+                }
+            }
+            _ => raw_recipient_headers.push((name, value)),
+        },
     }
     if let Some(reply_to) = email.reply_to.first() {
         builder = builder.reply_to(address_to_mailbox(reply_to)?);
@@ -234,7 +252,11 @@ fn resolve_recipient_field<'a>(
 
 enum DeduplicatedField<'a> {
     Mailboxes(Vec<Mailbox>),
-    RawHeader(&'a str, Cow<'a, str>),
+    RawHeader {
+        name: &'a str,
+        value: Cow<'a, str>,
+        parsed_mailboxes: Option<Vec<Mailbox>>,
+    },
 }
 
 fn deduplicate_recipient_field<'a>(
@@ -273,21 +295,53 @@ fn deduplicate_recipient_field<'a>(
             if kept_mailboxes.is_empty() {
                 Ok(DeduplicatedField::Mailboxes(Vec::new()))
             } else if kept_mailboxes.len() == original_len {
-                Ok(DeduplicatedField::RawHeader(name, Cow::Borrowed(raw_value)))
+                Ok(DeduplicatedField::RawHeader {
+                    name,
+                    value: Cow::Borrowed(raw_value),
+                    parsed_mailboxes: Some(kept_mailboxes),
+                })
             } else if let Some(filtered) =
                 filter_raw_mailbox_segments(raw_value, original_len, &kept_indices, &kept_mailboxes)
             {
-                Ok(DeduplicatedField::RawHeader(name, Cow::Owned(filtered)))
+                Ok(DeduplicatedField::RawHeader {
+                    name,
+                    value: Cow::Owned(filtered),
+                    parsed_mailboxes: Some(kept_mailboxes),
+                })
             } else {
                 Err(MailError::BuildError(
                     "Cannot safely deduplicate raw recipient header".into(),
                 ))
             }
         }
-        EffectiveRecipients::UnparsedRaw(name, value) => {
-            Ok(DeduplicatedField::RawHeader(name, Cow::Borrowed(value)))
-        }
+        EffectiveRecipients::UnparsedRaw(name, value) => Ok(DeduplicatedField::RawHeader {
+            name,
+            value: Cow::Borrowed(value),
+            parsed_mailboxes: None,
+        }),
     }
+}
+
+fn normalize_non_ascii_raw_bcc(mailboxes: Vec<Mailbox>) -> Result<Vec<Mailbox>, MailError> {
+    if mailboxes.iter().any(|mailbox| {
+        mailbox
+            .name
+            .as_deref()
+            .is_some_and(|name| name.contains("=?"))
+    }) {
+        return Err(MailError::BuildError(
+            "Cannot safely encode non-ASCII raw Bcc header".into(),
+        ));
+    }
+
+    mailboxes
+        .into_iter()
+        .map(|mailbox| {
+            let raw_email: &str = mailbox.email.as_ref();
+            let ascii_email = Address::new(raw_email).to_ascii()?.parse()?;
+            Ok(Mailbox::new(mailbox.name, ascii_email))
+        })
+        .collect()
 }
 
 fn filter_raw_mailbox_segments(
@@ -1055,6 +1109,92 @@ mod tests {
                 "unexpected filtered headers for {header_name:?}:\n{filtered_headers}"
             );
             assert!(!filtered_headers.contains("overridden@example.com"));
+        }
+    }
+
+    #[tokio::test]
+    async fn build_message_keep_bcc_encodes_non_ascii_raw_bcc_with_punycode_and_rfc2047_display_name(
+    ) {
+        let unicode_name_and_idn = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .header("Bcc", "José <agent@例え.jp>")
+            .subject("Unicode name and IDN raw Bcc")
+            .text_body("Hello");
+
+        let msg = build_message(&unicode_name_and_idn, BccHeader::Keep)
+            .await
+            .unwrap();
+        let envelope: Vec<String> = msg
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(envelope, vec!["alice@example.com", "agent@xn--r8jz45g.jp"]);
+        let headers = unfolded_headers(&msg);
+        assert_eq!(
+            header_line(&headers, "Bcc"),
+            Some("Bcc: =?utf-8?b?Sm9zw6k=?= <agent@xn--r8jz45g.jp>"),
+            "unexpected headers:\n{headers}"
+        );
+
+        let bare_idn = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .header("bcc", "alice@Example.COM, agent@例え.jp")
+            .subject("Bare IDN raw Bcc")
+            .text_body("Hello");
+
+        let bare_msg = build_message(&bare_idn, BccHeader::Keep).await.unwrap();
+        let bare_headers = unfolded_headers(&bare_msg);
+        assert_eq!(
+            header_line(&bare_headers, "Bcc"),
+            Some("Bcc: agent@xn--r8jz45g.jp"),
+            "unexpected headers:\n{bare_headers}"
+        );
+
+        // Pure-ASCII pre-encoded RFC 2047 raw Bcc (including when a non-ASCII duplicate
+        // is filtered out leaving only pure-ASCII segments) stays verbatim without double-encoding.
+        let ascii_rfc2047 = Email::new()
+            .from("sender@example.com")
+            .to("user@例え.jp")
+            .header(
+                "bcc",
+                "user@例え.jp, =?UTF-8?B?Sm9zw6k=?= <secret@example.com>",
+            )
+            .subject("Verbatim ASCII RFC 2047 raw Bcc")
+            .text_body("Hello");
+
+        let ascii_msg = build_message(&ascii_rfc2047, BccHeader::Keep)
+            .await
+            .unwrap();
+        let ascii_headers = unfolded_headers(&ascii_msg);
+        assert_eq!(
+            header_line(&ascii_headers, "Bcc"),
+            Some("bcc: =?UTF-8?B?Sm9zw6k=?= <secret@example.com>"),
+            "unexpected headers:\n{ascii_headers}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_message_keep_bcc_rejects_non_ascii_raw_bcc_with_pre_encoded_display_name() {
+        for raw_bcc in [
+            "=?UTF-8?B?Sm9zw6k=?= <agent@例え.jp>",
+            "=?UTF-8?B?Sm9zw6k=?= <secret@example.com>, agent@例え.jp",
+        ] {
+            let email = Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .header("Bcc", raw_bcc)
+                .subject("Mixed RFC 2047 and non-ASCII raw Bcc")
+                .text_body("Hello");
+
+            let err = build_message(&email, BccHeader::Keep).await.unwrap_err();
+            assert!(
+                matches!(err, MailError::BuildError(ref msg) if msg == "Cannot safely encode non-ASCII raw Bcc header"),
+                "unexpected error for {raw_bcc:?}: {err:?}"
+            );
         }
     }
 }

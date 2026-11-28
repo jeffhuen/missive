@@ -624,3 +624,48 @@ async fn deliver_preserves_raw_bcc_header_override_for_mixed_and_lowercase_names
     let all_dup_headers = unfolded_headers(&requests[2].body);
     assert_eq!(header_line(&all_dup_headers, "Bcc"), None);
 }
+
+#[tokio::test]
+async fn deliver_encodes_raw_idn_bcc_header_as_punycode_addr_spec() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(header("Content-Type", "message/rfc822"))
+        .respond_with(success_response())
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let raw_idn = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony@example.com")
+        .header("Bcc", "agent@例え.jp")
+        .subject("Raw IDN Bcc")
+        .text_body("Hello");
+
+    let dedup_raw_idn = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony@example.com")
+        .header("bcc", "tony@Example.COM, agent@例え.jp")
+        .subject("Deduplicated raw IDN Bcc")
+        .text_body("Hello");
+
+    mailer.deliver(&raw_idn).await.unwrap();
+    mailer.deliver(&dedup_raw_idn).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    for request in &requests {
+        let headers = unfolded_headers(&request.body);
+        assert_eq!(
+            header_line(&headers, "Bcc"),
+            Some("Bcc: agent@xn--r8jz45g.jp"),
+            "unexpected headers:\n{headers}"
+        );
+        assert!(
+            !headers.contains("=?"),
+            "addr-spec must not be RFC 2047 encoded:\n{headers}"
+        );
+    }
+}
