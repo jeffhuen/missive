@@ -2,15 +2,17 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-11-28
+
 ### Added
 
-- Implemented `Debug` for `EmailClient` (including `EmailClient<Arc<dyn Mailer>>`), all provider mailers and builders, `PreviewServer`, `PreviewServerHandle`, and `missive::preview::core` response types (`EmailListItem`, `ProviderOption`, `EmailListResponse`, and `AttachmentData`), redacting credentials, hosts and custom endpoint URLs, sender and recipient PII, CSP nonces, and raw attachment payloads.
+- Implemented `Debug` for `EmailClient` (including `EmailClient<Arc<dyn Mailer>>`), all provider mailers and builders, `PreviewServer`, `PreviewServerHandle`, and `missive::preview::core` response types (`EmailListItem`, `ProviderOption`, `EmailListResponse`, and `AttachmentData`), redacting credentials, hosts and custom endpoint URLs, sender and recipient PII, provider option values, CSP nonces, and raw attachment payloads.
 - Enabled `missing_debug_implementations` and `clippy::redundant_clone` lints in `Cargo.toml`.
 - Added a `cargo-semver-checks` job to CI.
 
 ### Fixed
 
-- Removed a redundant `host` clone during Amazon SES request signing.
+- Removed redundant clones in Amazon SES request signing and memory storage tests.
 
 ## [0.8.0] - 2026-11-28
 
@@ -254,7 +256,8 @@
 - Added local testing helpers and in-memory mail storage.
 - Added mailbox preview UI for development.
 
-[Unreleased]: https://github.com/jeffhuen/missive/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/jeffhuen/missive/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/jeffhuen/missive/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/jeffhuen/missive/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/jeffhuen/missive/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/jeffhuen/missive/compare/v0.6.1...v0.6.2

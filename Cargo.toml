@@ -1,6 +1,6 @@
 [package]
 name = "missive"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 rust-version = "1.96"
 description = "Compose, deliver, preview, and test emails in Rust - pluggable providers with zero configuration code"
@@ -16,6 +16,7 @@ exclude = [
   ".claude/**",
   ".agents/**",
   ".github/**",
+  ".worktreeinclude",
   "AGENTS.md",
   "CLAUDE.md",
   "graphify-out/**",
