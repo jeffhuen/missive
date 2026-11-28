@@ -20,6 +20,8 @@
 //! or MIME delimiters, set an explicit [`Attachment::content_id`](crate::Attachment::content_id)
 //! such as `logo.png`. Use that ID in the HTML `cid:` URL.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use lettre::{
     transport::smtp::authentication::Credentials, AsyncSmtpTransport, AsyncTransport,
@@ -32,6 +34,12 @@ use crate::mailer::{DeliveryResult, Mailer};
 
 use super::lettre_mime::build_message;
 
+/// Default network timeout for SMTP connections.
+const DEFAULT_SMTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Standard port for implicit TLS SMTP submission (RFC 8314).
+const SMTP_IMPLICIT_TLS_PORT: u16 = 465;
+
 /// SMTP email provider.
 #[must_use = "SmtpMailer values should be delivered with or stored for later use"]
 pub struct SmtpMailer {
@@ -39,21 +47,27 @@ pub struct SmtpMailer {
 }
 
 impl SmtpMailer {
-    /// Create a new SMTP mailer builder with TLS (STARTTLS on port 587).
+    /// Create a new SMTP mailer builder with TLS.
+    ///
+    /// Defaults to implicit TLS ([`TlsMode::Tls`]) on port 465 and STARTTLS
+    /// ([`TlsMode::StartTls`]) on all other ports (such as 587), with a
+    /// 30-second network timeout.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(host: &str, port: u16) -> SmtpBuilder {
         SmtpBuilder {
             host: host.to_string(),
             port,
             credentials: None,
-            tls: TlsMode::StartTls,
+            tls: TlsMode::default_for_port(port),
+            timeout: Some(DEFAULT_SMTP_TIMEOUT),
         }
     }
 
-    /// Create a new SMTP mailer for localhost (no TLS, no auth).
+    /// Create a new SMTP mailer for localhost (no TLS, no auth, 30-second timeout).
     pub fn localhost() -> Self {
         let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("localhost")
             .port(25)
+            .timeout(Some(DEFAULT_SMTP_TIMEOUT))
             .build();
 
         Self { transport }
@@ -88,7 +102,7 @@ impl Mailer for SmtpMailer {
 }
 
 /// TLS mode for SMTP connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TlsMode {
     /// No TLS (dangerous, only for localhost)
@@ -99,6 +113,18 @@ pub enum TlsMode {
     Tls,
 }
 
+impl TlsMode {
+    /// Select the default TLS mode for an SMTP port.
+    ///
+    /// Port 465 uses implicit TLS (RFC 8314); all other ports default to STARTTLS.
+    pub(crate) const fn default_for_port(port: u16) -> Self {
+        match port {
+            SMTP_IMPLICIT_TLS_PORT => Self::Tls,
+            _ => Self::StartTls,
+        }
+    }
+}
+
 /// Builder for SmtpMailer.
 #[must_use = "SmtpBuilder configuration methods return a modified builder; chain or assign the returned value"]
 pub struct SmtpBuilder {
@@ -106,6 +132,7 @@ pub struct SmtpBuilder {
     port: u16,
     credentials: Option<Credentials>,
     tls: TlsMode,
+    timeout: Option<Duration>,
 }
 
 impl SmtpBuilder {
@@ -127,6 +154,18 @@ impl SmtpBuilder {
         self
     }
 
+    /// Set the SMTP network timeout (default: 30 seconds).
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Disable the SMTP network timeout.
+    pub fn no_timeout(mut self) -> Self {
+        self.timeout = None;
+        self
+    }
+
     /// Build the SmtpMailer.
     ///
     /// This is fallible for TLS modes because lettre may reject TLS transport
@@ -134,34 +173,21 @@ impl SmtpBuilder {
     /// never silently downgraded; use [`SmtpBuilder::no_tls`] for explicit
     /// plaintext SMTP.
     pub fn build(self) -> Result<SmtpMailer, MailError> {
-        let transport = match self.tls {
-            TlsMode::None => {
-                let mut t = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.host)
-                    .port(self.port);
-                if let Some(creds) = self.credentials {
-                    t = t.credentials(creds);
-                }
-                t.build()
-            }
-            TlsMode::StartTls => {
-                let mut t = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.host)?
-                    .port(self.port);
-                if let Some(creds) = self.credentials {
-                    t = t.credentials(creds);
-                }
-                t.build()
-            }
-            TlsMode::Tls => {
-                let mut t =
-                    AsyncSmtpTransport::<Tokio1Executor>::relay(&self.host)?.port(self.port);
-                if let Some(creds) = self.credentials {
-                    t = t.credentials(creds);
-                }
-                t.build()
-            }
-        };
+        let mut transport = match self.tls {
+            TlsMode::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.host),
+            TlsMode::StartTls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.host)?,
+            TlsMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&self.host)?,
+        }
+        .port(self.port)
+        .timeout(self.timeout);
 
-        Ok(SmtpMailer { transport })
+        if let Some(creds) = self.credentials {
+            transport = transport.credentials(creds);
+        }
+
+        Ok(SmtpMailer {
+            transport: transport.build(),
+        })
     }
 }
 
@@ -399,5 +425,73 @@ mod tests {
             .unwrap();
 
         assert_eq!(mailer.provider_name(), "smtp");
+    }
+
+    #[test]
+    fn smtp_builder_defaults_to_implicit_tls_on_port_465() {
+        let builder = SmtpMailer::new("smtp.example.com", 465);
+        assert_eq!(builder.tls, TlsMode::Tls);
+
+        let mailer = builder.build().unwrap();
+        let transport = format!("{:?}", mailer.transport);
+        assert!(transport.contains("port: 465"), "{transport}");
+        assert!(transport.contains("tls: Wrapper"), "{transport}");
+    }
+
+    #[test]
+    fn smtp_builder_defaults_to_starttls_on_port_587() {
+        let builder = SmtpMailer::new("smtp.example.com", 587);
+        assert_eq!(builder.tls, TlsMode::StartTls);
+
+        let mailer = builder.build().unwrap();
+        let transport = format!("{:?}", mailer.transport);
+        assert!(transport.contains("port: 587"), "{transport}");
+        assert!(transport.contains("tls: Required"), "{transport}");
+    }
+
+    #[test]
+    fn smtp_builder_defaults_to_30_second_timeout() {
+        for (port, mode) in [
+            (587, TlsMode::StartTls),
+            (465, TlsMode::Tls),
+            (25, TlsMode::None),
+        ] {
+            let builder = SmtpMailer::new("smtp.example.com", port).tls(mode);
+            assert_eq!(builder.timeout, Some(DEFAULT_SMTP_TIMEOUT));
+
+            let mailer = builder.build().unwrap();
+            let transport = format!("{:?}", mailer.transport);
+            assert!(transport.contains("timeout: Some(30s)"), "{transport}");
+        }
+    }
+
+    #[test]
+    fn smtp_localhost_sets_default_timeout() {
+        let mailer = SmtpMailer::localhost();
+        let transport = format!("{:?}", mailer.transport);
+
+        assert!(transport.contains("port: 25"), "{transport}");
+        assert!(transport.contains("timeout: Some(30s)"), "{transport}");
+    }
+
+    #[test]
+    fn smtp_builder_timeout_overrides_default_timeout() {
+        let custom = Duration::from_secs(7);
+        let builder = SmtpMailer::new("smtp.example.com", 587).timeout(custom);
+        assert_eq!(builder.timeout, Some(custom));
+
+        let mailer = builder.build().unwrap();
+        let transport = format!("{:?}", mailer.transport);
+        assert!(transport.contains("timeout: Some(7s)"), "{transport}");
+    }
+
+    #[test]
+    fn smtp_builder_no_timeout_disables_timeout() {
+        let builder = SmtpMailer::new("smtp.example.com", 587).no_timeout();
+        assert_eq!(builder.timeout, None);
+
+        let mailer = builder.build().unwrap();
+        let transport = format!("{:?}", mailer.transport);
+        assert!(transport.contains("timeout: None"), "{transport}");
     }
 }

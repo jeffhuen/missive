@@ -472,6 +472,17 @@ impl_redacted_debug!(ResendConfig, visible: [], secret: [api_key]);
     feature = "smtp",
     not(all(target_family = "wasm", target_os = "unknown"))
 ))]
+const DEFAULT_SMTP_PORT: u16 = 587;
+
+/// SMTP provider configuration.
+///
+/// Defaults to implicit TLS ([`providers::TlsMode::Tls`]) on port 465 and
+/// STARTTLS ([`providers::TlsMode::StartTls`]) on all other ports. When
+/// authenticating, both `username` and `password` must be non-empty.
+#[cfg(all(
+    feature = "smtp",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 #[derive(Clone)]
 pub struct SmtpConfig {
     pub host: String,
@@ -486,13 +497,17 @@ pub struct SmtpConfig {
     not(all(target_family = "wasm", target_os = "unknown"))
 ))]
 impl SmtpConfig {
+    /// Create SMTP configuration for the given host and port.
+    ///
+    /// Selects implicit TLS ([`providers::TlsMode::Tls`]) for port 465 and
+    /// STARTTLS ([`providers::TlsMode::StartTls`]) for all other ports.
     pub fn new(host: impl Into<String>, port: u16) -> Result<Self, MailError> {
         Ok(Self {
             host: required_value("SMTP_HOST", host.into())?,
             port,
             username: None,
             password: None,
-            tls: providers::TlsMode::StartTls,
+            tls: providers::TlsMode::default_for_port(port),
         })
     }
 
@@ -500,22 +515,24 @@ impl SmtpConfig {
     where
         F: FnMut(&str) -> Option<String> + ?Sized,
     {
-        let mut config = Self::new(
-            required_var(get, "SMTP_HOST")?,
-            optional_port(get, "SMTP_PORT", 587)?,
-        )?;
-        config.username = optional_var(get, "SMTP_USERNAME");
-        config.password = optional_var(get, "SMTP_PASSWORD");
-        config.tls = optional_smtp_tls(get, "SMTP_TLS")?;
+        let host = required_var(get, "SMTP_HOST")?;
+        let port = optional_port(get, "SMTP_PORT", DEFAULT_SMTP_PORT)?;
+        let mut config = Self::new(host, port)?;
+        let username = optional_var(get, "SMTP_USERNAME");
+        let password = optional_var(get, "SMTP_PASSWORD");
+        validate_smtp_credentials(username.as_deref(), password.as_deref())?;
+        config.username = username;
+        config.password = password;
+        config.tls = optional_smtp_tls(get, "SMTP_TLS", port)?;
         Ok(config)
     }
 
     fn into_mailer(self) -> Result<providers::SmtpMailer, MailError> {
-        let mut builder = providers::SmtpMailer::new(&self.host, self.port);
-        builder = builder.tls(self.tls);
-        if let Some(username) = self.username {
-            let password = self.password.unwrap_or_default();
-            builder = builder.credentials(&username, &password);
+        let credentials =
+            validate_smtp_credentials(self.username.as_deref(), self.password.as_deref())?;
+        let mut builder = providers::SmtpMailer::new(&self.host, self.port).tls(self.tls);
+        if let Some((username, password)) = credentials {
+            builder = builder.credentials(username, password);
         }
         builder.build()
     }
@@ -975,15 +992,47 @@ where
     feature = "smtp",
     not(all(target_family = "wasm", target_os = "unknown"))
 ))]
-fn optional_smtp_tls<F>(get: &mut F, name: &'static str) -> Result<providers::TlsMode, MailError>
+fn validate_smtp_credentials<'a>(
+    username: Option<&'a str>,
+    password: Option<&'a str>,
+) -> Result<Option<(&'a str, &'a str)>, MailError> {
+    match (
+        username.filter(|value| !value.is_empty()),
+        password.filter(|value| !value.is_empty()),
+    ) {
+        (Some(username), Some(password)) => Ok(Some((username, password))),
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(MailError::Configuration(
+            "SMTP_USERNAME is set without SMTP_PASSWORD; set both SMTP_USERNAME and SMTP_PASSWORD or omit both"
+                .into(),
+        )),
+        (None, Some(_)) => Err(MailError::Configuration(
+            "SMTP_PASSWORD is set without SMTP_USERNAME; set both SMTP_USERNAME and SMTP_PASSWORD or omit both"
+                .into(),
+        )),
+    }
+}
+
+#[cfg(all(
+    feature = "smtp",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
+fn optional_smtp_tls<F>(
+    get: &mut F,
+    name: &'static str,
+    port: u16,
+) -> Result<providers::TlsMode, MailError>
 where
     F: FnMut(&str) -> Option<String> + ?Sized,
 {
     match optional_var(get, name).map(|value| value.to_ascii_lowercase()) {
-        None => Ok(providers::TlsMode::StartTls),
-        Some(value) if matches!(value.as_str(), "starttls" | "required" | "true") => {
-            Ok(providers::TlsMode::StartTls)
+        // Default and `required`/`true` pick the secure TLS mode for the port:
+        // implicit TLS on port 465 and STARTTLS on all other ports.
+        None => Ok(providers::TlsMode::default_for_port(port)),
+        Some(value) if matches!(value.as_str(), "required" | "true") => {
+            Ok(providers::TlsMode::default_for_port(port))
         }
+        Some(value) if value == "starttls" => Ok(providers::TlsMode::StartTls),
         Some(value) if matches!(value.as_str(), "tls" | "implicit") => Ok(providers::TlsMode::Tls),
         Some(value) if matches!(value.as_str(), "none" | "disabled" | "false") => {
             Ok(providers::TlsMode::None)

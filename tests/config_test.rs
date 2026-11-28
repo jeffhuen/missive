@@ -2,7 +2,8 @@
 
 use missive::providers::TlsMode;
 use missive::{
-    AmazonSesConfig, EmailClient, JmapAuthConfig, JmapConfig, MailError, MailerConfig, ResendConfig,
+    AmazonSesConfig, EmailClient, JmapAuthConfig, JmapConfig, MailError, MailerConfig,
+    ResendConfig, SmtpConfig,
 };
 use std::collections::HashMap;
 
@@ -160,6 +161,204 @@ fn smtp_config_from_env_rejects_opportunistic_tls() {
     .unwrap_err();
 
     assert!(error.to_string().contains("silently downgrade TLS"));
+}
+
+#[test]
+fn smtp_config_new_defaults_to_implicit_tls_on_port_465() {
+    let config = SmtpConfig::new("smtp.example.com", 465).unwrap();
+
+    assert_eq!(config.port, 465);
+    assert_eq!(config.tls, TlsMode::Tls);
+}
+
+#[test]
+fn smtp_config_new_defaults_to_starttls_on_port_587() {
+    let config = SmtpConfig::new("smtp.example.com", 587).unwrap();
+
+    assert_eq!(config.port, 587);
+    assert_eq!(config.tls, TlsMode::StartTls);
+}
+
+#[test]
+fn smtp_config_from_env_defaults_to_implicit_tls_on_port_465() {
+    let config = MailerConfig::from_env_with(env(&[
+        ("EMAIL_PROVIDER", "smtp"),
+        ("SMTP_HOST", "smtp.example.com"),
+        ("SMTP_PORT", "465"),
+    ]))
+    .unwrap();
+
+    let MailerConfig::Smtp(config) = config else {
+        panic!("expected smtp config");
+    };
+    assert_eq!(config.port, 465);
+    assert_eq!(config.tls, TlsMode::Tls);
+}
+
+#[test]
+fn smtp_config_from_env_defaults_to_starttls_on_port_587() {
+    for pairs in [
+        &[
+            ("EMAIL_PROVIDER", "smtp"),
+            ("SMTP_HOST", "smtp.example.com"),
+        ][..],
+        &[
+            ("EMAIL_PROVIDER", "smtp"),
+            ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_PORT", "587"),
+        ][..],
+    ] {
+        let config = MailerConfig::from_env_with(env(pairs)).unwrap();
+
+        let MailerConfig::Smtp(config) = config else {
+            panic!("expected smtp config");
+        };
+        assert_eq!(config.port, 587);
+        assert_eq!(config.tls, TlsMode::StartTls);
+    }
+}
+
+#[test]
+fn smtp_config_from_env_respects_explicit_tls_override_on_port_465() {
+    for (tls_value, expected) in [("none", TlsMode::None), ("starttls", TlsMode::StartTls)] {
+        let config = MailerConfig::from_env_with(env(&[
+            ("EMAIL_PROVIDER", "smtp"),
+            ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_PORT", "465"),
+            ("SMTP_TLS", tls_value),
+        ]))
+        .unwrap();
+
+        let MailerConfig::Smtp(config) = config else {
+            panic!("expected smtp config");
+        };
+        assert_eq!(config.port, 465);
+        assert_eq!(config.tls, expected);
+    }
+}
+
+#[test]
+fn smtp_config_from_env_maps_required_tls_per_port() {
+    for (port, tls_value, expected) in [
+        ("465", "required", TlsMode::Tls),
+        ("465", "true", TlsMode::Tls),
+        ("587", "required", TlsMode::StartTls),
+        ("587", "true", TlsMode::StartTls),
+    ] {
+        let config = MailerConfig::from_env_with(env(&[
+            ("EMAIL_PROVIDER", "smtp"),
+            ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_PORT", port),
+            ("SMTP_TLS", tls_value),
+        ]))
+        .unwrap();
+
+        let MailerConfig::Smtp(config) = config else {
+            panic!("expected smtp config");
+        };
+        assert_eq!(config.tls, expected);
+    }
+}
+
+#[test]
+fn smtp_config_from_env_rejects_username_without_password() {
+    for pairs in [
+        &[
+            ("EMAIL_PROVIDER", "smtp"),
+            ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_USERNAME", "alice"),
+        ][..],
+        &[
+            ("EMAIL_PROVIDER", "smtp"),
+            ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_USERNAME", "alice"),
+            ("SMTP_PASSWORD", ""),
+        ][..],
+    ] {
+        let error = MailerConfig::from_env_with(env(pairs)).unwrap_err();
+
+        assert!(matches!(error, MailError::Configuration(_)));
+        let message = error.to_string();
+        assert!(message.contains("SMTP_USERNAME"), "{message}");
+        assert!(message.contains("SMTP_PASSWORD"), "{message}");
+        assert!(!message.contains("alice"), "{message}");
+    }
+}
+
+#[test]
+fn smtp_config_from_env_rejects_password_without_username() {
+    for pairs in [
+        &[
+            ("EMAIL_PROVIDER", "smtp"),
+            ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_PASSWORD", "fake-smtp-secret"),
+        ][..],
+        &[
+            ("EMAIL_PROVIDER", "smtp"),
+            ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_USERNAME", ""),
+            ("SMTP_PASSWORD", "fake-smtp-secret"),
+        ][..],
+    ] {
+        let error = MailerConfig::from_env_with(env(pairs)).unwrap_err();
+
+        assert!(matches!(error, MailError::Configuration(_)));
+        let message = error.to_string();
+        assert!(message.contains("SMTP_USERNAME"), "{message}");
+        assert!(message.contains("SMTP_PASSWORD"), "{message}");
+        assert!(!message.contains("fake-smtp-secret"), "{message}");
+    }
+}
+
+#[test]
+fn smtp_config_from_env_accepts_complete_credentials_and_redacts_password() {
+    let config = MailerConfig::from_env_with(env(&[
+        ("EMAIL_PROVIDER", "smtp"),
+        ("SMTP_HOST", "smtp.example.com"),
+        ("SMTP_PORT", "465"),
+        ("SMTP_USERNAME", "alice"),
+        ("SMTP_PASSWORD", "fake-smtp-secret"),
+    ]))
+    .unwrap();
+
+    let debug = format!("{config:?}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+    assert!(!debug.contains("fake-smtp-secret"), "{debug}");
+
+    let mailer = config.into_mailer().unwrap();
+    assert_eq!(mailer.provider_name(), "smtp");
+}
+
+#[test]
+fn smtp_config_into_mailer_rejects_username_without_password() {
+    for password in [None, Some(String::new())] {
+        let mut config = SmtpConfig::new("smtp.example.com", 587).unwrap();
+        config.username = Some("alice".into());
+        config.password = password;
+
+        let error = MailerConfig::Smtp(config).into_mailer().err().unwrap();
+        assert!(matches!(error, MailError::Configuration(_)));
+        let message = error.to_string();
+        assert!(message.contains("SMTP_USERNAME"), "{message}");
+        assert!(message.contains("SMTP_PASSWORD"), "{message}");
+        assert!(!message.contains("alice"), "{message}");
+    }
+}
+
+#[test]
+fn smtp_config_into_mailer_rejects_password_without_username() {
+    for username in [None, Some(String::new())] {
+        let mut config = SmtpConfig::new("smtp.example.com", 587).unwrap();
+        config.username = username;
+        config.password = Some("fake-smtp-secret".into());
+
+        let error = MailerConfig::Smtp(config).into_mailer().err().unwrap();
+        assert!(matches!(error, MailError::Configuration(_)));
+        let message = error.to_string();
+        assert!(message.contains("SMTP_USERNAME"), "{message}");
+        assert!(message.contains("SMTP_PASSWORD"), "{message}");
+        assert!(!message.contains("fake-smtp-secret"), "{message}");
+    }
 }
 
 #[test]
