@@ -394,9 +394,12 @@ impl Mailer for SocketLabsMailer {
 
         let status = response.status();
         let status_code = status.as_u16();
+        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let result: SocketLabsResponse = response.json().await?;
+            let result: SocketLabsResponse = serde_json::from_slice(&bytes).map_err(|_| {
+                MailError::provider_with_status("socketlabs", "invalid JSON response", status_code)
+            })?;
 
             // SocketLabs returns "Success" for successful requests
             if result.error_code == "Success" {
@@ -450,14 +453,11 @@ impl Mailer for SocketLabsMailer {
             }
         } else {
             let error: SocketLabsResponse =
-                response
-                    .json()
-                    .await
-                    .unwrap_or_else(|_| SocketLabsResponse {
-                        error_code: "UnknownError".to_string(),
-                        message_results: None,
-                        transaction_receipt: None,
-                    });
+                serde_json::from_slice(&bytes).unwrap_or_else(|_| SocketLabsResponse {
+                    error_code: "UnknownError".to_string(),
+                    message_results: None,
+                    transaction_receipt: None,
+                });
             let detail = error
                 .message_results
                 .as_deref()
@@ -506,12 +506,15 @@ impl Mailer for SocketLabsMailer {
 
         let status = response.status();
         let status_code = status.as_u16();
+        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let result: SocketLabsResponse = response.json().await?;
+            let result: SocketLabsResponse = serde_json::from_slice(&bytes).map_err(|_| {
+                MailError::provider_with_status("socketlabs", "invalid JSON response", status_code)
+            })?;
             Self::map_batch_response(result, emails.len(), status_code, true)
         } else if status == reqwest::StatusCode::BAD_REQUEST {
-            let parsed: Option<SocketLabsResponse> = response.json().await.ok();
+            let parsed: Option<SocketLabsResponse> = serde_json::from_slice(&bytes).ok();
             match parsed {
                 Some(result)
                     if result.error_code == "Warning"
@@ -535,14 +538,11 @@ impl Mailer for SocketLabsMailer {
             }
         } else {
             let error: SocketLabsResponse =
-                response
-                    .json()
-                    .await
-                    .unwrap_or_else(|_| SocketLabsResponse {
-                        error_code: "UnknownError".to_string(),
-                        message_results: None,
-                        transaction_receipt: None,
-                    });
+                serde_json::from_slice(&bytes).unwrap_or_else(|_| SocketLabsResponse {
+                    error_code: "UnknownError".to_string(),
+                    message_results: None,
+                    transaction_receipt: None,
+                });
             Err(MailError::provider_with_status(
                 "socketlabs",
                 format!("[{}] Request failed", safe_error_code(&error.error_code)),

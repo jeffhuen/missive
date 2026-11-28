@@ -851,6 +851,153 @@ async fn deliver_errors_do_not_leak_brace_local_part_email() {
     );
 }
 
+#[tokio::test]
+async fn deliver_many_with_http_400_per_message_results_returns_batch_failure() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+
+    let email1 = Email::new()
+        .from("sender@example.com")
+        .to("receiver1@example.com")
+        .subject("Hello 1")
+        .text_body("Hi 1");
+
+    let email2 = Email::new()
+        .from("sender@example.com")
+        .to("bad@example.com")
+        .subject("Hello 2")
+        .text_body("Hi 2");
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "Messages": [
+                {
+                    "Status": "success",
+                    "To": [{"MessageID": 123456789}]
+                },
+                {
+                    "Status": "error",
+                    "Errors": [
+                        {
+                            "ErrorIdentifier": "error id",
+                            "ErrorCode": "mj-0013",
+                            "StatusCode": 400,
+                            "ErrorMessage": "\"bad@example.com\" is an invalid email address."
+                        }
+                    ]
+                }
+            ]
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver_many(&[email1.clone(), email2.clone()])
+        .await
+        .expect_err("HTTP 400 with per-message Messages must return BatchFailure");
+    assert_eq!(err.kind(), "batch_failure");
+    let results = err
+        .batch_results()
+        .expect("BatchFailure must expose per-message batch_results()");
+    assert_eq!(results.len(), 2);
+    assert_eq!(
+        results[0].as_ref().expect("item 0 succeeded").message_id,
+        "123456789"
+    );
+    let item1_err = results[1].as_ref().expect_err("item 1 failed");
+    assert_eq!(item1_err.provider_status(), Some(400));
+    assert!(item1_err.to_string().contains("mj-0013"));
+    assert!(!format!("{err}").contains("bad@example.com"));
+    assert!(!format!("{err:?}").contains("bad@example.com"));
+
+    // Contradictory HTTP 400 where every item claims success must still return ProviderError, never Ok.
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "ErrorCode": "mj-0002",
+            "Messages": [
+                {
+                    "Status": "success",
+                    "To": [{"MessageID": 123456789}]
+                },
+                {
+                    "Status": "success",
+                    "To": [{"MessageID": 234567890}]
+                }
+            ]
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err_all_ok_400 = mailer
+        .deliver_many(&[email1.clone(), email2.clone()])
+        .await
+        .expect_err("HTTP 400 must never return Ok even if items claim success");
+    assert_eq!(err_all_ok_400.kind(), "provider_error");
+    assert_eq!(err_all_ok_400.provider_status(), Some(400));
+
+    // HTTP 400 with empty Messages array stays a request-level ProviderError.
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "ErrorCode": "mj-0002",
+            "Messages": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err_global = mailer
+        .deliver_many(&[email1, email2])
+        .await
+        .expect_err("HTTP 400 with empty Messages must return ProviderError");
+    assert_eq!(err_global.kind(), "provider_error");
+    assert_eq!(err_global.provider_status(), Some(400));
+    assert!(err_global.to_string().contains("mj-0002"));
+}
+
+#[tokio::test]
+async fn deliver_with_malformed_200_json_does_not_leak_typed_field_email() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+    let sensitive = "alex{team}@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Messages": [
+                {
+                    "Status": "success",
+                    "To": [{"MessageID": sensitive}]
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver(&valid_email().text_body("Hello"))
+        .await
+        .expect_err("malformed typed field on 200 OK must return error");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("invalid JSON response"));
+    assert!(
+        !format!("{err}").contains(sensitive),
+        "Display leaked typed-field email: {err}"
+    );
+    assert!(
+        !format!("{err:?}").contains(sensitive),
+        "Debug leaked typed-field email: {err:?}"
+    );
+}
+
 // ============================================================================
 // Provider Name Test
 // ============================================================================

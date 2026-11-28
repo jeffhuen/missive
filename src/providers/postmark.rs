@@ -329,15 +329,17 @@ impl Mailer for PostmarkMailer {
 
         let response = self.send_request(&url, &request).await?;
         let status = response.status();
+        let status_code = status.as_u16();
+        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let result: PostmarkResponse = response.json().await?;
-            Self::parse_item_result(result, status.as_u16(), false)
+            let result: PostmarkResponse = serde_json::from_slice(&bytes).map_err(|_| {
+                MailError::provider_with_status("postmark", "invalid JSON response", status_code)
+            })?;
+            Self::parse_item_result(result, status_code, false)
         } else {
-            let error: PostmarkError = response
-                .json()
-                .await
-                .unwrap_or(PostmarkError { error_code: None });
+            let error: PostmarkError =
+                serde_json::from_slice(&bytes).unwrap_or(PostmarkError { error_code: None });
             Err(Self::parse_error(status, error))
         }
     }
@@ -379,10 +381,13 @@ impl Mailer for PostmarkMailer {
         };
 
         let status = response.status();
+        let status_code = status.as_u16();
+        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let status_code = status.as_u16();
-            let results: Vec<PostmarkResponse> = response.json().await?;
+            let results: Vec<PostmarkResponse> = serde_json::from_slice(&bytes).map_err(|_| {
+                MailError::provider_with_status("postmark", "invalid JSON response", status_code)
+            })?;
             if results.len() != emails.len() {
                 return Err(MailError::provider_with_status(
                     "postmark",
@@ -412,10 +417,8 @@ impl Mailer for PostmarkMailer {
                 outcomes.into_iter().collect()
             }
         } else {
-            let error: PostmarkError = response
-                .json()
-                .await
-                .unwrap_or(PostmarkError { error_code: None });
+            let error: PostmarkError =
+                serde_json::from_slice(&bytes).unwrap_or(PostmarkError { error_code: None });
             Err(Self::parse_error(status, error))
         }
     }

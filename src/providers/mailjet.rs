@@ -323,6 +323,24 @@ impl MailjetMailer {
         ))
     }
 
+    fn map_batch_outcomes(
+        messages: &[MailjetMessageResult],
+        status_code: u16,
+    ) -> (Vec<Result<DeliveryResult, MailError>>, bool) {
+        let mut outcomes = Vec::with_capacity(messages.len());
+        let mut has_failure = false;
+
+        for msg in messages {
+            let outcome = Self::parse_message_result(msg, status_code, true);
+            if outcome.is_err() {
+                has_failure = true;
+            }
+            outcomes.push(outcome);
+        }
+
+        (outcomes, has_failure)
+    }
+
     fn parse_error_response(body: &MailjetResponse, status_code: u16) -> MailError {
         for msg in body.messages.as_deref().unwrap_or(&[]) {
             if let Some(errors) = msg.errors.as_deref() {
@@ -378,9 +396,12 @@ impl Mailer for MailjetMailer {
 
         let status = response.status();
         let status_code = status.as_u16();
+        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let body: MailjetResponse = response.json().await?;
+            let body: MailjetResponse = serde_json::from_slice(&bytes).map_err(|_| {
+                MailError::provider_with_status("mailjet", "invalid JSON response", status_code)
+            })?;
             let messages = body.messages.as_deref().unwrap_or(&[]);
             let [msg] = messages else {
                 return Err(MailError::provider_with_status(
@@ -394,7 +415,7 @@ impl Mailer for MailjetMailer {
             };
             Self::parse_message_result(msg, status_code, false)
         } else {
-            let body: MailjetResponse = response.json().await.unwrap_or_default();
+            let body: MailjetResponse = serde_json::from_slice(&bytes).unwrap_or_default();
             Err(Self::parse_error_response(&body, status_code))
         }
     }
@@ -428,9 +449,12 @@ impl Mailer for MailjetMailer {
 
         let status = response.status();
         let status_code = status.as_u16();
+        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let body: MailjetResponse = response.json().await?;
+            let body: MailjetResponse = serde_json::from_slice(&bytes).map_err(|_| {
+                MailError::provider_with_status("mailjet", "invalid JSON response", status_code)
+            })?;
             let messages = body.messages.as_deref().unwrap_or(&[]);
             if messages.len() != emails.len() {
                 return Err(MailError::provider_with_status(
@@ -444,24 +468,21 @@ impl Mailer for MailjetMailer {
                 ));
             }
 
-            let mut outcomes = Vec::with_capacity(messages.len());
-            let mut has_failure = false;
-
-            for msg in messages {
-                let outcome = Self::parse_message_result(msg, status_code, true);
-                if outcome.is_err() {
-                    has_failure = true;
-                }
-                outcomes.push(outcome);
-            }
-
+            let (outcomes, has_failure) = Self::map_batch_outcomes(messages, status_code);
             if has_failure {
                 Err(MailError::batch_failure("mailjet", outcomes))
             } else {
                 outcomes.into_iter().collect()
             }
         } else {
-            let body: MailjetResponse = response.json().await.unwrap_or_default();
+            let body: MailjetResponse = serde_json::from_slice(&bytes).unwrap_or_default();
+            let messages = body.messages.as_deref().unwrap_or(&[]);
+            if !messages.is_empty() && messages.len() == emails.len() {
+                let (outcomes, has_failure) = Self::map_batch_outcomes(messages, status_code);
+                if has_failure {
+                    return Err(MailError::batch_failure("mailjet", outcomes));
+                }
+            }
             Err(Self::parse_error_response(&body, status_code))
         }
     }

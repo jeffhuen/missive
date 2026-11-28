@@ -1126,6 +1126,45 @@ async fn deliver_errors_do_not_leak_brace_local_part_email() {
     );
 }
 
+#[tokio::test]
+async fn deliver_with_malformed_200_json_does_not_leak_typed_field_email() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+    let sensitive = "alex{team}@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": "Success",
+            "MessageResults": [
+                {
+                    "Index": sensitive,
+                    "ErrorCode": "Success"
+                }
+            ],
+            "TransactionReceipt": "receipt-123"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver(&valid_email())
+        .await
+        .expect_err("malformed typed Index string on 200 OK must return error");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("invalid JSON response"));
+    assert!(
+        !format!("{err}").contains(sensitive),
+        "Display leaked typed-field email: {err}"
+    );
+    assert!(
+        !format!("{err:?}").contains(sensitive),
+        "Debug leaked typed-field email: {err:?}"
+    );
+}
+
 // ============================================================================
 // Provider Name Test
 // ============================================================================

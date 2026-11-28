@@ -990,6 +990,67 @@ async fn deliver_errors_do_not_leak_brace_local_part_email() {
     );
 }
 
+#[tokio::test]
+async fn deliver_with_malformed_200_json_does_not_leak_typed_field_email() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+    let sensitive = "alex{team}@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ErrorCode": sensitive,
+            "MessageID": "b7bc2f4a-e38e-4336-af7d-e6c392c2f817"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer
+        .deliver(&valid_email())
+        .await
+        .expect_err("malformed ErrorCode string on 200 OK must return error");
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("invalid JSON response"));
+    assert!(
+        !format!("{err}").contains(sensitive),
+        "Display leaked typed-field email: {err}"
+    );
+    assert!(
+        !format!("{err:?}").contains(sensitive),
+        "Debug leaked typed-field email: {err:?}"
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/email/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "ErrorCode": sensitive,
+                "MessageID": "msg-1"
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let batch_err = mailer
+        .deliver_many(&[valid_email()])
+        .await
+        .expect_err("malformed batch ErrorCode string on 200 OK must return error");
+    assert_eq!(batch_err.kind(), "provider_error");
+    assert_eq!(batch_err.provider_status(), Some(200));
+    assert!(batch_err.to_string().contains("invalid JSON response"));
+    assert!(
+        !format!("{batch_err}").contains(sensitive),
+        "Batch Display leaked typed-field email: {batch_err}"
+    );
+    assert!(
+        !format!("{batch_err:?}").contains(sensitive),
+        "Batch Debug leaked typed-field email: {batch_err:?}"
+    );
+}
+
 // ============================================================================
 // Provider Name Test
 // ============================================================================
