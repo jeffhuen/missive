@@ -1,0 +1,4 @@
+# Gitignored files and directories that Worktrunk clones from the primary checkout into
+# each new worktree (gitignore syntax). On APFS, XFS, and Btrfs these are copy-on-write
+# clones that avoid rebuilding dependencies from scratch.
+/target/

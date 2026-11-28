@@ -34,6 +34,8 @@ refactor.md
 .dolt/
 *.db
 .beads-credential-key
+.beads/**/*.jsonl
+.beads.gate.lock
 
 # Graphify
 graphify-out/
