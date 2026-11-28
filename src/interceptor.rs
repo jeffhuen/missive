@@ -148,6 +148,8 @@ where
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.inner.provider_name())?;
+
         if email.interceptor_applied(self.marker_id()) {
             return self.inner.deliver_prepared(email).await;
         }
@@ -173,6 +175,11 @@ where
         &self,
         emails: &[PreparedEmail],
     ) -> Result<Vec<DeliveryResult>, MailError> {
+        let provider = self.inner.provider_name();
+        for email in emails {
+            email.ensure_provider(provider)?;
+        }
+
         let marker_id = self.marker_id();
         if emails
             .iter()

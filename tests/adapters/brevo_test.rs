@@ -615,6 +615,25 @@ async fn brevo_prepared_template_sender_rejected_by_other_providers() {
             .await,
         Err(MailError::BuildError(msg)) if msg.contains("brevo") && msg.contains("sendgrid")
     ));
+
+    // Serializing a Brevo-scoped TEMPLATE PreparedEmail must fail rather than emit unreadable JSON
+    let ser_err = serde_json::to_string(&prepared).unwrap_err();
+    assert!(ser_err.to_string().contains("brevo"));
+
+    // Intercepted LocalMailer must also reject the Brevo-scoped PreparedEmail
+    use missive::InterceptorExt;
+    let intercepted = local.clone().with_interceptor(|email: Email| Ok(email));
+    assert!(matches!(
+        intercepted.deliver_prepared(&prepared).await,
+        Err(MailError::BuildError(msg)) if msg.contains("brevo") && msg.contains("local")
+    ));
+    assert!(matches!(
+        intercepted
+            .deliver_many_prepared(std::slice::from_ref(&prepared))
+            .await,
+        Err(MailError::BuildError(msg)) if msg.contains("brevo") && msg.contains("local")
+    ));
+    assert_eq!(local.email_count(), 0);
 }
 
 #[tokio::test]

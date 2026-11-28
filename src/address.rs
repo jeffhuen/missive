@@ -361,7 +361,15 @@ pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, Mail
         ));
     }
 
-    let (ascii_domain, reused_original) = if is_plain_ascii_domain(domain) {
+    let is_address_literal = domain.starts_with('[') && domain.ends_with(']');
+    let (ascii_domain, reused_original) = if is_address_literal {
+        if !is_valid_address_literal(domain) {
+            return Err(MailError::InvalidAddress(
+                "email address domain literal is invalid".into(),
+            ));
+        }
+        (Cow::Borrowed(domain), true)
+    } else if is_plain_ascii_domain(domain) {
         (Cow::Borrowed(domain), true)
     } else {
         let converted = idna::domain_to_ascii(domain).map_err(|_| {
@@ -382,7 +390,7 @@ pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, Mail
         ));
     }
 
-    if !reused_original && !is_valid_ascii_dns_domain(&ascii_domain) {
+    if !is_address_literal && !reused_original && !is_valid_ascii_dns_domain(&ascii_domain) {
         return Err(MailError::InvalidAddress(
             "email address domain contains invalid DNS labels".into(),
         ));
@@ -413,6 +421,21 @@ pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, Mail
     }
 
     Ok(ascii_email)
+}
+
+fn is_valid_address_literal(domain: &str) -> bool {
+    let Some(inner) = domain.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    if inner.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if let Some((prefix, addr)) = inner.split_once(':') {
+        if prefix.eq_ignore_ascii_case("IPv6") {
+            return addr.parse::<std::net::Ipv6Addr>().is_ok();
+        }
+    }
+    false
 }
 
 fn is_valid_ascii_dns_domain(domain: &str) -> bool {
@@ -1199,6 +1222,35 @@ mod tests {
                 Address::new(invalid).to_ascii(),
                 Err(MailError::InvalidAddress(_))
             ));
+        }
+    }
+
+    #[test]
+    fn test_smtp_address_literals_accepted_and_invalid_literals_rejected() {
+        for valid in ["user@[127.0.0.1]", "user@[IPv6:2001:db8::1]"] {
+            let addr = Address::parse(valid).unwrap();
+            assert_eq!(addr.email(), valid);
+            assert_eq!(addr.to_ascii().unwrap(), valid);
+            assert!(addr.validate().is_ok());
+        }
+
+        for invalid in [
+            "user@[not-an-ip]",
+            "user@[127.0.0.1",
+            "user@[例え.jp]",
+            "user@[127.0.0.1\r\n]",
+        ] {
+            assert!(
+                matches!(Address::parse(invalid), Err(MailError::InvalidAddress(_))),
+                "expected InvalidAddress for {invalid:?}"
+            );
+            assert!(
+                matches!(
+                    Address::new(invalid).to_ascii(),
+                    Err(MailError::InvalidAddress(_))
+                ),
+                "expected to_ascii InvalidAddress for {invalid:?}"
+            );
         }
     }
 }

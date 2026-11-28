@@ -835,6 +835,59 @@ async fn sendgrid_prepared_personalizations_rejected_by_other_providers() {
     ));
 }
 
+#[tokio::test]
+async fn sendgrid_scoped_prepared_email_rejects_serialization_and_intercepted_other_provider() {
+    use missive::providers::LocalMailer;
+    use missive::{InterceptorExt, MailError};
+
+    let sendgrid = SendGridMailer::new("SG.test-api-key");
+
+    // Shape 1: custom personalizations WITH a valid top-level `to`
+    let with_top_level_to = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .subject("Hello!")
+        .text_body("Hello")
+        .provider_option(
+            "personalizations",
+            json!([{"to": [{"email": "user1@example.com"}]}]),
+        );
+    let prepared_both = sendgrid.prepare_email(with_top_level_to, None).unwrap();
+
+    // Shape 2: personalization-only (no top-level `to`)
+    let personalization_only = Email::new()
+        .from("tony.stark@example.com")
+        .subject("Hello!")
+        .text_body("Hello")
+        .provider_option(
+            "personalizations",
+            json!([{"to": [{"email": "user1@example.com"}]}]),
+        );
+    let prepared_only = sendgrid.prepare_email(personalization_only, None).unwrap();
+
+    // Serializing either scoped PreparedEmail must fail so scope cannot be stripped
+    let err_both = serde_json::to_string(&prepared_both).unwrap_err();
+    assert!(err_both.to_string().contains("sendgrid"));
+    let err_only = serde_json::to_string(&prepared_only).unwrap_err();
+    assert!(err_only.to_string().contains("sendgrid"));
+
+    // Passing a SendGrid-scoped PreparedEmail (even with valid top-level `to`) into
+    // LocalMailer wrapped in an identity interceptor must fail on both direct and batch paths
+    let local = LocalMailer::new();
+    let intercepted = local.clone().with_interceptor(|email: Email| Ok(email));
+    assert!(matches!(
+        intercepted.deliver_prepared(&prepared_both).await,
+        Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("local")
+    ));
+    assert!(matches!(
+        intercepted
+            .deliver_many_prepared(std::slice::from_ref(&prepared_both))
+            .await,
+        Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("local")
+    ));
+    assert_eq!(local.email_count(), 0);
+}
+
 // ============================================================================
 // Provider Name Test
 // ============================================================================

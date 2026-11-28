@@ -76,12 +76,10 @@ pub struct Email {
 /// Provider implementations receive `PreparedEmail` values so direct provider
 /// calls, `EmailClient`, and compatibility facades all pass through Missive's
 /// shared or provider-specific validation before adapter serialization runs.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PreparedEmail {
     email: Email,
-    #[serde(skip)]
     provider_scope: Option<&'static str>,
-    #[serde(skip)]
     #[cfg_attr(
         not(any(feature = "sendgrid", test)),
         expect(
@@ -192,6 +190,26 @@ impl PreparedEmail {
 
     pub(crate) fn interceptor_applied(&self, id: usize) -> bool {
         self.email.interceptor_applied(id)
+    }
+}
+
+impl Serialize for PreparedEmail {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if let Some(provider) = self.provider_scope {
+            return Err(serde::ser::Error::custom(format!(
+                "cannot serialize a PreparedEmail scoped to provider '{provider}'; serialize Email and prepare it again for that provider"
+            )));
+        }
+
+        #[derive(Serialize)]
+        struct RawPreparedEmail<'a> {
+            email: &'a Email,
+        }
+
+        RawPreparedEmail { email: &self.email }.serialize(serializer)
     }
 }
 
