@@ -897,3 +897,89 @@ fn provider_name_returns_sendgrid() {
     let mailer = SendGridMailer::new("SG.test-api-key");
     assert_eq!(mailer.provider_name(), "sendgrid");
 }
+
+// ============================================================================
+// Duplicate-Recipient Delivery Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_deduplicates_recipients_across_to_cc_and_bcc_with_precedence() {
+    let server = MockServer::start().await;
+    let mailer = SendGridMailer::new("SG.test-api-key").base_url(server.uri());
+
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .to(("Steve Primary", "steve@Example.COM"))
+        .to("steve@example.com")
+        .to("Steve@example.com")
+        .to("user@例え.jp")
+        .cc("steve@EXAMPLE.com")
+        .cc(("Bruce CC", "bruce@example.com"))
+        .cc("bruce@Example.COM")
+        .bcc("steve@example.com")
+        .bcc("bruce@EXAMPLE.com")
+        .bcc("user@xn--r8jz45g.jp")
+        .bcc("natasha@example.com")
+        .subject("Hello, Avengers!")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/mail/send"))
+        .and(body_json(json!({
+            "from": {"email": "tony.stark@example.com"},
+            "personalizations": [{
+                "to": [
+                    {"name": "Steve Primary", "email": "steve@example.com"},
+                    {"email": "Steve@example.com"},
+                    {"email": "user@xn--r8jz45g.jp"}
+                ],
+                "cc": [
+                    {"name": "Bruce CC", "email": "bruce@example.com"}
+                ],
+                "bcc": [
+                    {"email": "natasha@example.com"}
+                ]
+            }],
+            "content": [{"type": "text/plain", "value": "Hello"}],
+            "subject": "Hello, Avengers!"
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = mailer.deliver(&email).await;
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn deliver_omits_cc_and_bcc_when_all_duplicate_to() {
+    let server = MockServer::start().await;
+    let mailer = SendGridMailer::new("SG.test-api-key").base_url(server.uri());
+
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve@example.com")
+        .cc("steve@Example.COM")
+        .bcc("steve@EXAMPLE.com")
+        .subject("Hello, Avengers!")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/mail/send"))
+        .and(body_json(json!({
+            "from": {"email": "tony.stark@example.com"},
+            "personalizations": [{
+                "to": [{"email": "steve@example.com"}]
+            }],
+            "content": [{"type": "text/plain", "value": "Hello"}],
+            "subject": "Hello, Avengers!"
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = mailer.deliver(&email).await;
+    assert!(result.is_ok());
+}

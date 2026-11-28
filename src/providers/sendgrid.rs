@@ -252,30 +252,31 @@ impl SendGridMailer {
     }
 
     fn build_personalization(&self, email: &Email) -> Result<SendGridPersonalization, MailError> {
+        let recipients = email.deduplicated_recipients();
         let mut personalization = SendGridPersonalization {
-            to: email
+            to: recipients
                 .to
-                .iter()
+                .into_iter()
                 .map(sendgrid_address)
                 .collect::<Result<_, MailError>>()?,
-            cc: if email.cc.is_empty() {
+            cc: if recipients.cc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .cc
-                        .iter()
+                        .into_iter()
                         .map(sendgrid_address)
                         .collect::<Result<_, MailError>>()?,
                 )
             },
-            bcc: if email.bcc.is_empty() {
+            bcc: if recipients.bcc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .bcc
-                        .iter()
+                        .into_iter()
                         .map(sendgrid_address)
                         .collect::<Result<_, MailError>>()?,
                 )

@@ -762,3 +762,58 @@ fn provider_name_returns_jmap() {
         .unwrap();
     assert_eq!(mailer.provider_name(), "jmap");
 }
+
+// ============================================================================
+// Duplicate-Recipient Delivery Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_deduplicates_recipients_with_to_cc_bcc_precedence() {
+    let server = MockServer::start().await;
+    let api_url = format!("{}/api", server.uri());
+
+    let mailer = JmapMailer::new(&server.uri())
+        .credentials("user", "pass")
+        .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
+        .build()
+        .unwrap();
+
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .to(("Steve Primary", "steve@Example.COM"))
+        .to("Steve@example.com")
+        .to("user@例え.jp")
+        .cc("steve@example.com")
+        .cc("bruce@example.com")
+        .bcc("bruce@Example.COM")
+        .bcc("user@xn--r8jz45g.jp")
+        .subject("Hello, Avengers!")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(success_response()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let payload: Value = requests[0].body_json().unwrap();
+    let draft = &payload["methodCalls"][0][1]["create"]["draft"];
+
+    assert_eq!(
+        draft["to"],
+        json!([
+            {"name": "Steve Primary", "email": "steve@example.com"},
+            {"name": null, "email": "Steve@example.com"},
+            {"name": null, "email": "user@xn--r8jz45g.jp"}
+        ])
+    );
+    assert_eq!(
+        draft["cc"],
+        json!([{"name": null, "email": "bruce@example.com"}])
+    );
+    assert!(draft.get("bcc").is_none());
+}

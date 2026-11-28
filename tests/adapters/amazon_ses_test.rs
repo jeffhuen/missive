@@ -427,3 +427,97 @@ fn provider_name_returns_amazon_ses() {
     let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret");
     assert_eq!(mailer.provider_name(), "amazon_ses");
 }
+
+// ============================================================================
+// Duplicate-Recipient Delivery Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_deduplicates_same_mailbox_across_to_cc_and_bcc_destinations() {
+    let server = MockServer::start().await;
+    let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+
+    let email = Email::new()
+        .from("guybrush.threepwood@pirates.grog")
+        .to(("Elaine Marley", "elaine@Example.COM"))
+        .cc("elaine@example.com")
+        .bcc("elaine@EXAMPLE.com")
+        .subject("Mighty Pirate Newsletter")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let form: HashMap<String, String> = serde_urlencoded::from_bytes(&requests[0].body).unwrap();
+
+    assert_eq!(
+        form.get("Destinations.member.1").map(String::as_str),
+        Some("elaine@example.com")
+    );
+    assert!(!form.contains_key("Destinations.member.2"));
+
+    let mime = String::from_utf8(STANDARD.decode(&form["RawMessage.Data"]).unwrap()).unwrap();
+    assert!(mime.contains("To: \"Elaine Marley\" <elaine@example.com>\r\n"));
+    assert!(!mime.contains("Cc:"));
+    assert!(!mime.contains("Bcc:"));
+}
+
+#[tokio::test]
+async fn deliver_deduplicates_idn_and_preserves_distinct_local_part_case_in_destinations() {
+    let server = MockServer::start().await;
+    let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+
+    let email = Email::new()
+        .from("guybrush.threepwood@pirates.grog")
+        .to("user@例え.jp")
+        .to("Alice@example.com")
+        .cc("alice@example.com")
+        .cc("user@xn--r8jz45g.jp")
+        .bcc("Alice@Example.COM")
+        .bcc("alice@EXAMPLE.COM")
+        .bcc("secret@example.com")
+        .subject("Mighty Pirate Newsletter")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let form: HashMap<String, String> = serde_urlencoded::from_bytes(&requests[0].body).unwrap();
+
+    assert_eq!(
+        form.get("Destinations.member.1").map(String::as_str),
+        Some("user@xn--r8jz45g.jp")
+    );
+    assert_eq!(
+        form.get("Destinations.member.2").map(String::as_str),
+        Some("Alice@example.com")
+    );
+    assert_eq!(
+        form.get("Destinations.member.3").map(String::as_str),
+        Some("alice@example.com")
+    );
+    assert_eq!(
+        form.get("Destinations.member.4").map(String::as_str),
+        Some("secret@example.com")
+    );
+    assert!(!form.contains_key("Destinations.member.5"));
+
+    let mime = String::from_utf8(STANDARD.decode(&form["RawMessage.Data"]).unwrap()).unwrap();
+    assert!(mime.contains("To: user@xn--r8jz45g.jp, Alice@example.com\r\n"));
+    assert!(mime.contains("Cc: alice@example.com\r\n"));
+    assert!(!mime.contains("Bcc:"));
+}

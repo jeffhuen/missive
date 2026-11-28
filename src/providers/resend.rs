@@ -175,11 +175,13 @@ impl ResendMailer {
             return Err(MailError::MissingField("to"));
         }
 
+        let recipients = email.deduplicated_recipients();
+
         let mut request = ResendRequest {
             from: from.formatted_rfc5322_ascii()?,
-            to: email
+            to: recipients
                 .to
-                .iter()
+                .into_iter()
                 .map(|a| a.formatted_rfc5322_ascii())
                 .collect::<Result<_, _>>()?,
             subject: if email.subject.is_empty() {
@@ -189,24 +191,24 @@ impl ResendMailer {
             },
             html: email.html_body.clone(),
             text: email.text_body.clone(),
-            cc: if email.cc.is_empty() {
+            cc: if recipients.cc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .cc
-                        .iter()
+                        .into_iter()
                         .map(|a| a.formatted_rfc5322_ascii())
                         .collect::<Result<_, _>>()?,
                 )
             },
-            bcc: if email.bcc.is_empty() {
+            bcc: if recipients.bcc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .bcc
-                        .iter()
+                        .into_iter()
                         .map(|a| a.formatted_rfc5322_ascii())
                         .collect::<Result<_, _>>()?,
                 )

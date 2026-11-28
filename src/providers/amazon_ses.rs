@@ -178,7 +178,7 @@ impl AmazonSesMailer {
             ("RawMessage.Data".to_string(), encoded),
         ];
 
-        for (index, destination) in email.all_recipients().into_iter().enumerate() {
+        for (index, destination) in email.unique_recipients().into_iter().enumerate() {
             params.push((
                 format!("Destinations.member.{}", index + 1),
                 destination.to_ascii()?,
@@ -476,7 +476,8 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
         "From: {}\r\n",
         from.formatted_rfc5322_ascii()?
     );
-    let to_header = email
+    let recipients = email.deduplicated_recipients();
+    let to_header = recipients
         .to
         .iter()
         .map(|a| a.formatted_rfc5322_ascii())
@@ -484,8 +485,8 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
         .join(", ");
     let _ = write!(&mut message, "To: {to_header}\r\n");
 
-    if !email.cc.is_empty() {
-        let cc_header = email
+    if !recipients.cc.is_empty() {
+        let cc_header = recipients
             .cc
             .iter()
             .map(|a| a.formatted_rfc5322_ascii())
@@ -1177,5 +1178,39 @@ mod tests {
         assert!(raw.contains("Content-Disposition: inline; filename=\"logo.png\"\r\n"));
         assert!(raw.contains("Content-ID: <logo>\r\n"));
         assert!(!raw.contains("Content-Disposition: attachment; filename=\"logo.png\"\r\n"));
+    }
+
+    #[tokio::test]
+    async fn build_body_deduplicates_destinations_and_headers_with_to_cc_bcc_precedence() {
+        let mailer = AmazonSesMailer::new("us-east-1", "key", "secret");
+        let email = Email::new()
+            .from("sender@example.com")
+            .to(("Alice Primary", "alice@Example.COM"))
+            .to("Alice@example.com")
+            .to("user@例え.jp")
+            .cc("alice@example.com")
+            .cc("bob@example.com")
+            .bcc("alice@EXAMPLE.com")
+            .bcc("bob@Example.COM")
+            .bcc("user@xn--r8jz45g.jp")
+            .bcc("blind@example.com")
+            .subject("Dedup test")
+            .text_body("Hello");
+
+        let body = mailer.build_body(&email).await.unwrap();
+
+        assert!(body.contains("Destinations.member.1=alice%40example.com"));
+        assert!(body.contains("Destinations.member.2=Alice%40example.com"));
+        assert!(body.contains("Destinations.member.3=user%40xn--r8jz45g.jp"));
+        assert!(body.contains("Destinations.member.4=bob%40example.com"));
+        assert!(body.contains("Destinations.member.5=blind%40example.com"));
+        assert!(!body.contains("Destinations.member.6="));
+
+        let raw = String::from_utf8(build_mime_message(&email).await.unwrap()).unwrap();
+        assert!(raw.contains(
+            "To: \"Alice Primary\" <alice@example.com>, Alice@example.com, user@xn--r8jz45g.jp\r\n"
+        ));
+        assert!(raw.contains("Cc: bob@example.com\r\n"));
+        assert!(!raw.contains("Bcc:"));
     }
 }

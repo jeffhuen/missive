@@ -206,6 +206,21 @@ impl Address {
         normalize_email_to_ascii(&self.email).map(Cow::into_owned)
     }
 
+    /// Return the RFC 5321 mailbox identity key used for recipient deduplication.
+    ///
+    /// Preserves the local part as-is (case-sensitive per RFC 5321) and
+    /// normalizes the domain to lowercase ASCII, including IDN-to-Punycode
+    /// conversion for valid addresses. Falls back to raw local part plus
+    /// ASCII-lowercased domain on unvalidated invalid addresses without panicking.
+    pub(crate) fn normalized_mailbox_key(&self) -> Cow<'_, str> {
+        let normalized = match normalize_email_to_ascii(&self.email) {
+            Ok(ascii) => ascii,
+            Err(_) => Cow::Borrowed(self.email.as_str()),
+        };
+
+        lowercase_domain_cow(normalized)
+    }
+
     /// Format with ASCII-encoded domain (Punycode for IDN).
     ///
     /// Like `formatted()` but converts international domain names to ASCII and
@@ -456,6 +471,23 @@ fn is_plain_ascii_domain(domain: &str) -> bool {
     is_valid_ascii_dns_domain(domain)
         && domain.bytes().all(|b| !b.is_ascii_uppercase())
         && !domain.split('.').any(|label| label.starts_with("xn--"))
+}
+
+fn lowercase_domain_cow(email: Cow<'_, str>) -> Cow<'_, str> {
+    let Some((local_part, domain)) = email.rsplit_once('@') else {
+        return email;
+    };
+    if !domain.bytes().any(|b| b.is_ascii_uppercase()) {
+        return email;
+    }
+
+    let mut normalized = String::with_capacity(email.len());
+    normalized.push_str(local_part);
+    normalized.push('@');
+    for ch in domain.chars() {
+        normalized.push(ch.to_ascii_lowercase());
+    }
+    Cow::Owned(normalized)
 }
 
 fn sanitize_header_display(value: &str) -> Cow<'_, str> {
@@ -1252,5 +1284,61 @@ mod tests {
                 "expected to_ascii InvalidAddress for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_normalized_mailbox_key_follows_rfc5321_case_and_idna_rules() {
+        // Plain lowercase ASCII takes the zero-allocation borrowed fast path
+        let plain = Address::new("alice@example.com");
+        let plain_key = plain.normalized_mailbox_key();
+        assert!(matches!(plain_key, Cow::Borrowed("alice@example.com")));
+
+        // Domain is ASCII case-insensitive, local part stays case-sensitive
+        assert_eq!(
+            Address::new("alice@Example.COM").normalized_mailbox_key(),
+            "alice@example.com"
+        );
+        assert_eq!(
+            Address::new("Alice@Example.COM").normalized_mailbox_key(),
+            "Alice@example.com"
+        );
+        assert_ne!(
+            Address::new("Alice@example.com").normalized_mailbox_key(),
+            Address::new("alice@example.com").normalized_mailbox_key()
+        );
+
+        // IDN and Punycode (any case) normalize to the same mailbox key
+        assert_eq!(
+            Address::new("user@例え.jp").normalized_mailbox_key(),
+            Address::new("user@xn--r8jz45g.jp").normalized_mailbox_key()
+        );
+        assert_eq!(
+            Address::new("user@例え.jp").normalized_mailbox_key(),
+            Address::new("user@XN--R8JZ45G.JP").normalized_mailbox_key()
+        );
+        assert_eq!(
+            Address::new("user@MÜLLER.DE").normalized_mailbox_key(),
+            Address::new("user@xn--mller-kva.de").normalized_mailbox_key()
+        );
+        assert_ne!(
+            Address::new("User@例え.jp").normalized_mailbox_key(),
+            Address::new("user@xn--r8jz45g.jp").normalized_mailbox_key()
+        );
+
+        // Address literals compare ASCII case-insensitively in the domain
+        assert_eq!(
+            Address::new("user@[IPv6:2001:DB8::1]").normalized_mailbox_key(),
+            Address::new("user@[ipv6:2001:db8::1]").normalized_mailbox_key()
+        );
+
+        // Invalid unvalidated addresses never panic
+        assert_eq!(
+            Address::new("not-an-email").normalized_mailbox_key(),
+            "not-an-email"
+        );
+        assert_eq!(
+            Address::new("User@BAD..EXAMPLE.COM").normalized_mailbox_key(),
+            "User@bad..example.com"
+        );
     }
 }

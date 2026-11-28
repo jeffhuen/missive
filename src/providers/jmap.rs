@@ -403,34 +403,36 @@ impl JmapMailer {
             return Err(MailError::MissingField("to"));
         }
 
+        let recipients = email.deduplicated_recipients();
+
         // Build address objects
         let from_addrs: Vec<Value> = vec![jmap_address(from)?];
 
-        let to_addrs: Vec<Value> = email
+        let to_addrs: Vec<Value> = recipients
             .to
-            .iter()
+            .into_iter()
             .map(jmap_address)
             .collect::<Result<_, _>>()?;
 
-        let cc_addrs: Option<Vec<Value>> = if email.cc.is_empty() {
+        let cc_addrs: Option<Vec<Value>> = if recipients.cc.is_empty() {
             None
         } else {
             Some(
-                email
+                recipients
                     .cc
-                    .iter()
+                    .into_iter()
                     .map(jmap_address)
                     .collect::<Result<_, _>>()?,
             )
         };
 
-        let bcc_addrs: Option<Vec<Value>> = if email.bcc.is_empty() {
+        let bcc_addrs: Option<Vec<Value>> = if recipients.bcc.is_empty() {
             None
         } else {
             Some(
-                email
+                recipients
                     .bcc
-                    .iter()
+                    .into_iter()
                     .map(jmap_address)
                     .collect::<Result<_, _>>()?,
             )

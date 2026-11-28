@@ -629,3 +629,74 @@ async fn custom_external_mailer_enforces_prepared_email_provider_scope() {
     ));
     assert_eq!(custom_batch.sent.load(Ordering::SeqCst), 0);
 }
+
+// ============================================================================
+// Duplicate-Recipient Delivery Semantics Tests
+// ============================================================================
+
+#[test]
+fn unique_recipients_deduplicates_across_to_cc_and_bcc_with_precedence() {
+    use missive::PreparedEmail;
+
+    let email = Email::new()
+        .from("sender@example.com")
+        .to(("Alice To", "alice@example.com"))
+        .cc(("Alice CC", "alice@example.com"))
+        .cc(("Bob CC", "bob@example.com"))
+        .bcc(("Alice BCC", "alice@example.com"))
+        .bcc(("Bob BCC", "bob@example.com"))
+        .bcc("carol@example.com");
+
+    // Raw configured list keeps all 6 entries
+    assert_eq!(email.all_recipients().len(), 6);
+
+    // Unique delivery list keeps first occurrence in To > Cc > Bcc order
+    let expected = vec![
+        (Some("Alice To"), "alice@example.com"),
+        (Some("Bob CC"), "bob@example.com"),
+        (None, "carol@example.com"),
+    ];
+    let unique: Vec<(Option<&str>, &str)> = email
+        .unique_recipients()
+        .into_iter()
+        .map(|addr| (addr.display_name(), addr.email()))
+        .collect();
+    assert_eq!(unique, expected);
+
+    let prepared = PreparedEmail::new(email).unwrap();
+    let prepared_unique: Vec<(Option<&str>, &str)> = prepared
+        .unique_recipients()
+        .into_iter()
+        .map(|addr| (addr.display_name(), addr.email()))
+        .collect();
+    assert_eq!(prepared_unique, expected);
+}
+
+#[test]
+fn unique_recipients_matches_domain_case_and_idn_while_preserving_local_part_case() {
+    let email = Email::new()
+        .from("sender@example.com")
+        .to("alice@Example.COM")
+        .to("Alice@example.com")
+        .to("user@例え.jp")
+        .cc("alice@example.com")
+        .cc("user@xn--r8jz45g.jp")
+        .cc("User@xn--r8jz45g.jp")
+        .bcc("Alice@EXAMPLE.COM")
+        .bcc("user@XN--R8JZ45G.JP");
+
+    let unique: Vec<&str> = email
+        .unique_recipients()
+        .into_iter()
+        .map(Address::email)
+        .collect();
+    assert_eq!(
+        unique,
+        vec![
+            "alice@Example.COM",
+            "Alice@example.com",
+            "user@例え.jp",
+            "User@xn--r8jz45g.jp",
+        ]
+    );
+}

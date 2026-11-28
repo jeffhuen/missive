@@ -18,16 +18,17 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
     if email.to.is_empty() {
         return Err(MailError::MissingField("to"));
     }
+    let recipients = email.deduplicated_recipients();
     let mut builder = Message::builder()
         .from(address_to_mailbox(from)?)
         .subject(&email.subject);
-    for to in &email.to {
+    for to in recipients.to {
         builder = builder.to(address_to_mailbox(to)?);
     }
-    for cc in &email.cc {
+    for cc in recipients.cc {
         builder = builder.cc(address_to_mailbox(cc)?);
     }
-    for bcc in &email.bcc {
+    for bcc in recipients.bcc {
         builder = builder.bcc(address_to_mailbox(bcc)?);
     }
     if let Some(reply_to) = email.reply_to.first() {
@@ -134,5 +135,92 @@ impl Body {
             }
             Self::Multi(part) => multipart.multipart(part),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn build_message_deduplicates_envelope_and_headers_with_to_cc_bcc_precedence() {
+        let email = Email::new()
+            .from("sender@example.com")
+            .to(("Alice Primary", "alice@example.com"))
+            .to("alice@Example.COM")
+            .to("Alice@example.com")
+            .to("user@例え.jp")
+            .cc("alice@EXAMPLE.com")
+            .cc("bob@example.com")
+            .cc("bob@Example.COM")
+            .bcc("alice@example.com")
+            .bcc("bob@EXAMPLE.com")
+            .bcc("user@xn--r8jz45g.jp")
+            .bcc("secret@example.com")
+            .bcc("secret@Example.COM")
+            .subject("Deduplication test")
+            .text_body("Hello");
+
+        let message = build_message(&email).await.unwrap();
+
+        let envelope_recipients: Vec<String> = message
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            envelope_recipients,
+            vec![
+                "alice@example.com",
+                "Alice@example.com",
+                "user@xn--r8jz45g.jp",
+                "bob@example.com",
+                "secret@example.com",
+            ]
+        );
+
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        let headers = raw.split_once("\r\n\r\n").unwrap().0;
+        let unfolded = headers.replace("\r\n ", " ");
+        assert!(
+            unfolded.contains(
+                "To: \"Alice Primary\" <alice@example.com>, Alice@example.com, user@xn--r8jz45g.jp"
+            ),
+            "unexpected headers:\n{headers}"
+        );
+        assert!(
+            unfolded.contains("Cc: bob@example.com"),
+            "unexpected headers:\n{headers}"
+        );
+        assert!(!unfolded.contains("Bcc:"));
+        assert!(!unfolded.contains("secret@example.com"));
+    }
+
+    #[tokio::test]
+    async fn build_message_omits_cc_header_when_all_cc_recipients_duplicate_to() {
+        let email = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .cc("alice@Example.COM")
+            .bcc("alice@EXAMPLE.com")
+            .subject("Single recipient")
+            .text_body("Hello");
+
+        let message = build_message(&email).await.unwrap();
+
+        let envelope_recipients: Vec<String> = message
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(envelope_recipients, vec!["alice@example.com"]);
+
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        let headers = raw.split_once("\r\n\r\n").unwrap().0;
+        assert!(headers.contains("To: alice@example.com\r\n"));
+        assert!(!headers.contains("Cc:"));
+        assert!(!headers.contains("Bcc:"));
     }
 }

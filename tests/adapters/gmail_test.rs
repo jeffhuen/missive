@@ -344,3 +344,40 @@ fn provider_name_returns_gmail() {
     let mailer = GmailMailer::new("test_access_token");
     assert_eq!(mailer.provider_name(), "gmail");
 }
+
+// ============================================================================
+// Duplicate-Recipient Delivery Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_deduplicates_mime_recipient_headers_with_to_cc_bcc_precedence() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    let email = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony@Example.COM")
+        .to("tony@example.com")
+        .cc("tony@EXAMPLE.com")
+        .cc("bruce@example.com")
+        .bcc("tony@example.com")
+        .bcc("bruce@Example.COM")
+        .subject("Hello, Avengers!")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let raw = std::str::from_utf8(&requests[0].body).unwrap();
+    let headers = raw.split_once("\r\n\r\n").unwrap().0;
+    assert!(headers.contains("To: tony@example.com\r\n"));
+    assert!(headers.contains("Cc: bruce@example.com\r\n"));
+    assert!(!headers.contains("Bcc:"));
+}

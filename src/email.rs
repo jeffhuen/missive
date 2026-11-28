@@ -1,7 +1,7 @@
 //! Email struct with builder pattern.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -38,6 +38,31 @@ type ProviderState = Arc<dyn Any + Send + Sync>;
 /// - `assigns` - Template variables (for use with templating systems)
 /// - `private` - Private storage for libraries/frameworks
 /// - `provider_options` - Provider-specific options (tags, templates, etc.)
+///
+/// ## Duplicate-Recipient Delivery Semantics
+///
+/// Missive stores recipients in `to`, `cc`, and `bcc` exactly as added (exposed
+/// by [`Email::to_addresses`], [`Email::cc_addresses`], [`Email::bcc_addresses`],
+/// and [`Email::all_recipients`]).
+///
+/// When delivering a message, providers deduplicate recipients by RFC 5321
+/// mailbox identity so each mailbox receives at most one copy and strict APIs
+/// (such as SendGrid) do not reject cross-field duplicates:
+///
+/// - **Mailbox identity:** Two addresses represent the same mailbox when their
+///   normalized ASCII mailboxes match — the local part is compared as-is
+///   (case-sensitive per RFC 5321) and the domain is converted via
+///   [`Address::to_ascii`] and compared ASCII case-insensitively (so
+///   `alice@Example.COM` matches `alice@example.com`, and `user@例え.jp`
+///   matches `user@xn--r8jz45g.jp`, while `Alice@example.com` and
+///   `alice@example.com` remain distinct).
+/// - **Field precedence (`To > Cc > Bcc`):** Duplicates within `to` keep their
+///   first occurrence; `cc` drops addresses already seen in `to` or earlier in
+///   `cc`; `bcc` drops addresses already seen in `to`, `cc`, or earlier in
+///   `bcc`.
+///
+/// Use [`Email::unique_recipients`] to inspect the deduplicated delivery
+/// recipient list in `To -> Cc -> Bcc` order.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Email {
     /// Sender address
@@ -76,6 +101,15 @@ pub struct Email {
 /// Provider implementations receive `PreparedEmail` values so direct provider
 /// calls, `EmailClient`, and compatibility facades all pass through Missive's
 /// shared or provider-specific validation before adapter serialization runs.
+///
+/// ## Duplicate-Recipient Delivery Semantics
+///
+/// `PreparedEmail` preserves the raw `to`, `cc`, and `bcc` slices configured on
+/// the underlying [`Email`], while delivery adapters apply Missive's
+/// deterministic RFC 5321 deduplication rules (`To > Cc > Bcc` precedence,
+/// case-sensitive local part, ASCII-lowercased IDN/Punycode domain). Call
+/// [`PreparedEmail::unique_recipients`] to inspect the deduplicated delivery
+/// recipients in `To -> Cc -> Bcc` order.
 #[derive(Debug, Clone)]
 pub struct PreparedEmail {
     email: Email,
@@ -121,6 +155,38 @@ impl PreparedEmail {
     /// Consume the prepared wrapper and return the underlying email.
     pub fn into_inner(self) -> Email {
         self.email
+    }
+
+    /// Get deduplicated delivery recipients in `To -> Cc -> Bcc` precedence order.
+    ///
+    /// Delegates to [`Email::unique_recipients`]. Because every address on a
+    /// `PreparedEmail` has passed validation, all domain comparisons use
+    /// normalized ASCII (Punycode) lowercase domains with RFC 5321
+    /// case-sensitive local parts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use missive::{Email, PreparedEmail};
+    ///
+    /// let prepared = PreparedEmail::new(
+    ///     Email::new()
+    ///         .from("sender@example.com")
+    ///         .to("alice@example.com")
+    ///         .cc("alice@Example.COM")
+    ///         .bcc("bob@example.com"),
+    /// )
+    /// .unwrap();
+    ///
+    /// let recipients: Vec<&str> = prepared
+    ///     .unique_recipients()
+    ///     .into_iter()
+    ///     .map(|addr| addr.email())
+    ///     .collect();
+    /// assert_eq!(recipients, vec!["alice@example.com", "bob@example.com"]);
+    /// ```
+    pub fn unique_recipients(&self) -> Vec<&Address> {
+        self.email.unique_recipients()
     }
 
     /// Return the owning provider name when this email was prepared with
@@ -533,13 +599,85 @@ impl Email {
         validate_email(self).is_ok()
     }
 
-    /// Get all recipients (to + cc + bcc).
+    /// Get all configured recipients in `to`, `cc`, `bcc` order, including duplicates.
+    ///
+    /// This returns every recipient exactly as added to the email without
+    /// deduplication. For the deduplicated delivery recipient list (with
+    /// `To > Cc > Bcc` precedence and RFC 5321 mailbox matching), use
+    /// [`Email::unique_recipients`].
     pub fn all_recipients(&self) -> Vec<&Address> {
         self.to
             .iter()
             .chain(self.cc.iter())
             .chain(self.bcc.iter())
             .collect()
+    }
+
+    /// Get deduplicated delivery recipients in `To -> Cc -> Bcc` precedence order.
+    ///
+    /// Two addresses are treated as the same mailbox when their normalized
+    /// ASCII mailboxes match: the local part is compared as-is (case-sensitive
+    /// per RFC 5321), and the domain is converted via [`Address::to_ascii`] and
+    /// compared ASCII case-insensitively (for example, `alice@Example.COM`
+    /// matches `alice@example.com`, and `user@例え.jp` matches
+    /// `user@xn--r8jz45g.jp`, while `Alice@example.com` and `alice@example.com`
+    /// remain distinct).
+    ///
+    /// Precedence is `To > Cc > Bcc`, keeping the first occurrence of each
+    /// mailbox and preserving relative order within each field.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use missive::Email;
+    ///
+    /// let email = Email::new()
+    ///     .to("alice@example.com")
+    ///     .to("Alice@example.com")
+    ///     .cc("alice@Example.COM")
+    ///     .cc("user@例え.jp")
+    ///     .bcc("user@xn--r8jz45g.jp");
+    ///
+    /// let recipients: Vec<&str> = email
+    ///     .unique_recipients()
+    ///     .into_iter()
+    ///     .map(|addr| addr.email())
+    ///     .collect();
+    /// assert_eq!(
+    ///     recipients,
+    ///     vec!["alice@example.com", "Alice@example.com", "user@例え.jp"]
+    /// );
+    /// ```
+    pub fn unique_recipients(&self) -> Vec<&Address> {
+        self.deduplicated_recipients().into_all()
+    }
+
+    /// Partition recipients into deduplicated `to`, `cc`, and `bcc` lists with
+    /// `To > Cc > Bcc` precedence.
+    pub(crate) fn deduplicated_recipients(&self) -> UniqueRecipients<'_> {
+        let total = self.to.len() + self.cc.len() + self.bcc.len();
+        let mut seen = HashSet::with_capacity(total);
+        let mut to = Vec::with_capacity(self.to.len());
+        let mut cc = Vec::with_capacity(self.cc.len());
+        let mut bcc = Vec::with_capacity(self.bcc.len());
+
+        for addr in &self.to {
+            if seen.insert(addr.normalized_mailbox_key()) {
+                to.push(addr);
+            }
+        }
+        for addr in &self.cc {
+            if seen.insert(addr.normalized_mailbox_key()) {
+                cc.push(addr);
+            }
+        }
+        for addr in &self.bcc {
+            if seen.insert(addr.normalized_mailbox_key()) {
+                bcc.push(addr);
+            }
+        }
+
+        UniqueRecipients { to, cc, bcc }
     }
 
     /// Check if the email has any attachments.
@@ -555,6 +693,24 @@ impl Email {
     /// Get regular (non-inline) attachments only.
     pub fn regular_attachments(&self) -> Vec<&Attachment> {
         self.attachments.iter().filter(|a| !a.is_inline()).collect()
+    }
+}
+
+/// Deduplicated recipient lists partitioned with `To > Cc > Bcc` precedence.
+#[derive(Clone, Debug)]
+pub(crate) struct UniqueRecipients<'a> {
+    pub(crate) to: Vec<&'a Address>,
+    pub(crate) cc: Vec<&'a Address>,
+    pub(crate) bcc: Vec<&'a Address>,
+}
+
+impl<'a> UniqueRecipients<'a> {
+    fn into_all(self) -> Vec<&'a Address> {
+        let mut all = self.to;
+        all.reserve(self.cc.len() + self.bcc.len());
+        all.extend(self.cc);
+        all.extend(self.bcc);
+        all
     }
 }
 
@@ -1162,5 +1318,82 @@ mod tests {
         let mut de_capture = CaptureStructName(None);
         let _ = PreparedEmail::deserialize(&mut de_capture);
         assert_eq!(de_capture.0, Some("PreparedEmail"));
+    }
+
+    #[test]
+    fn test_unique_and_deduplicated_recipients_follow_to_cc_bcc_precedence() {
+        let email = Email::new()
+            .from("sender@example.com")
+            .to(("Alice Primary", "alice@example.com"))
+            .to(("Alice Duplicate", "alice@Example.COM"))
+            .to("Alice@example.com")
+            .to("user@例え.jp")
+            .cc(("Alice CC", "alice@EXAMPLE.com"))
+            .cc(("Bob CC", "bob@example.com"))
+            .cc("bob@Example.COM")
+            .bcc("alice@example.com")
+            .bcc("bob@EXAMPLE.com")
+            .bcc("user@xn--r8jz45g.jp")
+            .bcc("carol@example.com")
+            .bcc("carol@EXAMPLE.COM");
+
+        // all_recipients keeps every configured entry in To -> Cc -> Bcc order
+        assert_eq!(email.all_recipients().len(), 12);
+
+        // deduplicated_recipients partitions with To > Cc > Bcc precedence
+        let unique = email.deduplicated_recipients();
+        assert_eq!(
+            unique
+                .to
+                .iter()
+                .map(|a| (a.display_name(), a.email()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("Alice Primary"), "alice@example.com"),
+                (None, "Alice@example.com"),
+                (None, "user@例え.jp"),
+            ]
+        );
+        assert_eq!(
+            unique
+                .cc
+                .iter()
+                .map(|a| (a.display_name(), a.email()))
+                .collect::<Vec<_>>(),
+            vec![(Some("Bob CC"), "bob@example.com")]
+        );
+        assert_eq!(
+            unique
+                .bcc
+                .iter()
+                .map(|a| (a.display_name(), a.email()))
+                .collect::<Vec<_>>(),
+            vec![(None, "carol@example.com")]
+        );
+
+        let expected = vec![
+            "alice@example.com",
+            "Alice@example.com",
+            "user@例え.jp",
+            "bob@example.com",
+            "carol@example.com",
+        ];
+        assert_eq!(
+            email
+                .unique_recipients()
+                .into_iter()
+                .map(Address::email)
+                .collect::<Vec<_>>(),
+            expected
+        );
+
+        let prepared = PreparedEmail::new(email).unwrap();
+        assert_eq!(
+            PreparedEmail::unique_recipients(&prepared)
+                .into_iter()
+                .map(Address::email)
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 }

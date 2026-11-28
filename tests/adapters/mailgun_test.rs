@@ -364,3 +364,40 @@ fn provider_name_returns_mailgun() {
     let mailer = MailgunMailer::new("fake-api-key", "avengers.com");
     assert_eq!(mailer.provider_name(), "mailgun");
 }
+
+// ============================================================================
+// Duplicate-Recipient Delivery Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_deduplicates_recipients_in_multipart_form_with_precedence() {
+    let server = MockServer::start().await;
+    let mailer = MailgunMailer::new("fake-api-key", "avengers.com").base_url(server.uri());
+
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve@Example.COM")
+        .to("user@例え.jp")
+        .cc("steve@example.com")
+        .cc("bruce@example.com")
+        .bcc("bruce@Example.COM")
+        .bcc("user@xn--r8jz45g.jp")
+        .subject("Hello, Avengers!")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/avengers.com/messages"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let body = String::from_utf8_lossy(&requests[0].body);
+
+    assert!(body.contains("name=\"to\"\r\n\r\nsteve@example.com, user@xn--r8jz45g.jp\r\n"));
+    assert!(body.contains("name=\"cc\"\r\n\r\nbruce@example.com\r\n"));
+    assert!(!body.contains("name=\"bcc\""));
+}

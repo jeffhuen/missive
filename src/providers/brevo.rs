@@ -103,31 +103,33 @@ impl BrevoMailer {
             return Err(MailError::MissingField("to"));
         }
 
+        let recipients = email.deduplicated_recipients();
+
         let mut request = BrevoRequest {
             sender: prepare_sender(from, email)?,
-            to: email
+            to: recipients
                 .to
-                .iter()
+                .into_iter()
                 .map(prepare_recipient)
                 .collect::<Result<_, _>>()?,
-            cc: if email.cc.is_empty() {
+            cc: if recipients.cc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .cc
-                        .iter()
+                        .into_iter()
                         .map(prepare_recipient)
                         .collect::<Result<_, _>>()?,
                 )
             },
-            bcc: if email.bcc.is_empty() {
+            bcc: if recipients.bcc.is_empty() {
                 None
             } else {
                 Some(
-                    email
+                    recipients
                         .bcc
-                        .iter()
+                        .into_iter()
                         .map(prepare_recipient)
                         .collect::<Result<_, _>>()?,
                 )
@@ -396,30 +398,32 @@ impl Mailer for BrevoMailer {
 }
 
 fn prepare_message_version(email: &Email) -> Result<BrevoMessageVersion, MailError> {
+    let recipients = email.deduplicated_recipients();
+
     Ok(BrevoMessageVersion {
-        to: email
+        to: recipients
             .to
-            .iter()
+            .into_iter()
             .map(prepare_recipient)
             .collect::<Result<_, _>>()?,
-        cc: if email.cc.is_empty() {
+        cc: if recipients.cc.is_empty() {
             None
         } else {
             Some(
-                email
+                recipients
                     .cc
-                    .iter()
+                    .into_iter()
                     .map(prepare_recipient)
                     .collect::<Result<_, _>>()?,
             )
         },
-        bcc: if email.bcc.is_empty() {
+        bcc: if recipients.bcc.is_empty() {
             None
         } else {
             Some(
-                email
+                recipients
                     .bcc
-                    .iter()
+                    .into_iter()
                     .map(prepare_recipient)
                     .collect::<Result<_, _>>()?,
             )

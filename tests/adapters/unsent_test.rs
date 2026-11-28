@@ -228,3 +228,41 @@ fn provider_name_returns_unsent() {
     let mailer = UnsentMailer::new("unsent_123456789");
     assert_eq!(mailer.provider_name(), "unsent");
 }
+
+// ============================================================================
+// Duplicate-Recipient Delivery Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_deduplicates_recipients_with_to_cc_bcc_precedence() {
+    let server = MockServer::start().await;
+    let mailer = UnsentMailer::new("unsent_123456789").base_url(server.uri());
+
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve@Example.COM")
+        .to("user@例え.jp")
+        .cc("steve@example.com")
+        .cc("bruce@example.com")
+        .bcc("bruce@Example.COM")
+        .bcc("user@xn--r8jz45g.jp")
+        .subject("Hello, Avengers!")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .and(body_json(json!({
+            "from": "tony.stark@example.com",
+            "to": ["steve@example.com", "user@xn--r8jz45g.jp"],
+            "cc": ["bruce@example.com"],
+            "subject": "Hello, Avengers!",
+            "text": "Hello"
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = mailer.deliver(&email).await;
+    assert!(result.is_ok());
+}

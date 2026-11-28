@@ -674,3 +674,89 @@ fn provider_name_returns_brevo() {
     let mailer = BrevoMailer::new("test-api-key");
     assert_eq!(mailer.provider_name(), "brevo");
 }
+
+// ============================================================================
+// Duplicate-Recipient Delivery Tests
+// ============================================================================
+
+#[tokio::test]
+async fn deliver_deduplicates_recipients_with_to_cc_bcc_precedence() {
+    let server = MockServer::start().await;
+    let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());
+
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .to(("Steve Primary", "steve@Example.COM"))
+        .to("Steve@example.com")
+        .to("user@例え.jp")
+        .cc("steve@example.com")
+        .cc("bruce@example.com")
+        .bcc("steve@EXAMPLE.com")
+        .bcc("bruce@Example.COM")
+        .bcc("user@xn--r8jz45g.jp")
+        .bcc("natasha@example.com")
+        .subject("Hello, Avengers!")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .and(body_json(json!({
+            "sender": {"email": "tony.stark@example.com"},
+            "to": [
+                {"name": "Steve Primary", "email": "steve@example.com"},
+                {"email": "Steve@example.com"},
+                {"email": "user@xn--r8jz45g.jp"}
+            ],
+            "cc": [{"email": "bruce@example.com"}],
+            "bcc": [{"email": "natasha@example.com"}],
+            "textContent": "Hello",
+            "subject": "Hello, Avengers!"
+        })))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = mailer.deliver(&email).await;
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn deliver_many_deduplicates_message_version_recipients() {
+    let server = MockServer::start().await;
+    let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());
+
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve@example.com")
+        .cc("steve@Example.COM")
+        .cc("bruce@example.com")
+        .bcc("bruce@EXAMPLE.com")
+        .subject("Batch dedup")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .and(body_json(json!({
+            "sender": {"email": "tony.stark@example.com"},
+            "subject": "Batch dedup",
+            "textContent": "Hello",
+            "messageVersions": [
+                {
+                    "to": [{"email": "steve@example.com"}],
+                    "cc": [{"email": "bruce@example.com"}],
+                    "subject": "Batch dedup",
+                    "textContent": "Hello"
+                }
+            ]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messageIds": ["<42.11@relay.example.com>"]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let results = mailer.deliver_many(&[email]).await.unwrap();
+    assert_eq!(results.len(), 1);
+}

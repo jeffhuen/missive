@@ -114,15 +114,16 @@ impl MailgunMailer {
             return Err(MailError::MissingField("to"));
         }
 
+        let recipients = email.deduplicated_recipients();
         let mut form = Form::new();
 
         // Required fields
         form = form.text("from", from.formatted_rfc5322_ascii()?);
         form = form.text(
             "to",
-            email
+            recipients
                 .to
-                .iter()
+                .into_iter()
                 .map(|a| a.formatted_rfc5322_ascii())
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", "),
@@ -138,23 +139,23 @@ impl MailgunMailer {
         }
 
         // CC/BCC
-        if !email.cc.is_empty() {
+        if !recipients.cc.is_empty() {
             form = form.text(
                 "cc",
-                email
+                recipients
                     .cc
-                    .iter()
+                    .into_iter()
                     .map(|a| a.formatted_rfc5322_ascii())
                     .collect::<Result<Vec<_>, _>>()?
                     .join(", "),
             );
         }
-        if !email.bcc.is_empty() {
+        if !recipients.bcc.is_empty() {
             form = form.text(
                 "bcc",
-                email
+                recipients
                     .bcc
-                    .iter()
+                    .into_iter()
                     .map(|a| a.formatted_rfc5322_ascii())
                     .collect::<Result<Vec<_>, _>>()?
                     .join(", "),
