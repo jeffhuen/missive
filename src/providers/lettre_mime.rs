@@ -1,5 +1,7 @@
 //! Shared MIME assembly for SMTP and Gmail.
 
+use std::collections::{HashMap, HashSet};
+
 use lettre::{
     message::{
         header::{ContentType, HeaderName, HeaderValue},
@@ -18,18 +20,38 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
     if email.to.is_empty() {
         return Err(MailError::MissingField("to"));
     }
-    let recipients = email.deduplicated_recipients();
+
+    // Raw headers in `email.headers` overwrite structured To/Cc/Bcc headers via
+    // `insert_raw`. Exclude overridden fields from `seen` so an overwritten
+    // recipient cannot suppress a later non-overridden field.
+    let to_overridden = has_header(&email.headers, "to");
+    let cc_overridden = has_header(&email.headers, "cc");
+    let bcc_overridden = has_header(&email.headers, "bcc");
+
     let mut builder = Message::builder()
         .from(address_to_mailbox(from)?)
         .subject(&email.subject);
-    for to in recipients.to {
-        builder = builder.to(address_to_mailbox(to)?);
+    let mut seen = HashSet::with_capacity(email.to.len() + email.cc.len() + email.bcc.len());
+    if !to_overridden {
+        for to in &email.to {
+            if seen.insert(to.normalized_mailbox_key()) {
+                builder = builder.to(address_to_mailbox(to)?);
+            }
+        }
     }
-    for cc in recipients.cc {
-        builder = builder.cc(address_to_mailbox(cc)?);
+    if !cc_overridden {
+        for cc in &email.cc {
+            if seen.insert(cc.normalized_mailbox_key()) {
+                builder = builder.cc(address_to_mailbox(cc)?);
+            }
+        }
     }
-    for bcc in recipients.bcc {
-        builder = builder.bcc(address_to_mailbox(bcc)?);
+    if !bcc_overridden {
+        for bcc in &email.bcc {
+            if seen.insert(bcc.normalized_mailbox_key()) {
+                builder = builder.bcc(address_to_mailbox(bcc)?);
+            }
+        }
     }
     if let Some(reply_to) = email.reply_to.first() {
         builder = builder.reply_to(address_to_mailbox(reply_to)?);
@@ -116,6 +138,10 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
         Body::Single(content_type, text) => builder.header(content_type).body(text)?,
         Body::Multi(part) => builder.multipart(part)?,
     })
+}
+
+fn has_header(headers: &HashMap<String, String>, target: &str) -> bool {
+    headers.keys().any(|name| name.eq_ignore_ascii_case(target))
 }
 
 fn address_to_mailbox(addr: &Address) -> Result<Mailbox, MailError> {
@@ -222,5 +248,68 @@ mod tests {
         assert!(headers.contains("To: alice@example.com\r\n"));
         assert!(!headers.contains("Cc:"));
         assert!(!headers.contains("Bcc:"));
+    }
+
+    #[tokio::test]
+    async fn build_message_does_not_suppress_non_overridden_cc_when_to_header_is_overridden() {
+        for header_name in ["To", "to", "TO"] {
+            let email = Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .cc("alice@example.com")
+                .cc("alice@Example.COM")
+                .bcc("alice@EXAMPLE.com")
+                .header(header_name, "bob@example.com")
+                .subject("Overridden To header")
+                .text_body("Hello");
+
+            let message = build_message(&email).await.unwrap();
+
+            let envelope_recipients: Vec<String> = message
+                .envelope()
+                .to()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(
+                envelope_recipients,
+                vec!["bob@example.com", "alice@example.com"],
+                "failed for header override {header_name:?}"
+            );
+
+            let raw = String::from_utf8(message.formatted()).unwrap();
+            let headers = raw.split_once("\r\n\r\n").unwrap().0;
+            assert!(
+                headers.contains("Cc: alice@example.com\r\n"),
+                "expected Cc to retain alice@example.com for {header_name:?}:\n{headers}"
+            );
+            assert!(!headers.contains("Bcc:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn build_message_does_not_suppress_non_overridden_bcc_when_cc_header_is_overridden() {
+        let email = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .cc("bob@example.com")
+            .bcc("bob@Example.COM")
+            .bcc("alice@EXAMPLE.com")
+            .header("cc", "carol@example.com")
+            .subject("Overridden Cc header")
+            .text_body("Hello");
+
+        let message = build_message(&email).await.unwrap();
+
+        let envelope_recipients: Vec<String> = message
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            envelope_recipients,
+            vec!["alice@example.com", "carol@example.com", "bob@example.com"]
+        );
     }
 }

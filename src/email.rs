@@ -41,13 +41,17 @@ type ProviderState = Arc<dyn Any + Send + Sync>;
 ///
 /// ## Duplicate-Recipient Delivery Semantics
 ///
-/// Missive stores recipients in `to`, `cc`, and `bcc` exactly as added (exposed
-/// by [`Email::to_addresses`], [`Email::cc_addresses`], [`Email::bcc_addresses`],
-/// and [`Email::all_recipients`]).
+/// Missive stores configured top-level recipients in `to`, `cc`, and `bcc`
+/// exactly as added (exposed by [`Email::to_addresses`],
+/// [`Email::cc_addresses`], [`Email::bcc_addresses`], and
+/// [`Email::all_recipients`]).
 ///
-/// When delivering a message, providers deduplicate recipients by RFC 5321
-/// mailbox identity so each mailbox receives at most one copy and strict APIs
-/// (such as SendGrid) do not reject cross-field duplicates:
+/// When delivering a message using the email's top-level `to`, `cc`, and `bcc`
+/// lists, adapters deduplicate those recipients by RFC 5321 mailbox identity so
+/// each mailbox receives at most one copy and strict APIs (such as SendGrid) do
+/// not reject cross-field duplicates. Provider-specific recipient overrides
+/// (such as SendGrid custom `personalizations`) supply their own recipient
+/// lists and are not rewritten by this rule:
 ///
 /// - **Mailbox identity:** Two addresses represent the same mailbox when their
 ///   normalized ASCII mailboxes match — the local part is compared as-is
@@ -61,8 +65,8 @@ type ProviderState = Arc<dyn Any + Send + Sync>;
 ///   `cc`; `bcc` drops addresses already seen in `to`, `cc`, or earlier in
 ///   `bcc`.
 ///
-/// Use [`Email::unique_recipients`] to inspect the deduplicated delivery
-/// recipient list in `To -> Cc -> Bcc` order.
+/// Use [`Email::unique_recipients`] to inspect the deduplicated configured
+/// top-level `to`, `cc`, and `bcc` recipient list in `To -> Cc -> Bcc` order.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Email {
     /// Sender address
@@ -104,12 +108,14 @@ pub struct Email {
 ///
 /// ## Duplicate-Recipient Delivery Semantics
 ///
-/// `PreparedEmail` preserves the raw `to`, `cc`, and `bcc` slices configured on
-/// the underlying [`Email`], while delivery adapters apply Missive's
-/// deterministic RFC 5321 deduplication rules (`To > Cc > Bcc` precedence,
-/// case-sensitive local part, ASCII-lowercased IDN/Punycode domain). Call
-/// [`PreparedEmail::unique_recipients`] to inspect the deduplicated delivery
-/// recipients in `To -> Cc -> Bcc` order.
+/// `PreparedEmail` preserves the raw configured top-level `to`, `cc`, and `bcc`
+/// slices on the underlying [`Email`]. Where a delivery adapter uses those
+/// top-level recipient lists, it applies Missive's deterministic RFC 5321
+/// deduplication rules (`To > Cc > Bcc` precedence, case-sensitive local part,
+/// ASCII-lowercased IDN/Punycode domain); provider-specific recipient overrides
+/// (such as SendGrid custom `personalizations`) supply their own recipient
+/// lists. Call [`PreparedEmail::unique_recipients`] to inspect the deduplicated
+/// top-level `to`, `cc`, and `bcc` recipients in `To -> Cc -> Bcc` order.
 #[derive(Debug, Clone)]
 pub struct PreparedEmail {
     email: Email,
@@ -157,12 +163,15 @@ impl PreparedEmail {
         self.email
     }
 
-    /// Get deduplicated delivery recipients in `To -> Cc -> Bcc` precedence order.
+    /// Get deduplicated configured top-level `to`, `cc`, and `bcc` recipients
+    /// in `To -> Cc -> Bcc` precedence order.
     ///
     /// Delegates to [`Email::unique_recipients`]. Because every address on a
     /// `PreparedEmail` has passed validation, all domain comparisons use
     /// normalized ASCII (Punycode) lowercase domains with RFC 5321
-    /// case-sensitive local parts.
+    /// case-sensitive local parts. This reflects the email's top-level
+    /// recipient lists and does not inspect provider-specific recipient
+    /// overrides (such as SendGrid custom `personalizations`).
     ///
     /// # Examples
     ///
@@ -599,11 +608,11 @@ impl Email {
         validate_email(self).is_ok()
     }
 
-    /// Get all configured recipients in `to`, `cc`, `bcc` order, including duplicates.
+    /// Get all configured top-level recipients in `to`, `cc`, `bcc` order, including duplicates.
     ///
-    /// This returns every recipient exactly as added to the email without
-    /// deduplication. For the deduplicated delivery recipient list (with
-    /// `To > Cc > Bcc` precedence and RFC 5321 mailbox matching), use
+    /// This returns every top-level recipient exactly as added to the email
+    /// without deduplication. For the deduplicated top-level recipient list
+    /// (with `To > Cc > Bcc` precedence and RFC 5321 mailbox matching), use
     /// [`Email::unique_recipients`].
     pub fn all_recipients(&self) -> Vec<&Address> {
         self.to
@@ -613,7 +622,8 @@ impl Email {
             .collect()
     }
 
-    /// Get deduplicated delivery recipients in `To -> Cc -> Bcc` precedence order.
+    /// Get deduplicated configured top-level `to`, `cc`, and `bcc` recipients
+    /// in `To -> Cc -> Bcc` precedence order.
     ///
     /// Two addresses are treated as the same mailbox when their normalized
     /// ASCII mailboxes match: the local part is compared as-is (case-sensitive
@@ -624,7 +634,11 @@ impl Email {
     /// remain distinct).
     ///
     /// Precedence is `To > Cc > Bcc`, keeping the first occurrence of each
-    /// mailbox and preserving relative order within each field.
+    /// mailbox and preserving relative order within each field. Delivery
+    /// adapters apply this deduplication rule wherever they use top-level
+    /// `to`, `cc`, and `bcc` lists; provider-specific recipient overrides
+    /// (such as SendGrid custom `personalizations`) supply their own recipient
+    /// lists.
     ///
     /// # Examples
     ///
