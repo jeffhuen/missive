@@ -474,3 +474,153 @@ async fn deliver_deduplicates_mime_recipient_headers_with_to_cc_bcc_precedence()
     assert!(headers.contains("Cc: bruce@example.com\r\n"));
     assert!(!headers.contains("Bcc:"));
 }
+
+fn unfolded_headers(raw_body: &[u8]) -> String {
+    let raw = std::str::from_utf8(raw_body).unwrap();
+    raw.split_once("\r\n\r\n").unwrap().0.replace("\r\n ", " ")
+}
+
+fn header_line<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}:");
+    headers.split("\r\n").find(|line| {
+        line.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+    })
+}
+
+#[tokio::test]
+async fn deliver_preserves_bcc_header_for_bcc_only_recipients() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    let email = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony.stark@example.com")
+        .bcc(("Clinton Francis Barton", "hawk.eye@example.com"))
+        .bcc("beast.avengers@example.com")
+        .subject("Secret briefing")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(header("Content-Type", "message/rfc822"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let headers = unfolded_headers(&requests[0].body);
+    assert_eq!(
+        header_line(&headers, "To"),
+        Some("To: tony.stark@example.com")
+    );
+    assert_eq!(header_line(&headers, "Cc"), None);
+    assert_eq!(
+        header_line(&headers, "Bcc"),
+        Some("Bcc: \"Clinton Francis Barton\" <hawk.eye@example.com>, beast.avengers@example.com")
+    );
+}
+
+#[tokio::test]
+async fn deliver_preserves_deduplicated_bcc_header_with_to_cc_bcc_case_and_idn_rules() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    let email = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony@Example.COM")
+        .to("tony@example.com")
+        .to("Tony@example.com")
+        .to("user@例え.jp")
+        .cc("tony@EXAMPLE.com")
+        .cc("bruce@example.com")
+        .cc("bruce@Example.COM")
+        .bcc("tony@example.com")
+        .bcc("bruce@EXAMPLE.com")
+        .bcc("user@xn--r8jz45g.jp")
+        .bcc("natasha@example.com")
+        .bcc("natasha@Example.COM")
+        .bcc("Natasha@example.com")
+        .bcc("agent@例え.jp")
+        .bcc("agent@xn--r8jz45g.jp")
+        .subject("Deduplicated Bcc on Gmail")
+        .text_body("Hello");
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(header("Content-Type", "message/rfc822"))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let headers = unfolded_headers(&requests[0].body);
+    assert_eq!(
+        header_line(&headers, "To"),
+        Some("To: tony@example.com, Tony@example.com, user@xn--r8jz45g.jp")
+    );
+    assert_eq!(header_line(&headers, "Cc"), Some("Cc: bruce@example.com"));
+    assert_eq!(
+        header_line(&headers, "Bcc"),
+        Some("Bcc: natasha@example.com, Natasha@example.com, agent@xn--r8jz45g.jp")
+    );
+}
+
+#[tokio::test]
+async fn deliver_preserves_raw_bcc_header_override_for_mixed_and_lowercase_names() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(header("Content-Type", "message/rfc822"))
+        .respond_with(success_response())
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    for header_name in ["Bcc", "bcc"] {
+        let email = Email::new()
+            .from("steve.rogers@example.com")
+            .to("tony@example.com")
+            .cc("bruce@example.com")
+            .bcc("ignored@example.com")
+            .header(
+                header_name,
+                "tony@Example.COM, bruce@EXAMPLE.com, =?UTF-8?B?Sm9zw6k=?= <natasha@example.com>, natasha@Example.COM",
+            )
+            .subject("Raw Bcc override")
+            .text_body("Hello");
+
+        mailer.deliver(&email).await.unwrap();
+    }
+
+    let all_dup_raw_bcc = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony@example.com")
+        .header("bcc", "tony@Example.COM")
+        .subject("All-duplicate raw Bcc")
+        .text_body("Hello");
+
+    mailer.deliver(&all_dup_raw_bcc).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    for (idx, header_name) in ["Bcc", "bcc"].into_iter().enumerate() {
+        let headers = unfolded_headers(&requests[idx].body);
+        assert_eq!(
+            header_line(&headers, "Bcc"),
+            Some(format!("{header_name}: =?UTF-8?B?Sm9zw6k=?= <natasha@example.com>").as_str()),
+            "failed for raw header {header_name:?}:\n{headers}"
+        );
+        assert!(!headers.contains("ignored@example.com"));
+    }
+
+    let all_dup_headers = unfolded_headers(&requests[2].body);
+    assert_eq!(header_line(&all_dup_headers, "Bcc"), None);
+}

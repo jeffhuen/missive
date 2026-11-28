@@ -47,7 +47,7 @@ use crate::email::PreparedEmail;
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
-use super::lettre_mime::build_message;
+use super::lettre_mime::{build_message, BccHeader};
 
 const GMAIL_API_URL: &str =
     "https://www.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=media";
@@ -98,7 +98,7 @@ impl GmailMailer {
 impl Mailer for GmailMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        let message = build_message(email).await?;
+        let message = build_message(email, BccHeader::Keep).await?;
 
         // Convert lettre Message to RFC 2822 bytes
         let raw_message = message.formatted();
@@ -260,7 +260,7 @@ mod tests {
                     .content_type("not a valid MIME type"),
             );
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Keep).await.unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
 
         assert!(raw.contains("Content-Type: application/octet-stream"));

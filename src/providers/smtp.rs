@@ -37,7 +37,7 @@ use crate::email::PreparedEmail;
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
-use super::lettre_mime::build_message;
+use super::lettre_mime::{build_message, BccHeader};
 
 /// Default network timeout for SMTP delivery (connect, TLS, auth, and DATA).
 const DEFAULT_SMTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -128,7 +128,7 @@ impl SmtpMailer {
 impl Mailer for SmtpMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
-        let message = build_message(email).await?;
+        let message = build_message(email, BccHeader::Strip).await?;
         let envelope = message.envelope();
         let formatted = message.formatted();
 
@@ -275,7 +275,7 @@ mod tests {
             .text_body("Hello")
             .attachment(Attachment::from_path_lazy(&path).unwrap());
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
         fs::remove_file(&path).unwrap();
 
         let raw = String::from_utf8(message.formatted()).unwrap();
@@ -298,7 +298,7 @@ mod tests {
             .attachment(Attachment::from_path_lazy(&path).unwrap());
         fs::remove_file(&path).unwrap();
 
-        let err = build_message(&email).await.unwrap_err();
+        let err = build_message(&email, BccHeader::Strip).await.unwrap_err();
         assert!(matches!(err, MailError::AttachmentFileNotFound(_)));
     }
 
@@ -311,7 +311,7 @@ mod tests {
             .text_body("Hello")
             .header("X-Campaign", "Avengers");
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
 
         assert!(raw.contains("\r\nX-Campaign: Avengers\r\n"));
@@ -329,7 +329,7 @@ mod tests {
                     .content_type("not a valid MIME type"),
             );
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
 
         assert!(raw.contains("Content-Type: application/octet-stream"));
@@ -348,7 +348,7 @@ mod tests {
             (message_email().text_body("Hello"), "text/plain"),
             (message_email().html_body("<h1>Hello</h1>"), "text/html"),
         ] {
-            let message = build_message(&email).await.unwrap();
+            let message = build_message(&email, BccHeader::Strip).await.unwrap();
             let raw = String::from_utf8(message.formatted()).unwrap();
             assert!(raw.contains(&format!("Content-Type: {content_type}")));
             assert!(!raw.contains("multipart/"));
@@ -362,7 +362,7 @@ mod tests {
             (message_email().html_body("<h1>Hello</h1>"), "text/html"),
         ] {
             let email = email.attachment(Attachment::from_bytes("report.txt", b"Report".to_vec()));
-            let message = build_message(&email).await.unwrap();
+            let message = build_message(&email, BccHeader::Strip).await.unwrap();
             let raw = String::from_utf8(message.formatted()).unwrap();
             let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
             assert!(headers.contains("Content-Type: multipart/mixed;"));
@@ -396,7 +396,7 @@ mod tests {
             )
             .attachment(fallback);
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
         let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("Content-Type: multipart/related;"));
@@ -420,7 +420,7 @@ mod tests {
                     .content_id("logo"),
             );
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
         let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("Content-Type: multipart/mixed;"));
@@ -446,7 +446,7 @@ mod tests {
                 .content_id("logo@example.com"),
         );
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
         let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("Content-Type: multipart/related;"));
@@ -474,7 +474,7 @@ mod tests {
                     .content_id(cid),
             );
             assert!(matches!(
-                build_message(&email).await,
+                build_message(&email, BccHeader::Strip).await,
                 Err(MailError::BuildError(_))
             ));
         }

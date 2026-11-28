@@ -17,7 +17,28 @@ use crate::attachment::AttachmentType;
 use crate::email::Email;
 use crate::error::MailError;
 
-pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
+/// Controls whether `Bcc` headers are stripped from or kept in formatted RFC 2822 output.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum BccHeader {
+    /// Strip `Bcc` headers from formatted MIME while retaining Bcc recipients in the envelope
+    /// for SMTP `RCPT TO` delivery.
+    Strip,
+    /// Preserve `Bcc` headers in formatted MIME for transports such as the Gmail API that
+    /// take no separate envelope.
+    #[cfg_attr(
+        not(any(feature = "gmail", test)),
+        expect(
+            dead_code,
+            reason = "used by GmailMailer when the gmail feature is enabled"
+        )
+    )]
+    Keep,
+}
+
+pub(super) async fn build_message(
+    email: &Email,
+    bcc_header: BccHeader,
+) -> Result<Message, MailError> {
     let from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
     if email.to.is_empty() {
         return Err(MailError::MissingField("to"));
@@ -40,6 +61,10 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
     let mut builder = Message::builder()
         .from(address_to_mailbox(from)?)
         .subject(&email.subject);
+    builder = match bcc_header {
+        BccHeader::Strip => builder,
+        BccHeader::Keep => builder.keep_bcc(),
+    };
     let mut raw_recipient_headers = Vec::new();
     match to_resolved {
         DeduplicatedField::Mailboxes(mailboxes) => {
@@ -389,7 +414,7 @@ mod tests {
             .subject("Deduplication test")
             .text_body("Hello");
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
 
         let envelope_recipients: Vec<String> = message
             .envelope()
@@ -435,7 +460,7 @@ mod tests {
             .subject("Single recipient")
             .text_body("Hello");
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
 
         let envelope_recipients: Vec<String> = message
             .envelope()
@@ -465,7 +490,7 @@ mod tests {
                 .subject("Overridden To header")
                 .text_body("Hello");
 
-            let message = build_message(&email).await.unwrap();
+            let message = build_message(&email, BccHeader::Strip).await.unwrap();
 
             let envelope_recipients: Vec<String> = message
                 .envelope()
@@ -501,7 +526,7 @@ mod tests {
             .subject("Overridden Cc header")
             .text_body("Hello");
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
 
         let envelope_recipients: Vec<String> = message
             .envelope()
@@ -526,7 +551,7 @@ mod tests {
             .subject("Raw To duplicate in Cc")
             .text_body("Hello");
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
 
         let envelope_recipients: Vec<String> = message
             .envelope()
@@ -564,7 +589,7 @@ mod tests {
             .subject("Raw To and Raw Cc duplicates")
             .text_body("Hello");
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
 
         let envelope_recipients: Vec<String> = message
             .envelope()
@@ -608,7 +633,7 @@ mod tests {
             .subject("Raw Cc all duplicate")
             .text_body("Hello");
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
 
         let envelope_recipients: Vec<String> = message
             .envelope()
@@ -640,7 +665,7 @@ mod tests {
             .subject("RFC 2047 verbatim raw To")
             .text_body("Hello");
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
 
         let envelope_recipients: Vec<String> = message
             .envelope()
@@ -678,7 +703,7 @@ mod tests {
             .subject("RFC 2047 filtered raw To")
             .text_body("Hello");
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
 
         let envelope_recipients: Vec<String> = message
             .envelope()
@@ -720,9 +745,15 @@ mod tests {
             .subject("Raw filtered Bcc")
             .text_body("Hello");
 
-        let structured_msg = build_message(&structured_email).await.unwrap();
-        let unchanged_msg = build_message(&raw_unchanged).await.unwrap();
-        let filtered_msg = build_message(&raw_filtered).await.unwrap();
+        let structured_msg = build_message(&structured_email, BccHeader::Strip)
+            .await
+            .unwrap();
+        let unchanged_msg = build_message(&raw_unchanged, BccHeader::Strip)
+            .await
+            .unwrap();
+        let filtered_msg = build_message(&raw_filtered, BccHeader::Strip)
+            .await
+            .unwrap();
 
         assert_eq!(unchanged_msg.envelope(), structured_msg.envelope());
         assert_eq!(filtered_msg.envelope(), structured_msg.envelope());
@@ -745,7 +776,7 @@ mod tests {
             .subject("Unparseable raw To")
             .text_body("Hello");
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
 
         let envelope_recipients: Vec<String> = message
             .envelope()
@@ -773,7 +804,7 @@ mod tests {
             .subject("Recipient injection regression")
             .text_body("Hello");
 
-        let message = build_message(&email).await.unwrap();
+        let message = build_message(&email, BccHeader::Strip).await.unwrap();
 
         let envelope_recipients: Vec<String> = message
             .envelope()
@@ -808,10 +839,222 @@ mod tests {
             .subject("Un-rewritable raw Cc")
             .text_body("Hello");
 
-        let err = build_message(&email).await.unwrap_err();
+        let err = build_message(&email, BccHeader::Strip).await.unwrap_err();
         assert!(
             matches!(err, MailError::BuildError(ref msg) if msg == "Cannot safely deduplicate raw recipient header"),
             "unexpected error: {err:?}"
         );
+    }
+
+    fn unfolded_headers(message: &Message) -> String {
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        raw.split_once("\r\n\r\n").unwrap().0.replace("\r\n ", " ")
+    }
+
+    fn header_line<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+        let prefix = format!("{name}:");
+        headers.split("\r\n").find(|line| {
+            line.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+        })
+    }
+
+    #[tokio::test]
+    async fn build_message_strip_bcc_omits_bcc_header_while_keeping_envelope_recipient() {
+        let cases = [
+            Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .bcc("secret@example.com")
+                .subject("Structured Bcc strip")
+                .text_body("Hello"),
+            Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .header("Bcc", "secret@example.com")
+                .subject("Raw Bcc strip")
+                .text_body("Hello"),
+            Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .header("bcc", "secret@example.com")
+                .subject("Lowercase raw bcc strip")
+                .text_body("Hello"),
+        ];
+
+        for email in cases {
+            let message = build_message(&email, BccHeader::Strip).await.unwrap();
+            let envelope_recipients: Vec<String> = message
+                .envelope()
+                .to()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(
+                envelope_recipients,
+                vec!["alice@example.com", "secret@example.com"]
+            );
+
+            let headers = unfolded_headers(&message);
+            assert_eq!(header_line(&headers, "Bcc"), None);
+            assert!(!headers.contains("secret@example.com"));
+        }
+    }
+
+    #[tokio::test]
+    async fn build_message_keep_bcc_preserves_deduplicated_structured_bcc_header() {
+        let email = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .to("user@例え.jp")
+            .cc("bob@example.com")
+            .bcc("alice@Example.COM")
+            .bcc("bob@EXAMPLE.com")
+            .bcc("user@xn--r8jz45g.jp")
+            .bcc(("Secret Agent", "secret@example.com"))
+            .bcc("secret@Example.COM")
+            .bcc("Secret@example.com")
+            .subject("Keep structured Bcc")
+            .text_body("Hello");
+
+        let message = build_message(&email, BccHeader::Keep).await.unwrap();
+
+        let envelope_recipients: Vec<String> = message
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            envelope_recipients,
+            vec![
+                "alice@example.com",
+                "user@xn--r8jz45g.jp",
+                "bob@example.com",
+                "secret@example.com",
+                "Secret@example.com",
+            ]
+        );
+
+        let headers = unfolded_headers(&message);
+        assert_eq!(
+            header_line(&headers, "To"),
+            Some("To: alice@example.com, user@xn--r8jz45g.jp")
+        );
+        assert_eq!(header_line(&headers, "Cc"), Some("Cc: bob@example.com"));
+        assert_eq!(
+            header_line(&headers, "Bcc"),
+            Some("Bcc: \"Secret Agent\" <secret@example.com>, Secret@example.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn build_message_keep_bcc_omits_bcc_header_when_all_bcc_recipients_duplicate_to_or_cc() {
+        let structured = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .cc("bob@example.com")
+            .bcc("alice@Example.COM")
+            .bcc("bob@EXAMPLE.com")
+            .subject("All-duplicate structured Bcc")
+            .text_body("Hello");
+
+        let raw_override = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .cc("bob@example.com")
+            .header("Bcc", "alice@Example.COM, bob@EXAMPLE.com")
+            .subject("All-duplicate raw Bcc")
+            .text_body("Hello");
+
+        for email in [structured, raw_override] {
+            let message = build_message(&email, BccHeader::Keep).await.unwrap();
+            let envelope_recipients: Vec<String> = message
+                .envelope()
+                .to()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(
+                envelope_recipients,
+                vec!["alice@example.com", "bob@example.com"]
+            );
+
+            let headers = unfolded_headers(&message);
+            assert_eq!(header_line(&headers, "Bcc"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn build_message_keep_bcc_preserves_raw_bcc_header_override_and_deduplicates() {
+        for header_name in ["Bcc", "bcc", "BCC"] {
+            let verbatim_email = Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .header(header_name, "=?UTF-8?B?Sm9zw6k=?= <secret@example.com>")
+                .subject("Keep verbatim raw Bcc")
+                .text_body("Hello");
+
+            let verbatim_msg = build_message(&verbatim_email, BccHeader::Keep)
+                .await
+                .unwrap();
+            let verbatim_envelope: Vec<String> = verbatim_msg
+                .envelope()
+                .to()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(
+                verbatim_envelope,
+                vec!["alice@example.com", "secret@example.com"],
+                "unexpected envelope for {header_name:?}"
+            );
+            let verbatim_headers = unfolded_headers(&verbatim_msg);
+            assert_eq!(
+                header_line(&verbatim_headers, "Bcc"),
+                Some(format!("{header_name}: =?UTF-8?B?Sm9zw6k=?= <secret@example.com>").as_str()),
+                "unexpected headers for {header_name:?}:\n{verbatim_headers}"
+            );
+
+            let filtered_email = Email::new()
+                .from("sender@example.com")
+                .to("alice@example.com")
+                .to("user@例え.jp")
+                .cc("bob@example.com")
+                .bcc("overridden@example.com")
+                .header(
+                    header_name,
+                    "alice@Example.COM, user@xn--r8jz45g.jp, bob@EXAMPLE.com, Secret <secret@example.com>, secret@Example.COM",
+                )
+                .subject("Keep deduplicated raw Bcc")
+                .text_body("Hello");
+
+            let filtered_msg = build_message(&filtered_email, BccHeader::Keep)
+                .await
+                .unwrap();
+            let filtered_envelope: Vec<String> = filtered_msg
+                .envelope()
+                .to()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(
+                filtered_envelope,
+                vec![
+                    "alice@example.com",
+                    "user@xn--r8jz45g.jp",
+                    "bob@example.com",
+                    "secret@example.com",
+                ],
+                "unexpected filtered envelope for {header_name:?}"
+            );
+            let filtered_headers = unfolded_headers(&filtered_msg);
+            assert_eq!(
+                header_line(&filtered_headers, "Bcc"),
+                Some(format!("{header_name}: Secret <secret@example.com>").as_str()),
+                "unexpected filtered headers for {header_name:?}:\n{filtered_headers}"
+            );
+            assert!(!filtered_headers.contains("overridden@example.com"));
+        }
     }
 }
