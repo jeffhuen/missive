@@ -231,11 +231,8 @@ pub fn local_storage() -> Option<Arc<MemoryStorage>> {
 /// Get the default from address from environment.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub fn default_from() -> Option<Address> {
-    let email = env::var("EMAIL_FROM").ok()?;
-    match env::var("EMAIL_FROM_NAME").ok() {
-        Some(name) => Some(Address::with_name(name, email)),
-        None => Some(Address::new(email)),
-    }
+    let mut get = |key: &str| env::var(key).ok();
+    config::default_from_with(&mut get)
 }
 
 /// Get the default from address from environment.
@@ -468,4 +465,82 @@ pub mod prelude {
 
     #[cfg(feature = "local")]
     pub use crate::Storage;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_from_with_ignores_empty_values() {
+        let empty_from = config::default_from_with(&mut |key| match key {
+            "EMAIL_FROM" => Some(String::new()),
+            "EMAIL_FROM_NAME" => Some("Sender".to_string()),
+            _ => None,
+        });
+        assert_eq!(empty_from, None);
+
+        let empty_name = config::default_from_with(&mut |key| match key {
+            "EMAIL_FROM" => Some("noreply@example.com".to_string()),
+            "EMAIL_FROM_NAME" => Some(String::new()),
+            _ => None,
+        });
+        assert_eq!(empty_name, Some(Address::new("noreply@example.com")));
+
+        let both = config::default_from_with(&mut |key| match key {
+            "EMAIL_FROM" => Some("noreply@example.com".to_string()),
+            "EMAIL_FROM_NAME" => Some("Missive".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            both,
+            Some(Address::with_name("Missive", "noreply@example.com"))
+        );
+    }
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    #[test]
+    fn default_from_ignores_empty_env_vars() {
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap();
+
+        struct EnvRestore {
+            from: Option<String>,
+            name: Option<String>,
+        }
+
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.from {
+                    Some(v) => env::set_var("EMAIL_FROM", v),
+                    None => env::remove_var("EMAIL_FROM"),
+                }
+                match &self.name {
+                    Some(v) => env::set_var("EMAIL_FROM_NAME", v),
+                    None => env::remove_var("EMAIL_FROM_NAME"),
+                }
+            }
+        }
+
+        let _restore = EnvRestore {
+            from: env::var("EMAIL_FROM").ok(),
+            name: env::var("EMAIL_FROM_NAME").ok(),
+        };
+
+        env::set_var("EMAIL_FROM", "");
+        env::set_var("EMAIL_FROM_NAME", "Ignored");
+        assert_eq!(default_from(), None);
+
+        env::set_var("EMAIL_FROM", "noreply@example.com");
+        env::set_var("EMAIL_FROM_NAME", "");
+        assert_eq!(default_from(), Some(Address::new("noreply@example.com")));
+
+        env::set_var("EMAIL_FROM_NAME", "Missive");
+        assert_eq!(
+            default_from(),
+            Some(Address::with_name("Missive", "noreply@example.com"))
+        );
+    }
 }

@@ -55,16 +55,18 @@
 //!     ]));
 //! ```
 
+use std::collections::HashMap;
+use std::io::Write;
+
 use async_trait::async_trait;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
 
-use crate::address::Address;
-use crate::email::{Email, PreparedEmail};
+use crate::address::{normalize_email_to_ascii, validate_header_component, Address};
+use crate::email::{validate_header_name, Email, PreparedEmail};
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
@@ -118,9 +120,7 @@ impl SendGridMailer {
         // Check if custom personalizations are provided
         let personalizations = if let Some(custom) = email.provider_options.get("personalizations")
         {
-            serde_json::from_value(custom.clone()).map_err(|e| {
-                MailError::provider("sendgrid", format!("Invalid personalizations: {}", e))
-            })?
+            parse_personalizations(custom)?
         } else {
             if email.to.is_empty() {
                 return Err(MailError::MissingField("to"));
@@ -151,32 +151,18 @@ impl SendGridMailer {
                     email
                         .reply_to
                         .iter()
-                        .map(|a| {
-                            Ok(SendGridAddress {
-                                email: a.to_ascii()?,
-                                name: a.name.clone(),
-                            })
-                        })
+                        .map(sendgrid_address)
                         .collect::<Result<_, MailError>>()?,
                 ),
             )
         } else {
-            let reply_to = match email.reply_to.first() {
-                Some(a) => Some(SendGridAddress {
-                    email: a.to_ascii()?,
-                    name: a.name.clone(),
-                }),
-                None => None,
-            };
+            let reply_to = email.reply_to.first().map(sendgrid_address).transpose()?;
             (reply_to, None)
         };
 
         let mut request = SendGridRequest {
             personalizations,
-            from: SendGridAddress {
-                email: from.to_ascii()?,
-                name: from.name.clone(),
-            },
+            from: sendgrid_address(from)?,
             reply_to,
             reply_to_list,
             subject: email.subject.clone(),
@@ -261,12 +247,7 @@ impl SendGridMailer {
             to: email
                 .to
                 .iter()
-                .map(|a| {
-                    Ok(SendGridAddress {
-                        email: a.to_ascii()?,
-                        name: a.name.clone(),
-                    })
-                })
+                .map(sendgrid_address)
                 .collect::<Result<_, MailError>>()?,
             cc: if email.cc.is_empty() {
                 None
@@ -275,12 +256,7 @@ impl SendGridMailer {
                     email
                         .cc
                         .iter()
-                        .map(|a| {
-                            Ok(SendGridAddress {
-                                email: a.to_ascii()?,
-                                name: a.name.clone(),
-                            })
-                        })
+                        .map(sendgrid_address)
                         .collect::<Result<_, MailError>>()?,
                 )
             },
@@ -291,18 +267,17 @@ impl SendGridMailer {
                     email
                         .bcc
                         .iter()
-                        .map(|a| {
-                            Ok(SendGridAddress {
-                                email: a.to_ascii()?,
-                                name: a.name.clone(),
-                            })
-                        })
+                        .map(sendgrid_address)
                         .collect::<Result<_, MailError>>()?,
                 )
             },
+            from: None,
+            subject: None,
+            headers: None,
             dynamic_template_data: None,
             custom_args: None,
             substitutions: None,
+            send_at: None,
         };
 
         // Personalization-level provider options
@@ -330,6 +305,61 @@ impl SendGridMailer {
     }
 }
 
+fn sendgrid_address(addr: &Address) -> Result<SendGridAddress, MailError> {
+    Ok(SendGridAddress {
+        email: addr.to_ascii()?,
+        name: addr.name.clone(),
+    })
+}
+
+fn parse_personalizations(custom: &Value) -> Result<Vec<SendGridPersonalization>, MailError> {
+    let mut personalizations = Vec::<SendGridPersonalization>::deserialize(custom)
+        .map_err(|e| MailError::provider("sendgrid", format!("Invalid personalizations: {e}")))?;
+
+    if personalizations.is_empty() || personalizations.iter().any(|p| p.to.is_empty()) {
+        return Err(MailError::MissingField("to"));
+    }
+
+    for personalization in &mut personalizations {
+        for addr in &mut personalization.to {
+            validate_sendgrid_address(addr)?;
+        }
+        if let Some(cc) = &mut personalization.cc {
+            for addr in cc {
+                validate_sendgrid_address(addr)?;
+            }
+        }
+        if let Some(bcc) = &mut personalization.bcc {
+            for addr in bcc {
+                validate_sendgrid_address(addr)?;
+            }
+        }
+        if let Some(from) = &mut personalization.from {
+            validate_sendgrid_address(from)?;
+        }
+        if let Some(subject) = &personalization.subject {
+            validate_header_component("subject", subject)?;
+        }
+        if let Some(headers) = &personalization.headers {
+            for (name, value) in headers {
+                validate_header_name(name)?;
+                validate_header_component("header value", value)?;
+            }
+        }
+    }
+
+    Ok(personalizations)
+}
+
+fn validate_sendgrid_address(addr: &mut SendGridAddress) -> Result<(), MailError> {
+    if let Some(name) = &addr.name {
+        validate_header_component("display name", name)?;
+    }
+
+    addr.email = normalize_email_to_ascii(&addr.email)?.into_owned();
+    Ok(())
+}
+
 #[cfg_attr(
     all(target_family = "wasm", target_os = "unknown"),
     async_trait(?Send)
@@ -338,31 +368,18 @@ impl SendGridMailer {
 impl Mailer for SendGridMailer {
     fn prepare_email(
         &self,
-        mut email: Email,
+        email: Email,
         default_from: Option<Address>,
     ) -> Result<PreparedEmail, MailError> {
-        if email.from.is_none() {
-            email.from = default_from;
-        }
-
-        if email.from.is_none() {
-            return Err(MailError::MissingField("from"));
-        }
-
-        if email.to.is_empty() {
-            let Some(custom) = email.provider_options.get("personalizations") else {
-                return Err(MailError::MissingField("to"));
-            };
-            let personalizations: Vec<SendGridPersonalization> =
-                serde_json::from_value(custom.clone()).map_err(|e| {
-                    MailError::provider("sendgrid", format!("Invalid personalizations: {}", e))
-                })?;
-            if !personalizations.iter().any(|p| !p.to.is_empty()) {
-                return Err(MailError::MissingField("to"));
+        if email.provider_options.contains_key("personalizations") {
+            let prepared = PreparedEmail::with_default_from_allowing_empty_to(email, default_from)?;
+            if let Some(custom) = prepared.provider_options.get("personalizations") {
+                parse_personalizations(custom)?;
             }
+            Ok(prepared)
+        } else {
+            PreparedEmail::with_default_from(email, default_from)
         }
-
-        Ok(PreparedEmail::from_validated(email))
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
@@ -477,11 +494,19 @@ struct SendGridPersonalization {
     #[serde(skip_serializing_if = "Option::is_none")]
     bcc: Option<Vec<SendGridAddress>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<SendGridAddress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headers: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     dynamic_template_data: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     custom_args: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     substitutions: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -522,4 +547,205 @@ struct SendGridErrorDetail {
     field: Option<String>,
     #[allow(dead_code)]
     help: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::Attachment;
+
+    fn personalization_only_email() -> Email {
+        Email::new()
+            .from("sender@example.com")
+            .subject("Hello")
+            .text_body("Body")
+            .provider_option(
+                "personalizations",
+                json!([
+                    {"to": [{"email": "user1@example.com"}], "subject": "Custom 1"},
+                    {"to": [{"email": "user2@例え.jp", "name": "User Two"}]}
+                ]),
+            )
+    }
+
+    #[test]
+    fn prepare_email_accepts_valid_personalization_only_email() {
+        let mailer = SendGridMailer::new("SG.test");
+        let prepared = mailer
+            .prepare_email(personalization_only_email(), None)
+            .unwrap();
+        assert!(prepared.to_addresses().is_empty());
+    }
+
+    #[test]
+    fn prepare_email_applies_default_from_for_personalization_only_email() {
+        let mailer = SendGridMailer::new("SG.test");
+        let email = Email::new().subject("Hello").provider_option(
+            "personalizations",
+            json!([{"to": [{"email": "user@example.com"}]}]),
+        );
+
+        let prepared = mailer
+            .prepare_email(email, Some(Address::new("default@example.com")))
+            .unwrap();
+        assert_eq!(
+            prepared.from_address().map(Address::email),
+            Some("default@example.com")
+        );
+    }
+
+    #[test]
+    fn prepare_email_rejects_shared_validation_failures_with_personalizations() {
+        let mailer = SendGridMailer::new("SG.test");
+
+        let bad_from = personalization_only_email().from("not-an-email");
+        assert!(matches!(
+            mailer.prepare_email(bad_from, None),
+            Err(MailError::InvalidAddress(_))
+        ));
+
+        let bad_subject = personalization_only_email().subject("Hi\r\nBcc: evil@example.com");
+        assert!(matches!(
+            mailer.prepare_email(bad_subject, None),
+            Err(MailError::BuildError(_))
+        ));
+
+        let bad_header = personalization_only_email().header("X-Test", "ok\r\nEvil: 1");
+        assert!(matches!(
+            mailer.prepare_email(bad_header, None),
+            Err(MailError::BuildError(_))
+        ));
+
+        let bad_attachment = personalization_only_email()
+            .attachment(Attachment::from_bytes("bad\r\nname.txt", b"data".to_vec()));
+        assert!(matches!(
+            mailer.prepare_email(bad_attachment, None),
+            Err(MailError::BuildError(_))
+        ));
+
+        let bad_reply_to = personalization_only_email().reply_to("bad@");
+        assert!(matches!(
+            mailer.prepare_email(bad_reply_to, None),
+            Err(MailError::InvalidAddress(_))
+        ));
+    }
+
+    #[test]
+    fn prepare_email_rejects_invalid_personalization_addresses_and_headers() {
+        let mailer = SendGridMailer::new("SG.test");
+
+        let bad_to = Email::new()
+            .from("sender@example.com")
+            .provider_option("personalizations", json!([{"to": [{"email": "bad@"}]}]));
+        assert!(matches!(
+            mailer.prepare_email(bad_to, None),
+            Err(MailError::InvalidAddress(_))
+        ));
+
+        let bad_cc = Email::new().from("sender@example.com").provider_option(
+            "personalizations",
+            json!([{
+                "to": [{"email": "good@example.com"}],
+                "cc": [{"email": "@example.com"}]
+            }]),
+        );
+        assert!(matches!(
+            mailer.prepare_email(bad_cc, None),
+            Err(MailError::InvalidAddress(_))
+        ));
+
+        let bad_bcc = Email::new().from("sender@example.com").provider_option(
+            "personalizations",
+            json!([{
+                "to": [{"email": "good@example.com"}],
+                "bcc": [{"email": "a@b@c.com"}]
+            }]),
+        );
+        assert!(matches!(
+            mailer.prepare_email(bad_bcc, None),
+            Err(MailError::InvalidAddress(_))
+        ));
+
+        let bad_name = Email::new().from("sender@example.com").provider_option(
+            "personalizations",
+            json!([{
+                "to": [{"email": "good@example.com", "name": "Bad\r\nName"}]
+            }]),
+        );
+        assert!(matches!(
+            mailer.prepare_email(bad_name, None),
+            Err(MailError::BuildError(_))
+        ));
+
+        let bad_subject = Email::new().from("sender@example.com").provider_option(
+            "personalizations",
+            json!([{
+                "to": [{"email": "good@example.com"}],
+                "subject": "Bad\r\nSubject"
+            }]),
+        );
+        assert!(matches!(
+            mailer.prepare_email(bad_subject, None),
+            Err(MailError::BuildError(_))
+        ));
+
+        let bad_header = Email::new().from("sender@example.com").provider_option(
+            "personalizations",
+            json!([{
+                "to": [{"email": "good@example.com"}],
+                "headers": {"X-Bad: Name": "value"}
+            }]),
+        );
+        assert!(matches!(
+            mailer.prepare_email(bad_header, None),
+            Err(MailError::BuildError(_))
+        ));
+
+        let empty_personalizations = Email::new()
+            .from("sender@example.com")
+            .provider_option("personalizations", json!([]));
+        assert!(matches!(
+            mailer.prepare_email(empty_personalizations, None),
+            Err(MailError::MissingField("to"))
+        ));
+
+        let empty_to_in_personalization = Email::new()
+            .from("sender@example.com")
+            .provider_option("personalizations", json!([{"to": []}]));
+        assert!(matches!(
+            mailer.prepare_email(empty_to_in_personalization, None),
+            Err(MailError::MissingField("to"))
+        ));
+
+        // Even if top-level `to` is set, invalid custom personalizations must still be rejected
+        let invalid_with_top_level_to = Email::new()
+            .from("sender@example.com")
+            .to("top@example.com")
+            .provider_option("personalizations", json!([{"to": [{"email": "invalid"}]}]));
+        assert!(matches!(
+            mailer.prepare_email(invalid_with_top_level_to, None),
+            Err(MailError::InvalidAddress(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn build_request_punycodes_and_preserves_custom_personalizations() {
+        let mailer = SendGridMailer::new("SG.test");
+        let prepared = mailer
+            .prepare_email(personalization_only_email(), None)
+            .unwrap();
+
+        let request = mailer.build_request(&prepared).await.unwrap();
+        assert_eq!(request.personalizations.len(), 2);
+        assert_eq!(
+            request.personalizations[0].subject.as_deref(),
+            Some("Custom 1")
+        );
+        assert_eq!(
+            request.personalizations[1].to[0].email,
+            "user2@xn--r8jz45g.jp"
+        );
+    }
 }

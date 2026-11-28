@@ -509,6 +509,69 @@ async fn deliver_with_template_sender_omits_sender() {
 }
 
 #[tokio::test]
+async fn deliver_with_template_sender_still_runs_shared_validation() {
+    use missive::{Attachment, MailError};
+
+    let server = MockServer::start().await;
+    let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let bad_to = Email::new()
+        .from(("", "TEMPLATE"))
+        .to("not-an-email")
+        .provider_option("template_id", 42);
+    assert!(matches!(
+        mailer.deliver(&bad_to).await,
+        Err(MailError::InvalidAddress(_))
+    ));
+
+    let bad_subject = Email::new()
+        .from(("", "TEMPLATE"))
+        .to("steve.rogers@example.com")
+        .subject("Hello\r\nBcc: evil@example.com")
+        .provider_option("template_id", 42);
+    assert!(matches!(
+        mailer.deliver(&bad_subject).await,
+        Err(MailError::BuildError(_))
+    ));
+
+    let bad_header = Email::new()
+        .from(("", "TEMPLATE"))
+        .to("steve.rogers@example.com")
+        .header("X-Test", "ok\r\nBcc: evil@example.com")
+        .provider_option("template_id", 42);
+    assert!(matches!(
+        mailer.deliver(&bad_header).await,
+        Err(MailError::BuildError(_))
+    ));
+
+    let bad_attachment = Email::new()
+        .from(("", "TEMPLATE"))
+        .to("steve.rogers@example.com")
+        .attachment(Attachment::from_bytes("bad\r\n.txt", b"data".to_vec()))
+        .provider_option("template_id", 42);
+    assert!(matches!(
+        mailer.deliver(&bad_attachment).await,
+        Err(MailError::BuildError(_))
+    ));
+
+    let non_template_invalid_from = Email::new()
+        .from("INVALID")
+        .to("steve.rogers@example.com")
+        .provider_option("template_id", 42);
+    assert!(matches!(
+        mailer.deliver(&non_template_invalid_from).await,
+        Err(MailError::InvalidAddress(_))
+    ));
+}
+
+#[tokio::test]
 async fn deliver_with_sender_id_returns_ok() {
     let server = MockServer::start().await;
     let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());

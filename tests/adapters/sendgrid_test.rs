@@ -719,6 +719,64 @@ async fn deliver_with_custom_personalizations_returns_ok() {
     assert!(result.is_ok(), "Expected Ok, got: {:?}", result);
 }
 
+#[tokio::test]
+async fn deliver_rejects_invalid_from_subject_headers_and_personalization_addresses() {
+    use missive::MailError;
+
+    let server = MockServer::start().await;
+    let mailer = SendGridMailer::new("SG.test-api-key").base_url(server.uri());
+
+    // None of these invalid emails should ever hit the network.
+    Mock::given(method("POST"))
+        .and(path("/mail/send"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let invalid_from = Email::new().from("not-an-email").provider_option(
+        "personalizations",
+        json!([{"to": [{"email": "user1@example.com"}]}]),
+    );
+    assert!(matches!(
+        mailer.deliver(&invalid_from).await,
+        Err(MailError::InvalidAddress(_))
+    ));
+
+    let crlf_subject = Email::new()
+        .from("tony.stark@example.com")
+        .subject("Hello\r\nBcc: attacker@example.com")
+        .provider_option(
+            "personalizations",
+            json!([{"to": [{"email": "user1@example.com"}]}]),
+        );
+    assert!(matches!(
+        mailer.deliver(&crlf_subject).await,
+        Err(MailError::BuildError(_))
+    ));
+
+    let crlf_header = Email::new()
+        .from("tony.stark@example.com")
+        .header("X-Test", "ok\r\nBcc: attacker@example.com")
+        .provider_option(
+            "personalizations",
+            json!([{"to": [{"email": "user1@example.com"}]}]),
+        );
+    assert!(matches!(
+        mailer.deliver(&crlf_header).await,
+        Err(MailError::BuildError(_))
+    ));
+
+    let invalid_personalization_addr = Email::new()
+        .from("tony.stark@example.com")
+        .subject("Hello!")
+        .provider_option("personalizations", json!([{"to": [{"email": "bad@"}]}]));
+    assert!(matches!(
+        mailer.deliver(&invalid_personalization_addr).await,
+        Err(MailError::InvalidAddress(_))
+    ));
+}
+
 // ============================================================================
 // Provider Name Test
 // ============================================================================

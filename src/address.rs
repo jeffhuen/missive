@@ -1,10 +1,19 @@
 //! Email address type with optional display name.
 
-use crate::error::MailError;
+use std::borrow::Cow;
+use std::fmt;
+use std::str::FromStr;
+
 use base64::Engine;
 use email_address::EmailAddress;
 use serde::{Deserialize, Serialize};
-use std::fmt;
+
+use crate::error::MailError;
+
+const MAX_LOCAL_PART_BYTES: usize = 64;
+const MAX_DOMAIN_BYTES: usize = 255;
+const MAX_DOMAIN_LABEL_BYTES: usize = 63;
+const MAX_ADDRESS_BYTES: usize = 254;
 
 /// An email address with an optional display name.
 ///
@@ -13,10 +22,14 @@ use std::fmt;
 /// ```
 /// use missive::Address;
 ///
-/// // From email string
-/// let addr: Address = "user@example.com".into();
+/// // Parsed and validated from an email string
+/// let addr = Address::try_from("user@example.com").unwrap();
 /// assert_eq!(addr.email(), "user@example.com");
 /// assert_eq!(addr.display_name(), None);
+///
+/// // Or via FromStr
+/// let addr: Address = "user@example.com".parse().unwrap();
+/// assert_eq!(addr.email(), "user@example.com");
 ///
 /// // From tuple (name, email)
 /// let addr: Address = ("Alice", "alice@example.com").into();
@@ -98,8 +111,9 @@ impl Address {
 
     /// Parse and validate an email address.
     ///
-    /// Uses RFC 5321/5322 compliant validation. Returns an error if the
-    /// email address is invalid.
+    /// Uses RFC 5321/5322 compliant validation, including IDNA ASCII conversion
+    /// for internationalized domains. Returns an error if the email address is
+    /// invalid without echoing the raw address in the error message.
     ///
     /// # Examples
     ///
@@ -115,13 +129,7 @@ impl Address {
     /// assert!(Address::parse("").is_err());
     /// ```
     pub fn parse(email: &str) -> Result<Self, MailError> {
-        // Validate using email_address crate
-        if !EmailAddress::is_valid(email) {
-            return Err(MailError::InvalidAddress(format!(
-                "'{}' is not a valid email address",
-                email
-            )));
-        }
+        normalize_email_to_ascii(email)?;
 
         Ok(Self {
             name: None,
@@ -130,6 +138,9 @@ impl Address {
     }
 
     /// Parse and validate an email address with a display name.
+    ///
+    /// Rejects invalid email addresses and display names containing control
+    /// characters (such as CR or LF).
     ///
     /// # Examples
     ///
@@ -144,13 +155,8 @@ impl Address {
     /// assert!(Address::parse_with_name("Alice", "not-valid").is_err());
     /// ```
     pub fn parse_with_name(name: &str, email: &str) -> Result<Self, MailError> {
-        // Validate using email_address crate
-        if !EmailAddress::is_valid(email) {
-            return Err(MailError::InvalidAddress(format!(
-                "'{}' is not a valid email address",
-                email
-            )));
-        }
+        normalize_email_to_ascii(email)?;
+        validate_header_component("display name", name)?;
 
         Ok(Self {
             name: if name.is_empty() {
@@ -162,10 +168,26 @@ impl Address {
         })
     }
 
+    /// Validate both the email address (including IDNA ASCII conversion and
+    /// RFC 5321/5322 syntax/length rules) and optional display name.
+    pub(crate) fn validate(&self) -> Result<(), MailError> {
+        let ascii_email = normalize_email_to_ascii(&self.email)?;
+        validate_header_component("email address", &ascii_email)?;
+
+        if let Some(name) = &self.name {
+            validate_header_component("display name", name)?;
+        }
+
+        Ok(())
+    }
+
     /// Convert the domain part of the email address to ASCII (Punycode).
     ///
-    /// This is useful for international domain names (IDN) that contain
-    /// non-ASCII characters. The local part (before @) is preserved as-is.
+    /// This validates the address structure, RFC 5321 length limits, and RFC
+    /// 5322 syntax on the ASCII form. International domain names (IDN) are
+    /// converted to Punycode; valid lowercase ASCII domains take a fast path
+    /// without invoking IDNA conversion. The local part (before `@`) is
+    /// preserved as-is.
     ///
     /// # Examples
     ///
@@ -181,31 +203,13 @@ impl Address {
     /// assert_eq!(addr.to_ascii().unwrap(), "user@example.com");
     /// ```
     pub fn to_ascii(&self) -> Result<String, MailError> {
-        let parts: Vec<&str> = self.email.splitn(2, '@').collect();
-        if parts.len() != 2 {
-            return Err(MailError::InvalidAddress(format!(
-                "'{}' is missing @ symbol",
-                self.email
-            )));
-        }
-
-        let local_part = parts[0];
-        let domain = parts[1];
-
-        // Convert domain to ASCII using IDNA
-        let ascii_domain = idna::domain_to_ascii(domain).map_err(|e| {
-            MailError::InvalidAddress(format!(
-                "Failed to convert domain '{}' to ASCII: {:?}",
-                domain, e
-            ))
-        })?;
-
-        Ok(format!("{}@{}", local_part, ascii_domain))
+        normalize_email_to_ascii(&self.email).map(Cow::into_owned)
     }
 
     /// Format with ASCII-encoded domain (Punycode for IDN).
     ///
-    /// Like `formatted()` but converts international domain names to ASCII.
+    /// Like `formatted()` but converts international domain names to ASCII and
+    /// rejects control characters in both the email address and display name.
     /// Use this when sending emails through SMTP or other protocols that
     /// require ASCII domain names.
     ///
@@ -219,16 +223,23 @@ impl Address {
     /// ```
     pub fn formatted_ascii(&self) -> Result<String, MailError> {
         let ascii_email = self.to_ascii()?;
+        validate_header_component("email address", &ascii_email)?;
+
         match &self.name {
             Some(name) if name.is_empty() => Ok(ascii_email),
-            Some(name) => Ok(format!("{} <{}>", name, ascii_email)),
+            Some(name) => {
+                validate_header_component("display name", name)?;
+                Ok(format!("{name} <{ascii_email}>"))
+            }
             None => Ok(ascii_email),
         }
     }
 
     /// Format according to RFC 5322 with ASCII-encoded domain.
     ///
-    /// Combines RFC 5322 escaping with IDN/Punycode conversion.
+    /// Combines RFC 5322 escaping with IDN/Punycode conversion and header
+    /// control-character validation. This is the validated wire serializer for
+    /// outbound email headers.
     pub fn formatted_rfc5322_ascii(&self) -> Result<String, MailError> {
         let ascii_email = self.to_ascii()?;
         validate_header_component("email address", &ascii_email)?;
@@ -253,7 +264,7 @@ impl Address {
     /// Format as "Name <email>" or just "email" if no name.
     ///
     /// For simple names without special characters, returns `Name <email>`.
-    /// For names with special chars, use `formatted_rfc5322()` for proper quoting.
+    /// For outbound email headers, use [`Address::formatted_rfc5322_ascii`].
     pub fn formatted(&self) -> String {
         match &self.name {
             Some(name) if name.is_empty() => self.email.clone(),
@@ -265,26 +276,166 @@ impl Address {
     /// Format according to RFC 5322 with proper escaping.
     ///
     /// This method:
+    /// - Strips control characters (including CR/LF) defensively so it never emits raw header newlines
     /// - Escapes backslashes: `\` → `\\`
     /// - Escapes double quotes: `"` → `\"`
     /// - Wraps the name in double quotes: `"Name" <email>`
     ///
-    /// This is the format that should be used in email headers.
+    /// Because this helper is infallible, it is intended for display and
+    /// preview formatting. Outbound wire serializers should use
+    /// [`Address::formatted_rfc5322_ascii`], which rejects invalid addresses
+    /// and control characters instead of stripping them, converts IDN domains
+    /// to Punycode, and RFC 2047-encodes non-ASCII display names.
     pub fn formatted_rfc5322(&self) -> String {
+        let email = sanitize_header_display(&self.email);
         match &self.name {
-            Some(name) if name.is_empty() => self.email.clone(),
             Some(name) => {
-                // Escape backslashes first, then quotes
-                let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
-                format!("\"{}\" <{}>", escaped, self.email)
+                let name = sanitize_header_display(name);
+                if name.is_empty() {
+                    email.into_owned()
+                } else {
+                    // Escape backslashes first, then quotes
+                    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!("\"{escaped}\" <{email}>")
+                }
             }
-            None => self.email.clone(),
+            None => email.into_owned(),
         }
+    }
+}
+
+pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, MailError> {
+    if email.is_empty() {
+        return Err(MailError::InvalidAddress(
+            "email address must not be empty".into(),
+        ));
+    }
+
+    if email
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(MailError::InvalidAddress(
+            "email address must not contain control characters or whitespace".into(),
+        ));
+    }
+
+    let Some((local_part, domain)) = email.split_once('@') else {
+        return Err(MailError::InvalidAddress(
+            "email address is missing '@' separator".into(),
+        ));
+    };
+
+    if local_part.is_empty() {
+        return Err(MailError::InvalidAddress(
+            "email address has an empty local part".into(),
+        ));
+    }
+
+    if domain.is_empty() {
+        return Err(MailError::InvalidAddress(
+            "email address has an empty domain".into(),
+        ));
+    }
+
+    if domain.contains('@') {
+        return Err(MailError::InvalidAddress(
+            "email address contains multiple '@' separators".into(),
+        ));
+    }
+
+    if local_part.len() > MAX_LOCAL_PART_BYTES {
+        return Err(MailError::InvalidAddress(
+            "email address local part exceeds 64 bytes".into(),
+        ));
+    }
+
+    let (ascii_domain, reused_original) = if is_plain_ascii_domain(domain) {
+        (Cow::Borrowed(domain), true)
+    } else {
+        let converted = idna::domain_to_ascii(domain).map_err(|_| {
+            MailError::InvalidAddress("email domain failed IDNA ASCII conversion".into())
+        })?;
+        (Cow::Owned(converted), false)
+    };
+
+    if ascii_domain.is_empty() {
+        return Err(MailError::InvalidAddress(
+            "email address has an empty domain".into(),
+        ));
+    }
+
+    if ascii_domain.len() > MAX_DOMAIN_BYTES {
+        return Err(MailError::InvalidAddress(
+            "email address domain exceeds 255 bytes".into(),
+        ));
+    }
+
+    if local_part.len() + 1 + ascii_domain.len() > MAX_ADDRESS_BYTES {
+        return Err(MailError::InvalidAddress(
+            "email address exceeds 254 bytes".into(),
+        ));
+    }
+
+    let ascii_email = if reused_original {
+        Cow::Borrowed(email)
+    } else {
+        Cow::Owned(format!("{local_part}@{ascii_domain}"))
+    };
+
+    if ascii_email
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(MailError::InvalidAddress(
+            "email address must not contain control characters or whitespace".into(),
+        ));
+    }
+
+    if !EmailAddress::is_valid(&ascii_email) {
+        return Err(MailError::InvalidAddress(
+            "email address format is invalid".into(),
+        ));
+    }
+
+    Ok(ascii_email)
+}
+
+fn is_plain_ascii_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= MAX_DOMAIN_BYTES
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= MAX_DOMAIN_LABEL_BYTES
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && !label.starts_with("xn--")
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn sanitize_header_display(value: &str) -> Cow<'_, str> {
+    if value.chars().any(char::is_control) {
+        Cow::Owned(value.chars().filter(|ch| !ch.is_control()).collect())
+    } else {
+        Cow::Borrowed(value)
     }
 }
 
 pub(crate) fn validate_header_component(field: &str, value: &str) -> Result<(), MailError> {
     if value.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return Err(MailError::BuildError(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_no_control_chars(field: &str, value: &str) -> Result<(), MailError> {
+    if value.chars().any(char::is_control) {
         return Err(MailError::BuildError(format!(
             "{field} must not contain control characters"
         )));
@@ -328,17 +479,27 @@ impl fmt::Display for Address {
     }
 }
 
-// From &str - just email
-impl From<&str> for Address {
-    fn from(email: &str) -> Self {
-        Self::new(email)
+impl FromStr for Address {
+    type Err = MailError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
     }
 }
 
-// From String - just email
-impl From<String> for Address {
-    fn from(email: String) -> Self {
-        Self::new(email)
+impl TryFrom<&str> for Address {
+    type Error = MailError;
+
+    fn try_from(email: &str) -> Result<Self, Self::Error> {
+        Self::parse(email)
+    }
+}
+
+impl TryFrom<String> for Address {
+    type Error = MailError;
+
+    fn try_from(email: String) -> Result<Self, Self::Error> {
+        Self::parse(&email)
     }
 }
 
@@ -438,9 +599,59 @@ mod tests {
 
     #[test]
     fn test_from_str() {
-        let addr: Address = "test@example.com".into();
+        let addr: Address = "test@example.com".parse().unwrap();
         assert_eq!(addr.email, "test@example.com");
         assert_eq!(addr.name, None);
+    }
+
+    #[test]
+    fn test_try_from_str_and_string() {
+        let addr = Address::try_from("test@example.com").unwrap();
+        assert_eq!(addr.email(), "test@example.com");
+        assert_eq!(addr.display_name(), None);
+
+        let owned = Address::try_from("user@例え.jp".to_string()).unwrap();
+        assert_eq!(owned.email(), "user@例え.jp");
+        assert_eq!(owned.to_ascii().unwrap(), "user@xn--r8jz45g.jp");
+
+        for invalid in [
+            "",
+            "no-at",
+            "user@",
+            "@example.com",
+            "a@b@c.com",
+            "user\r\n@example.com",
+            "user @example.com",
+        ] {
+            let err = Address::try_from(invalid).unwrap_err();
+            assert!(
+                matches!(err, MailError::InvalidAddress(_)),
+                "expected InvalidAddress for {invalid:?}, got {err:?}"
+            );
+            let err_owned = Address::try_from(invalid.to_string()).unwrap_err();
+            assert!(
+                matches!(err_owned, MailError::InvalidAddress(_)),
+                "expected InvalidAddress for owned {invalid:?}, got {err_owned:?}"
+            );
+        }
+
+        let overlong_local = format!("{}@example.com", "a".repeat(65));
+        assert!(matches!(
+            Address::try_from(overlong_local.as_str()),
+            Err(MailError::InvalidAddress(_))
+        ));
+
+        let domain_190 = format!(
+            "{}.{}.{}.abcd.de",
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60)
+        );
+        let overlong_total = format!("{}@{domain_190}", "a".repeat(64));
+        assert!(matches!(
+            Address::try_from(overlong_total),
+            Err(MailError::InvalidAddress(_))
+        ));
     }
 
     #[test]
@@ -528,7 +739,7 @@ mod tests {
         let result = Address::parse("");
         assert!(result.is_err());
         let err = result.unwrap_err();
-        assert!(matches!(err, MailError::InvalidAddress(msg) if msg.contains("not a valid email")));
+        assert!(matches!(err, MailError::InvalidAddress(msg) if msg.contains("empty")));
     }
 
     #[test]
@@ -629,7 +840,9 @@ mod tests {
         let result = addr.to_ascii();
         assert!(result.is_err());
         let err = result.unwrap_err();
-        assert!(matches!(err, MailError::InvalidAddress(msg) if msg.contains("missing @")));
+        assert!(
+            matches!(err, MailError::InvalidAddress(ref msg) if msg.contains("missing '@'") && !msg.contains("no-at-symbol"))
+        );
     }
 
     // ========================================================================
@@ -723,5 +936,194 @@ mod tests {
     #[test]
     fn test_basic_sanity_check_no_at() {
         assert!(!Address::basic_sanity_check("userexample.com"));
+    }
+
+    // ========================================================================
+    // Hardening tests: FromStr, RFC 5321 lengths, control chars, PII redaction
+    // ========================================================================
+
+    #[test]
+    fn test_from_str_trait_parses_valid_addresses() {
+        let ascii: Address = "user@example.com".parse().unwrap();
+        assert_eq!(ascii.email(), "user@example.com");
+        assert_eq!(ascii.display_name(), None);
+
+        let idn: Address = "user@例え.jp".parse().unwrap();
+        assert_eq!(idn.email(), "user@例え.jp");
+        assert_eq!(idn.to_ascii().unwrap(), "user@xn--r8jz45g.jp");
+    }
+
+    #[test]
+    fn test_from_str_trait_rejects_invalid_addresses() {
+        for invalid in [
+            "",
+            "no-at",
+            "user@",
+            "@example.com",
+            "a@b@c.com",
+            "user\r\n@example.com",
+            "user @example.com",
+        ] {
+            let err = invalid.parse::<Address>().unwrap_err();
+            assert!(
+                matches!(err, MailError::InvalidAddress(_)),
+                "expected InvalidAddress for {invalid:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_to_ascii_rejects_structural_and_control_char_violations() {
+        for invalid in [
+            "",
+            "user@",
+            "@example.com",
+            "a@b@c.com",
+            "user @example.com",
+            "user@ex ample.com",
+            "user\r\n@example.com",
+            "user@example.com\n",
+            "user\0@example.com",
+            "user@example..com",
+            "user@-example.com",
+        ] {
+            let err = Address::new(invalid).to_ascii().unwrap_err();
+            assert!(
+                matches!(err, MailError::InvalidAddress(_)),
+                "expected InvalidAddress for {invalid:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_to_ascii_enforces_rfc5321_length_limits() {
+        // Local part: 64 bytes allowed, 65 rejected
+        let valid_local = format!("{}@example.com", "a".repeat(64));
+        assert_eq!(Address::new(&valid_local).to_ascii().unwrap(), valid_local);
+
+        let overlong_local = format!("{}@example.com", "a".repeat(65));
+        let err = Address::new(&overlong_local).to_ascii().unwrap_err();
+        assert!(matches!(err, MailError::InvalidAddress(msg) if msg.contains("64 bytes")));
+
+        // ASCII domain > 255 bytes rejected (4 * 60 + 4 dots + 12 = 256 bytes)
+        let label = "a".repeat(60);
+        let overlong_domain = format!("u@{label}.{label}.{label}.{label}.example1.com");
+        assert_eq!(overlong_domain.len() - 2, 256);
+        let err = Address::new(&overlong_domain).to_ascii().unwrap_err();
+        assert!(matches!(err, MailError::InvalidAddress(msg) if msg.contains("255 bytes")));
+
+        // Total address: 254 bytes allowed, 255 bytes rejected
+        // 64 + 1 ('@') + (60 + 1 + 60 + 1 + 60 + 1 + 6) = 254
+        let domain_189 = format!(
+            "{}.{}.{}.abc.de",
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60)
+        );
+        assert_eq!(domain_189.len(), 189);
+        let valid_254 = format!("{}@{domain_189}", "a".repeat(64));
+        assert_eq!(valid_254.len(), 254);
+        assert_eq!(Address::new(&valid_254).to_ascii().unwrap(), valid_254);
+
+        let domain_190 = format!(
+            "{}.{}.{}.abcd.de",
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60)
+        );
+        assert_eq!(domain_190.len(), 190);
+        let overlong_255 = format!("{}@{domain_190}", "a".repeat(64));
+        assert_eq!(overlong_255.len(), 255);
+        let err = Address::new(&overlong_255).to_ascii().unwrap_err();
+        assert!(matches!(err, MailError::InvalidAddress(msg) if msg.contains("254 bytes")));
+    }
+
+    #[test]
+    fn test_to_ascii_normalizes_uppercase_ascii_domain() {
+        let addr = Address::new("User@EXAMPLE.COM");
+        assert_eq!(addr.to_ascii().unwrap(), "User@example.com");
+    }
+
+    #[test]
+    fn test_invalid_address_errors_never_echo_raw_pii() {
+        let cases = [
+            ("secret-missing-at", "secret-missing-at"),
+            ("secret-user@", "secret-user"),
+            ("@secret-domain.example", "secret-domain.example"),
+            ("secret@a@b.example", "secret"),
+            ("secret\r\n@example.com", "secret"),
+            ("secret@bad..domain.example", "secret"),
+            ("secret@xn--invalid---", "secret"),
+        ];
+
+        for (input, token) in cases {
+            let parse_err = Address::parse(input).unwrap_err().to_string();
+            assert!(
+                !parse_err.contains(token),
+                "Address::parse error leaked raw input token {token:?}: {parse_err}"
+            );
+
+            let ascii_err = Address::new(input).to_ascii().unwrap_err().to_string();
+            assert!(
+                !ascii_err.contains(token),
+                "Address::to_ascii error leaked raw input token {token:?}: {ascii_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_with_name_rejects_control_chars_in_display_name() {
+        let err = Address::parse_with_name("Alice\r\nBcc: evil@example.com", "alice@example.com")
+            .unwrap_err();
+        assert!(matches!(err, MailError::BuildError(msg) if msg.contains("display name")));
+    }
+
+    #[test]
+    fn test_formatted_ascii_rejects_control_chars() {
+        let bad_name = Address::with_name("User\r\nBcc: evil@example.com", "user@example.com");
+        let err = bad_name.formatted_ascii().unwrap_err();
+        assert!(matches!(err, MailError::BuildError(msg) if msg.contains("display name")));
+
+        let bad_email = Address::new("user@example.com\r\nBcc: evil@example.com");
+        let err = bad_email.formatted_ascii().unwrap_err();
+        assert!(matches!(err, MailError::InvalidAddress(_)));
+    }
+
+    #[test]
+    fn test_formatted_rfc5322_strips_control_chars() {
+        let bad_name = Address::with_name("Alice\r\nBcc: evil@example.com", "alice@example.com");
+        let formatted = bad_name.formatted_rfc5322();
+        assert!(!formatted.contains('\r'));
+        assert!(!formatted.contains('\n'));
+        assert_eq!(
+            formatted,
+            "\"AliceBcc: evil@example.com\" <alice@example.com>"
+        );
+
+        let only_ctrl_name = Address::with_name("\r\n\0", "alice@example.com");
+        assert_eq!(only_ctrl_name.formatted_rfc5322(), "alice@example.com");
+
+        let bad_email = Address::new("alice@example.com\r\nBcc: evil@example.com");
+        let formatted = bad_email.formatted_rfc5322();
+        assert!(!formatted.contains('\r'));
+        assert!(!formatted.contains('\n'));
+    }
+
+    #[test]
+    fn test_validate_checks_address_and_display_name() {
+        assert!(Address::with_name("Alice", "alice@example.com")
+            .validate()
+            .is_ok());
+        assert!(Address::with_name("José", "user@例え.jp")
+            .validate()
+            .is_ok());
+        assert!(matches!(
+            Address::new("user@").validate(),
+            Err(MailError::InvalidAddress(_))
+        ));
+        assert!(matches!(
+            Address::with_name("Alice\nEvil", "alice@example.com").validate(),
+            Err(MailError::BuildError(_))
+        ));
     }
 }

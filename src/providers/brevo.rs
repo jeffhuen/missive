@@ -55,6 +55,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
+use crate::address::Address;
 use crate::email::{Email, PreparedEmail};
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
@@ -225,6 +226,22 @@ fn prepare_recipient(addr: &crate::Address) -> Result<BrevoRecipient, MailError>
 )]
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for BrevoMailer {
+    fn prepare_email(
+        &self,
+        mut email: Email,
+        default_from: Option<Address>,
+    ) -> Result<PreparedEmail, MailError> {
+        if email.from.is_none() {
+            email.from = default_from;
+        }
+
+        if email.from.as_ref().is_some_and(is_template_sender) {
+            PreparedEmail::with_default_from_allowing_unvalidated_from(email, None)
+        } else {
+            PreparedEmail::with_default_from(email, None)
+        }
+    }
+
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         let request = self.build_request(email).await?;
         let url = format!("{}{}", self.base_url, BREVO_API_ENDPOINT);

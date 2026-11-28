@@ -365,3 +365,110 @@ fn address_formatted_rfc5322_escapes_special_chars() {
         "\"Stark, Tony\" <tony.stark@example.com>"
     );
 }
+
+// ============================================================================
+// PreparedEmail Validation Boundary Tests
+// ============================================================================
+
+#[test]
+fn address_try_from_and_from_str_validate_through_public_api() {
+    use missive::MailError;
+
+    let parsed: Address = "tony.stark@example.com".parse().unwrap();
+    assert_eq!(parsed.email(), "tony.stark@example.com");
+
+    let from_ref = Address::try_from("user@例え.jp").unwrap();
+    assert_eq!(from_ref.to_ascii().unwrap(), "user@xn--r8jz45g.jp");
+
+    let from_owned = Address::try_from("steve.rogers@example.com".to_string()).unwrap();
+    assert_eq!(from_owned.email(), "steve.rogers@example.com");
+
+    let err = Address::try_from("secret-user@").unwrap_err();
+    assert!(matches!(err, MailError::InvalidAddress(_)));
+    assert!(!err.to_string().contains("secret-user"));
+}
+
+#[test]
+fn prepared_email_rejects_invalid_address_and_header_injection() {
+    use missive::{Attachment, MailError, PreparedEmail};
+
+    let invalid_addr = Email::new()
+        .from("not-an-email")
+        .to("steve.rogers@example.com");
+    assert!(!invalid_addr.is_valid());
+    assert!(matches!(
+        PreparedEmail::new(invalid_addr),
+        Err(MailError::InvalidAddress(_))
+    ));
+
+    let crlf_name = Email::new()
+        .from(("Tony\r\nBcc: evil@example.com", "tony.stark@example.com"))
+        .to("steve.rogers@example.com");
+    assert!(!crlf_name.is_valid());
+    assert!(matches!(
+        PreparedEmail::new(crlf_name),
+        Err(MailError::BuildError(_))
+    ));
+
+    let crlf_subject = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .subject("Hello\r\nBcc: evil@example.com");
+    assert!(!crlf_subject.is_valid());
+    assert!(matches!(
+        PreparedEmail::new(crlf_subject),
+        Err(MailError::BuildError(_))
+    ));
+
+    let bad_header = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .header("X-Bad\r\nHeader", "value");
+    assert!(!bad_header.is_valid());
+    assert!(matches!(
+        PreparedEmail::new(bad_header),
+        Err(MailError::BuildError(_))
+    ));
+
+    let bad_attachment = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .attachment(Attachment::from_bytes(
+            "report.pdf\r\nEvil: 1",
+            b"content".to_vec(),
+        ));
+    assert!(!bad_attachment.is_valid());
+    assert!(matches!(
+        PreparedEmail::new(bad_attachment),
+        Err(MailError::BuildError(_))
+    ));
+}
+
+#[cfg(feature = "local")]
+#[tokio::test]
+async fn local_mailer_rejects_invalid_addresses_and_header_injection() {
+    use missive::providers::LocalMailer;
+    use missive::{MailError, Mailer};
+
+    let mailer = LocalMailer::new();
+
+    let bad_to = Email::new()
+        .from("tony.stark@example.com")
+        .to("not-a-valid-address")
+        .subject("Hello");
+    assert!(matches!(
+        mailer.deliver(&bad_to).await,
+        Err(MailError::InvalidAddress(_))
+    ));
+
+    let bad_subject = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .subject("Hello\r\nBcc: evil@example.com");
+    assert!(matches!(
+        mailer.deliver(&bad_subject).await,
+        Err(MailError::BuildError(_))
+    ));
+
+    assert_eq!(mailer.email_count(), 0);
+}

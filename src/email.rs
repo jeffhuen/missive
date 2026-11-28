@@ -1,10 +1,11 @@
 //! Email struct with builder pattern.
 
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Deref;
 
-use crate::address::{Address, ToAddress};
+use serde::{Deserialize, Serialize};
+
+use crate::address::{validate_header_component, validate_no_control_chars, Address, ToAddress};
 use crate::attachment::Attachment;
 use crate::error::MailError;
 
@@ -91,7 +92,7 @@ impl PreparedEmail {
             email.from = default_from;
         }
 
-        validate_required_fields(&email)?;
+        validate_email(&email)?;
         Ok(Self { email })
     }
 
@@ -105,9 +106,30 @@ impl PreparedEmail {
         self.email
     }
 
-    #[cfg_attr(not(feature = "sendgrid"), allow(dead_code))]
-    pub(crate) fn from_validated(email: Email) -> Self {
-        Self { email }
+    #[cfg(any(feature = "sendgrid", test))]
+    pub(crate) fn with_default_from_allowing_empty_to(
+        mut email: Email,
+        default_from: Option<Address>,
+    ) -> Result<Self, MailError> {
+        if email.from.is_none() {
+            email.from = default_from;
+        }
+
+        validate_email_fields(&email, true, false)?;
+        Ok(Self { email })
+    }
+
+    #[cfg(any(feature = "brevo", test))]
+    pub(crate) fn with_default_from_allowing_unvalidated_from(
+        mut email: Email,
+        default_from: Option<Address>,
+    ) -> Result<Self, MailError> {
+        if email.from.is_none() {
+            email.from = default_from;
+        }
+
+        validate_email_fields(&email, false, true)?;
+        Ok(Self { email })
     }
 
     pub(crate) fn interceptor_applied(&self, id: usize) -> bool {
@@ -385,9 +407,9 @@ impl Email {
         &self.provider_options
     }
 
-    /// Check if the email has all required fields for sending.
+    /// Check if the email passes Missive's shared delivery validation.
     pub fn is_valid(&self) -> bool {
-        validate_required_fields(self).is_ok()
+        validate_email(self).is_ok()
     }
 
     /// Get all recipients (to + cc + bcc).
@@ -415,13 +437,70 @@ impl Email {
     }
 }
 
-pub(crate) fn validate_required_fields(email: &Email) -> Result<(), MailError> {
-    if email.from.is_none() {
+pub(crate) fn validate_email(email: &Email) -> Result<(), MailError> {
+    validate_email_fields(email, true, true)
+}
+
+fn validate_email_fields(
+    email: &Email,
+    validate_from_address: bool,
+    require_to: bool,
+) -> Result<(), MailError> {
+    let Some(from) = email.from.as_ref() else {
         return Err(MailError::MissingField("from"));
-    }
-    if email.to.is_empty() {
+    };
+
+    if require_to && email.to.is_empty() {
         return Err(MailError::MissingField("to"));
     }
+
+    if validate_from_address {
+        from.validate()?;
+    } else if let Some(name) = from.display_name() {
+        validate_header_component("display name", name)?;
+    }
+    for addr in &email.to {
+        addr.validate()?;
+    }
+    for addr in &email.cc {
+        addr.validate()?;
+    }
+    for addr in &email.bcc {
+        addr.validate()?;
+    }
+    for addr in &email.reply_to {
+        addr.validate()?;
+    }
+
+    validate_header_component("subject", &email.subject)?;
+
+    for (name, value) in &email.headers {
+        validate_header_name(name)?;
+        validate_header_component("header value", value)?;
+    }
+
+    for attachment in &email.attachments {
+        validate_no_control_chars("attachment filename", &attachment.filename)?;
+        validate_no_control_chars("attachment content type", &attachment.content_type)?;
+        if let Some(content_id) = &attachment.content_id {
+            validate_no_control_chars("attachment content ID", content_id)?;
+        }
+        for (name, value) in &attachment.headers {
+            validate_header_name(name)?;
+            validate_header_component("attachment header value", value)?;
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_header_name(name: &str) -> Result<(), MailError> {
+    if name.is_empty() || !name.bytes().all(|b| matches!(b, b'!'..=b'~') && b != b':') {
+        return Err(MailError::BuildError(
+            "header name must be a non-empty ASCII RFC 5322 field name".into(),
+        ));
+    }
+
     Ok(())
 }
 
@@ -567,5 +646,162 @@ mod tests {
         assert_eq!(email.cc[0].email, "cc@example.com");
         assert_eq!(email.bcc[0].email, "bcc@example.com");
         assert_eq!(email.reply_to[0].email, "reply@example.com");
+    }
+
+    fn base_valid_email() -> Email {
+        Email::new()
+            .from("sender@example.com")
+            .to("recipient@example.com")
+            .subject("Hello")
+            .text_body("Body")
+    }
+
+    #[test]
+    fn test_prepared_email_rejects_invalid_addresses_in_all_address_fields() {
+        let cases = [
+            base_valid_email().from("not-an-email"),
+            base_valid_email().put_to(vec![Address::new("user@")]),
+            base_valid_email().cc("@example.com"),
+            base_valid_email().bcc("a@b@c.com"),
+            base_valid_email().reply_to("user @example.com"),
+        ];
+
+        for email in cases {
+            assert!(!email.is_valid());
+            assert!(matches!(
+                PreparedEmail::new(email),
+                Err(MailError::InvalidAddress(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_prepared_email_rejects_control_chars_in_display_names() {
+        let cases = [
+            base_valid_email().from(("Sender\r\nBcc: evil@example.com", "sender@example.com")),
+            base_valid_email().to(("Recipient\nEvil", "recipient@example.com")),
+            base_valid_email().cc(("CC\rEvil", "cc@example.com")),
+            base_valid_email().bcc(("BCC\0Evil", "bcc@example.com")),
+            base_valid_email().reply_to(("Reply\nEvil", "reply@example.com")),
+        ];
+
+        for email in cases {
+            assert!(!email.is_valid());
+            assert!(matches!(
+                PreparedEmail::new(email),
+                Err(MailError::BuildError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_prepared_email_validates_default_from() {
+        let email = Email::new().to("recipient@example.com");
+        assert!(matches!(
+            PreparedEmail::with_default_from(email.clone(), Some(Address::new("bad-default"))),
+            Err(MailError::InvalidAddress(_))
+        ));
+        assert!(matches!(
+            PreparedEmail::with_default_from(
+                email,
+                Some(Address::with_name("Bad\r\nName", "sender@example.com"))
+            ),
+            Err(MailError::BuildError(_))
+        ));
+    }
+
+    #[test]
+    fn test_prepared_email_rejects_control_chars_in_subject() {
+        for subject in [
+            "Hello\r\nBcc: attacker@example.com",
+            "Hello\nWorld",
+            "Hello\rWorld",
+            "Hello\0World",
+        ] {
+            let email = base_valid_email().subject(subject);
+            assert!(!email.is_valid());
+            assert!(matches!(
+                PreparedEmail::new(email),
+                Err(MailError::BuildError(msg)) if msg.contains("subject")
+            ));
+        }
+
+        // Tab is permitted in unstructured header values (RFC 5322)
+        assert!(PreparedEmail::new(base_valid_email().subject("Hello\tWorld")).is_ok());
+    }
+
+    #[test]
+    fn test_prepared_email_rejects_invalid_headers() {
+        for bad_name in [
+            "",
+            "X-Test: injected",
+            "X-Test\r\nBcc",
+            "X Test",
+            "X\tTest",
+            "X-Café",
+        ] {
+            let email = base_valid_email().header(bad_name, "ok");
+            assert!(!email.is_valid());
+            assert!(matches!(
+                PreparedEmail::new(email),
+                Err(MailError::BuildError(msg)) if msg.contains("header name")
+            ));
+        }
+
+        for bad_value in ["ok\r\nBcc: attacker@example.com", "ok\nline", "ok\0nul"] {
+            let email = base_valid_email().header("X-Custom", bad_value);
+            assert!(!email.is_valid());
+            assert!(matches!(
+                PreparedEmail::new(email),
+                Err(MailError::BuildError(msg)) if msg.contains("header value")
+            ));
+        }
+
+        assert!(PreparedEmail::new(base_valid_email().header("X-Custom", "a\tb")).is_ok());
+    }
+
+    #[test]
+    fn test_prepared_email_rejects_control_chars_in_attachment_metadata() {
+        let bad_filename =
+            Attachment::from_bytes("report.pdf\r\nContent-Type: text/html", b"data".to_vec());
+        assert!(matches!(
+            PreparedEmail::new(base_valid_email().attachment(bad_filename)),
+            Err(MailError::BuildError(msg)) if msg.contains("attachment filename")
+        ));
+
+        let tab_filename = Attachment::from_bytes("report\t.pdf", b"data".to_vec());
+        assert!(matches!(
+            PreparedEmail::new(base_valid_email().attachment(tab_filename)),
+            Err(MailError::BuildError(msg)) if msg.contains("attachment filename")
+        ));
+
+        let bad_content_type = Attachment::from_bytes("report.pdf", b"data".to_vec())
+            .content_type("application/pdf\r\nX-Injected: 1");
+        assert!(matches!(
+            PreparedEmail::new(base_valid_email().attachment(bad_content_type)),
+            Err(MailError::BuildError(msg)) if msg.contains("attachment content type")
+        ));
+
+        let bad_cid = Attachment::from_bytes("logo.png", b"png".to_vec())
+            .inline()
+            .content_id("logo\r\nX-Injected: 1");
+        assert!(matches!(
+            PreparedEmail::new(base_valid_email().attachment(bad_cid)),
+            Err(MailError::BuildError(msg)) if msg.contains("attachment content ID")
+        ));
+
+        let bad_attachment_header =
+            Attachment::from_bytes("report.pdf", b"data".to_vec()).header("X-Bad\r\nName", "value");
+        assert!(matches!(
+            PreparedEmail::new(base_valid_email().attachment(bad_attachment_header)),
+            Err(MailError::BuildError(msg)) if msg.contains("header name")
+        ));
+
+        let bad_attachment_header_val = Attachment::from_bytes("report.pdf", b"data".to_vec())
+            .header("X-Attachment", "value\r\nEvil: 1");
+        assert!(matches!(
+            PreparedEmail::new(base_valid_email().attachment(bad_attachment_header_val)),
+            Err(MailError::BuildError(msg)) if msg.contains("attachment header value")
+        ));
     }
 }
