@@ -61,6 +61,15 @@ pub struct GmailMailer {
     base_url: String,
 }
 
+impl std::fmt::Debug for GmailMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GmailMailer")
+            .field("access_token", &super::REDACTED)
+            .field("base_url", &super::REDACTED)
+            .finish_non_exhaustive()
+    }
+}
+
 impl GmailMailer {
     /// Create a new Gmail mailer with an OAuth2 access token.
     ///

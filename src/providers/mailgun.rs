@@ -74,6 +74,16 @@ pub struct MailgunMailer {
     client: super::HttpClient,
 }
 
+impl std::fmt::Debug for MailgunMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailgunMailer")
+            .field("domain", &self.domain)
+            .field("api_key", &super::REDACTED)
+            .field("base_url", &super::REDACTED)
+            .finish_non_exhaustive()
+    }
+}
+
 impl MailgunMailer {
     /// Create a new Mailgun mailer with the given API key and domain.
     pub fn new(api_key: impl Into<String>, domain: impl Into<String>) -> Self {

@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Implemented `Debug` for `EmailClient`, all provider mailers and builders, `PreviewServer`, `PreviewServerHandle`, and `missive::preview::core` response types (`EmailListItem`, `ProviderOption`, `EmailListResponse`, and `AttachmentData`), redacting credentials, custom endpoint URLs, sender defaults, CSP nonces, and raw attachment payloads.
+- Enabled `missing_debug_implementations` and `clippy::redundant_clone` lints in `Cargo.toml`.
+- Added a `cargo-semver-checks` job to CI.
+
+### Fixed
+
+- Removed a redundant `host` clone during Amazon SES request signing.
+
 ## [0.8.0] - 2026-11-28
 
 ### Breaking changes

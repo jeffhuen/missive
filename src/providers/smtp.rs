@@ -63,6 +63,24 @@ pub struct SmtpMailer {
     timeout: Option<Duration>,
 }
 
+impl std::fmt::Debug for SmtpMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tls = match &self.tls {
+            Tls::None => "none",
+            Tls::Required(_) => "starttls",
+            Tls::Wrapper(_) => "tls",
+            _ => "other",
+        };
+        f.debug_struct("SmtpMailer")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("credentials", &super::RedactedOptional(&self.credentials))
+            .field("tls", &tls)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SmtpMailer {
     /// Create a new SMTP mailer builder with TLS.
     ///
@@ -212,6 +230,18 @@ pub struct SmtpBuilder {
     credentials: Option<Credentials>,
     tls: TlsMode,
     timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for SmtpBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpBuilder")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("credentials", &super::RedactedOptional(&self.credentials))
+            .field("tls", &self.tls)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl SmtpBuilder {

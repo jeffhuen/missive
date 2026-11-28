@@ -80,6 +80,14 @@ pub struct ProtonBridgeMailer {
     inner: SmtpMailer,
 }
 
+impl std::fmt::Debug for ProtonBridgeMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProtonBridgeMailer")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
 impl ProtonBridgeMailer {
     /// Create a new Proton Bridge mailer with the given credentials.
     ///
@@ -108,6 +116,17 @@ pub struct ProtonBridgeBuilder {
     port: u16,
     username: String,
     password: String,
+}
+
+impl std::fmt::Debug for ProtonBridgeBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProtonBridgeBuilder")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &super::REDACTED)
+            .field("password", &super::REDACTED)
+            .finish()
+    }
 }
 
 impl ProtonBridgeBuilder {

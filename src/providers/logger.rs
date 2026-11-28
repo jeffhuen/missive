@@ -21,6 +21,7 @@ pub enum LoggerVerbosity {
 }
 
 /// Logger mailer that emits tracing events for emails.
+#[derive(Debug)]
 #[must_use = "LoggerMailer configuration methods return a modified mailer; chain or assign the returned value"]
 pub struct LoggerMailer {
     verbosity: LoggerVerbosity,

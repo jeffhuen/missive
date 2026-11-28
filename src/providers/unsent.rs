@@ -27,6 +27,15 @@ pub struct UnsentMailer {
     base_url: String,
 }
 
+impl std::fmt::Debug for UnsentMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnsentMailer")
+            .field("api_key", &super::REDACTED)
+            .field("base_url", &super::REDACTED)
+            .finish_non_exhaustive()
+    }
+}
+
 impl UnsentMailer {
     /// Create a new Unsent mailer with the given API key.
     pub fn new(api_key: impl Into<String>) -> Self {

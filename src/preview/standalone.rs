@@ -84,6 +84,17 @@ pub struct PreviewServer {
     config: PreviewConfig,
 }
 
+impl std::fmt::Debug for PreviewServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewServer")
+            .field("addr", &self.server.server_addr())
+            .field("stored_emails", &self.storage.len_if_unpoisoned())
+            .field("has_script_nonce", &self.config.script_nonce.is_some())
+            .field("has_style_nonce", &self.config.style_nonce.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl PreviewServer {
     /// Create a new preview server bound to the given address.
     pub fn new(addr: &str, storage: Arc<MemoryStorage>) -> io::Result<Self> {
@@ -146,6 +157,15 @@ pub struct PreviewServerHandle {
     server: Arc<Server>,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<io::Result<()>>,
+}
+
+impl std::fmt::Debug for PreviewServerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewServerHandle")
+            .field("addr", &self.server.server_addr())
+            .field("stopped", &self.stop.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreviewServerHandle {

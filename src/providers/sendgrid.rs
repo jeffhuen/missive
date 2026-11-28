@@ -107,6 +107,16 @@ pub struct SendGridMailer {
     compression: SendGridCompression,
 }
 
+impl std::fmt::Debug for SendGridMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendGridMailer")
+            .field("api_key", &super::REDACTED)
+            .field("base_url", &super::REDACTED)
+            .field("compression", &self.compression)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SendGridMailer {
     /// Create a new SendGrid mailer with the given API key.
     pub fn new(api_key: impl Into<String>) -> Self {

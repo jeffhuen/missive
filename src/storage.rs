@@ -77,6 +77,10 @@ impl MemoryStorage {
         Arc::new(Self::new())
     }
 
+    pub(crate) fn len_if_unpoisoned(&self) -> Option<usize> {
+        self.state.read().ok().map(|state| state.order.len())
+    }
+
     /// Get the most recently stored email without removing it.
     pub fn last(&self) -> Option<StoredEmail> {
         let state = read_lock(&self.state);
@@ -242,7 +246,7 @@ mod tests {
             .subject("Test");
 
         // Push and retrieve
-        let id = storage.push(email.clone());
+        let id = storage.push(email);
         assert_eq!(storage.count(), 1);
 
         let stored = storage.get(&id).unwrap();

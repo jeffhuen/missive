@@ -78,6 +78,15 @@ pub struct BrevoMailer {
     client: super::HttpClient,
 }
 
+impl std::fmt::Debug for BrevoMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrevoMailer")
+            .field("api_key", &super::REDACTED)
+            .field("base_url", &super::REDACTED)
+            .finish_non_exhaustive()
+    }
+}
+
 impl BrevoMailer {
     /// Create a new Brevo mailer with the given API key.
     pub fn new(api_key: impl Into<String>) -> Self {

@@ -98,6 +98,24 @@ pub struct AmazonSesMailer {
     ses_return_path_arn: Option<String>,
 }
 
+impl std::fmt::Debug for AmazonSesMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AmazonSesMailer")
+            .field("region", &self.region)
+            .field("host", &super::RedactedOptional(&self.host))
+            .field("access_key", &super::REDACTED)
+            .field("secret", &super::REDACTED)
+            .field("has_ses_source", &self.ses_source.is_some())
+            .field("has_ses_source_arn", &self.ses_source_arn.is_some())
+            .field("has_ses_from_arn", &self.ses_from_arn.is_some())
+            .field(
+                "has_ses_return_path_arn",
+                &self.ses_return_path_arn.is_some(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 impl AmazonSesMailer {
     /// Create a new Amazon SES mailer.
     pub fn new(
@@ -251,7 +269,7 @@ impl AmazonSesMailer {
                 "Content-Type".to_string(),
                 "application/x-www-form-urlencoded".to_string(),
             ),
-            ("Host".to_string(), host.clone()),
+            ("Host".to_string(), host),
             ("X-Amz-Date".to_string(), amz_date_str.clone()),
             ("Content-Length".to_string(), body.len().to_string()),
         ];

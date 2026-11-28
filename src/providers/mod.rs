@@ -23,6 +23,22 @@
 //! | [`LocalMailer`] | `local` | In-memory storage for dev/testing |
 //! | [`LoggerMailer`] | (none) | Logs emails without storing |
 
+#[cfg(any(feature = "_http", feature = "smtp"))]
+pub(super) const REDACTED: &str = "[REDACTED]";
+
+#[cfg(any(feature = "smtp", feature = "amazon_ses", feature = "mailtrap"))]
+pub(super) struct RedactedOptional<'a, T>(pub(super) &'a Option<T>);
+
+#[cfg(any(feature = "smtp", feature = "amazon_ses", feature = "mailtrap"))]
+impl<T> std::fmt::Debug for RedactedOptional<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(_) => f.debug_tuple("Some").field(&REDACTED).finish(),
+            None => f.write_str("None"),
+        }
+    }
+}
+
 #[cfg(feature = "_http")]
 const DEFAULT_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 

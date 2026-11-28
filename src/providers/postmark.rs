@@ -99,6 +99,15 @@ pub struct PostmarkMailer {
     base_url: String,
 }
 
+impl std::fmt::Debug for PostmarkMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostmarkMailer")
+            .field("api_token", &super::REDACTED)
+            .field("base_url", &super::REDACTED)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PostmarkMailer {
     /// Create a new Postmark mailer with the given server token.
     pub fn new(api_token: impl Into<String>) -> Self {

@@ -71,6 +71,16 @@ pub struct LocalMailer {
     fail_with: Arc<RwLock<Option<String>>>,
 }
 
+impl std::fmt::Debug for LocalMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let has_failure = self.fail_with.read().ok().is_some_and(|g| g.is_some());
+        f.debug_struct("LocalMailer")
+            .field("stored_emails", &self.storage.len_if_unpoisoned())
+            .field("has_failure", &has_failure)
+            .finish()
+    }
+}
+
 fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read()
         .unwrap_or_else(|_| panic!("local mailer lock poisoned"))

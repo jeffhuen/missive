@@ -172,10 +172,35 @@ pub struct JmapMailer {
     session: RwLock<JmapSessionCache>,
 }
 
+impl std::fmt::Debug for JmapMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JmapMailer")
+            .field("session_url", &super::REDACTED)
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 enum JmapAuth {
     Basic { username: String, password: String },
     Bearer { token: String },
+}
+
+impl std::fmt::Debug for JmapAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Basic { .. } => f
+                .debug_struct("Basic")
+                .field("username", &super::REDACTED)
+                .field("password", &super::REDACTED)
+                .finish(),
+            Self::Bearer { .. } => f
+                .debug_struct("Bearer")
+                .field("token", &super::REDACTED)
+                .finish(),
+        }
+    }
 }
 
 struct JmapSession {
@@ -640,6 +665,17 @@ pub struct JmapBuilder {
     client: Option<Client>,
     /// Pre-configured session for testing (bypasses session discovery)
     test_session: Option<(String, String, Option<String>)>, // (api_url, account_id, drafts_mailbox_id)
+}
+
+impl std::fmt::Debug for JmapBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JmapBuilder")
+            .field("session_url", &super::REDACTED)
+            .field("auth", &self.auth)
+            .field("has_custom_client", &self.client.is_some())
+            .field("has_test_session", &self.test_session.is_some())
+            .finish()
+    }
 }
 
 impl JmapBuilder {

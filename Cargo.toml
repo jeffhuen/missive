@@ -150,6 +150,10 @@ name = "config_test"
 required-features = ["full"]
 
 [[test]]
+name = "debug_test"
+required-features = ["full"]
+
+[[test]]
 name = "interceptor_test"
 required-features = ["local"]
 
@@ -176,9 +180,11 @@ required-features = ["local"]
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+missing_debug_implementations = "warn"
 
 [lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
 allow_attributes = "warn"
 return_self_not_must_use = "warn"
+redundant_clone = "warn"

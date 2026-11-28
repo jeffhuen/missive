@@ -68,6 +68,16 @@ pub struct MailjetMailer {
     base_url: String,
 }
 
+impl std::fmt::Debug for MailjetMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailjetMailer")
+            .field("api_key", &super::REDACTED)
+            .field("secret_key", &super::REDACTED)
+            .field("base_url", &super::REDACTED)
+            .finish_non_exhaustive()
+    }
+}
+
 impl MailjetMailer {
     /// Create a new Mailjet mailer with the given API key and secret key.
     pub fn new(api_key: impl Into<String>, secret_key: impl Into<String>) -> Self {
