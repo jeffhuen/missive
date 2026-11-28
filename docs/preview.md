@@ -129,22 +129,16 @@ If you just want the preview server without environment config:
 use missive::providers::LocalMailer;
 use missive::preview::PreviewServer;
 
-fn main() {
-    // Create mailer and get its storage
+fn main() -> std::io::Result<()> {
     let mailer = LocalMailer::new();
     let storage = mailer.storage();
-    
-    // Configure as global mailer
     missive::configure(mailer);
 
-    // Start preview server (fire-and-forget)
-    PreviewServer::new("127.0.0.1:3025", storage)
-        .expect("Failed to start preview server")
-        .spawn();
-
+    let handle = PreviewServer::new("127.0.0.1:3025", storage)?.spawn();
     println!("Preview UI at http://127.0.0.1:3025");
-    
-    // Your app continues...
+
+    // Run your app here.
+    handle.shutdown()
 }
 ```
 
@@ -186,7 +180,8 @@ PreviewServer::with_config("127.0.0.1:3025", storage, config)?
 | Concept | Explanation |
 |---------|-------------|
 | **Shared storage** | `LocalMailer` and `PreviewServer` must use the same `MemoryStorage` instance |
-| **Fire-and-forget** | `spawn()` starts a background thread - no handle to manage |
+| **Background server** | Keep the `PreviewServerHandle` returned by `spawn()` to call `handle.shutdown()`. Dropping the handle detaches the server. |
+| **Attachment downloads** | The standalone server runs up to eight downloads at a time and returns HTTP 503 when all download workers are busy. Shutdown waits for active downloads. |
 | **Port separation** | Preview runs on a different port (e.g., 3025) from your app (e.g., 3000) |
 | **Development only** | Don't run the preview server in production |
 

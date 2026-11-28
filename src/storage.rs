@@ -267,6 +267,23 @@ mod tests {
     }
 
     #[test]
+    fn poisoned_storage_panics_on_reads_and_writes_through_clone() {
+        use std::panic::catch_unwind;
+
+        let storage = MemoryStorage::new();
+        let clone = storage.clone();
+
+        let poisoner = std::thread::spawn(move || {
+            let _guard = storage.state.write().unwrap();
+            panic!("poison the memory storage lock");
+        });
+        assert!(poisoner.join().is_err());
+
+        assert!(catch_unwind(|| clone.count()).is_err());
+        assert!(catch_unwind(|| clone.push(Email::new())).is_err());
+    }
+
+    #[test]
     fn concurrent_push_and_flush_through_clones_preserve_every_email_once() {
         use std::sync::Barrier;
         use std::thread;

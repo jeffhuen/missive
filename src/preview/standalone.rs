@@ -142,7 +142,7 @@ pub struct PreviewServerHandle {
 impl PreviewServerHandle {
     /// Stop the server and wait for its request-handling thread to finish.
     ///
-    /// An in-progress request is allowed to finish before shutdown.
+    /// Waits for in-progress requests and attachment downloads to finish.
     ///
     /// # Errors
     ///
@@ -160,23 +160,41 @@ impl PreviewServerHandle {
 // Server Implementation
 // ============================================================================
 
+const MAX_ATTACHMENT_WORKERS: usize = 8;
+
 fn run_server(
     server: &Server,
     storage: &Arc<MemoryStorage>,
     config: &PreviewConfig,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    while !stop.load(Ordering::Relaxed) {
+    let mut workers = Vec::new();
+    let result = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
         let request = server.recv();
         if stop.load(Ordering::Relaxed) {
-            break;
+            break Ok(());
         }
-        handle_request(request?, storage, config);
+        match request {
+            Ok(request) => handle_request(request, storage, config, &mut workers),
+            Err(error) => break Err(error),
+        }
+    };
+
+    for worker in workers {
+        let _ = worker.join();
     }
-    Ok(())
+    result
 }
 
-fn handle_request(request: Request, storage: &Arc<MemoryStorage>, config: &PreviewConfig) {
+fn handle_request(
+    request: Request,
+    storage: &Arc<MemoryStorage>,
+    config: &PreviewConfig,
+    workers: &mut Vec<JoinHandle<()>>,
+) {
     let method = request.method().clone();
     let path = request.url().to_string();
 
@@ -187,11 +205,54 @@ fn handle_request(request: Request, storage: &Arc<MemoryStorage>, config: &Previ
         (Method::Get, "/") => handle_index(storage, config, &query),
         (Method::Get, "/json") => handle_list_json(storage),
         (Method::Post, "/clear") => handle_clear(storage),
-        (Method::Get, p) => handle_dynamic_route(p, storage),
+        (Method::Get, p) => match parse_attachment_path(p) {
+            Some((id, idx)) => {
+                dispatch_attachment(request, id, idx, storage, workers);
+                return;
+            }
+            None => handle_dynamic_route(p, storage),
+        },
         _ => not_found(),
     };
 
     let _ = request.respond(response);
+}
+
+fn parse_attachment_path(path: &str) -> Option<(&str, usize)> {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let (id, idx) = path.split_once("/attachments/")?;
+    if is_uuid(id) {
+        Some((id, idx.parse().ok()?))
+    } else {
+        None
+    }
+}
+
+fn dispatch_attachment(
+    request: Request,
+    id: &str,
+    idx: usize,
+    storage: &Arc<MemoryStorage>,
+    workers: &mut Vec<JoinHandle<()>>,
+) {
+    workers.retain(|worker| !worker.is_finished());
+    if workers.len() >= MAX_ATTACHMENT_WORKERS {
+        let _ = request.respond(Response::empty(503));
+        return;
+    }
+
+    let id = id.to_owned();
+    let storage = Arc::clone(storage);
+    match thread::Builder::new().spawn(move || {
+        let _ = request.respond(handle_attachment(&id, idx, &storage));
+    }) {
+        Ok(worker) => workers.push(worker),
+        // tiny_http sends a 500 when the unhandled Request is dropped.
+        Err(error) => tracing::warn!(
+            error_kind = ?error.kind(),
+            "could not start preview attachment worker"
+        ),
+    }
 }
 
 fn handle_dynamic_route(path: &str, storage: &Arc<MemoryStorage>) -> Response<io::Cursor<Vec<u8>>> {
@@ -202,15 +263,6 @@ fn handle_dynamic_route(path: &str, storage: &Arc<MemoryStorage>) -> Response<io
     if let Some(id) = path.strip_suffix("/html") {
         if is_uuid(id) {
             return handle_email_html(id, storage);
-        }
-    }
-
-    // Check for /{uuid}/attachments/{idx}
-    if let Some((id, rest)) = path.split_once("/attachments/") {
-        if is_uuid(id) {
-            if let Ok(idx) = rest.parse::<usize>() {
-                return handle_attachment(id, idx, storage);
-            }
         }
     }
 
@@ -422,6 +474,68 @@ mod tests {
 
         handle.shutdown().unwrap();
         assert_eq!(Arc::strong_count(&storage), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_responds_while_attachment_read_is_blocked() {
+        use std::fs::{self, OpenOptions};
+        use std::io::Write;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use crate::{Attachment, Email, Storage};
+
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert!(Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+
+        let attachment = Attachment::from_path_lazy(&path).unwrap();
+        let storage = MemoryStorage::shared();
+        let id = storage.push(Email::new().attachment(attachment));
+        let server = PreviewServer::new("127.0.0.1:0", storage).unwrap();
+        let address = server.server.server_addr();
+        let handle = server.spawn();
+
+        let (opened_tx, opened_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer_path = path.clone();
+        let writer = thread::spawn(move || {
+            let mut file = OpenOptions::new().write(true).open(writer_path).unwrap();
+            opened_tx.send(()).unwrap();
+            if release_rx.recv_timeout(Duration::from_secs(15)).is_ok() {
+                file.write_all(b"attachment").unwrap();
+            }
+        });
+        let download_url = format!("http://{address}/{id}/attachments/0");
+        let download = thread::spawn(move || {
+            ureq::get(&download_url)
+                .timeout(Duration::from_secs(15))
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap()
+        });
+
+        // The FIFO writer opens only once the attachment reader opens its end.
+        let opened = opened_rx.recv_timeout(Duration::from_secs(5));
+        fs::remove_file(path).unwrap();
+        opened.unwrap();
+
+        let json = ureq::get(&format!("http://{address}/json"))
+            .timeout(Duration::from_secs(5))
+            .call();
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        let download = download.join().unwrap();
+        handle.shutdown().unwrap();
+
+        assert_eq!(json.unwrap().status(), 200);
+        assert_eq!(download, "attachment");
     }
 
     #[test]
