@@ -304,18 +304,13 @@ impl Mailer for BrevoMailer {
         for (idx, email) in emails.iter().enumerate().skip(1) {
             let email_from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
             let email_sender_id = super::option_i64(email, "sender_id")?;
+            let email_sender = prepare_sender(email_from, email_sender_id)?;
             let email_tags = super::option_string_list(email, "tags")?;
             let email_schedule_at = super::option_str(email, "schedule_at")?;
 
-            if email_from != first_from {
+            if email_sender != first_sender {
                 return Err(MailError::UnsupportedFeature(format!(
-                    "Brevo batch sends require all emails to share the same sender (email {})",
-                    idx + 1
-                )));
-            }
-            if email_sender_id != first_sender_id {
-                return Err(MailError::UnsupportedFeature(format!(
-                    "Brevo batch sends require all emails to share the same sender_id (email {})",
+                    "Brevo batch sends require all emails to share the same effective sender (email {})",
                     idx + 1
                 )));
             }
@@ -474,7 +469,7 @@ fn prepare_message_version(email: &Email) -> Result<BrevoMessageVersion, MailErr
 // Brevo API Types
 // ============================================================================
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 struct BrevoSender {
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<i64>,

@@ -416,3 +416,49 @@ async fn deliver_rejects_custom_headers_with_unsupported_feature_before_http() {
     );
     assert!(err.to_string().contains("headers"));
 }
+
+#[tokio::test]
+async fn deliver_many_preflights_attachments_and_headers_before_sending_any_http() {
+    use missive::PreparedEmail;
+
+    let server = MockServer::start().await;
+    let mailer = UnsentMailer::new("unsent_123456789").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = valid_email();
+    let with_attachment =
+        valid_email().attachment(Attachment::from_bytes("report.txt", b"hello".to_vec()));
+    let with_header = valid_email().header("X-Custom-Header", "value");
+
+    let err_att = mailer
+        .deliver_many(&[valid.clone(), with_attachment.clone()])
+        .await
+        .expect_err("attachment on email 2 must fail before sending email 1");
+    assert!(matches!(err_att, MailError::UnsupportedFeature(_)));
+
+    let prepared_att = vec![
+        PreparedEmail::new(valid.clone()).unwrap(),
+        PreparedEmail::new(with_attachment).unwrap(),
+    ];
+    let err_att_prepared = mailer
+        .deliver_many_prepared(&prepared_att)
+        .await
+        .expect_err("deliver_many_prepared must preflight attachments on email 2");
+    assert!(matches!(err_att_prepared, MailError::UnsupportedFeature(_)));
+
+    let prepared_hdr = vec![
+        PreparedEmail::new(valid).unwrap(),
+        PreparedEmail::new(with_header).unwrap(),
+    ];
+    let err_hdr_prepared = mailer
+        .deliver_many_prepared(&prepared_hdr)
+        .await
+        .expect_err("deliver_many_prepared must preflight custom headers on email 2");
+    assert!(matches!(err_hdr_prepared, MailError::UnsupportedFeature(_)));
+}

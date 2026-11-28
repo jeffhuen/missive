@@ -113,12 +113,44 @@ impl UnsentMailer {
     }
 }
 
+fn validate_unsent_email(email: &Email) -> Result<(), MailError> {
+    if email.from.is_none() {
+        return Err(MailError::MissingField("from"));
+    }
+
+    if email.to.is_empty() {
+        return Err(MailError::MissingField("to"));
+    }
+
+    if !email.attachments.is_empty() {
+        return Err(MailError::UnsupportedFeature(
+            "Unsent does not support attachments".into(),
+        ));
+    }
+
+    if !email.headers.is_empty() {
+        return Err(MailError::UnsupportedFeature(
+            "Unsent does not support custom headers".into(),
+        ));
+    }
+
+    Ok(())
+}
+
 #[cfg_attr(
     all(target_family = "wasm", target_os = "unknown"),
     async_trait(?Send)
 )]
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for UnsentMailer {
+    fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+        PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+        for email in emails {
+            validate_unsent_email(email)?;
+        }
+        Ok(())
+    }
+
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
         let request = self.build_request(email)?;

@@ -181,13 +181,13 @@ impl MailgunMailer {
         }
 
         // Provider options: recipient_vars -> recipient-variables
-        if let Some(recipient_vars) = super::option_object(email, "recipient_vars")? {
+        if let Some(recipient_vars) = parse_recipient_vars(email)? {
             let json_str = serde_json::to_string(recipient_vars)?;
             form = form.text("recipient-variables", json_str);
         }
 
         // Provider options: sending_options -> o:key
-        if let Some(obj) = super::option_object(email, "sending_options")? {
+        if let Some(obj) = parse_sending_options(email)? {
             for (key, value) in obj {
                 let value_str = encode_variable(value)?;
                 form = form.text(format!("o:{}", key), value_str);
@@ -207,7 +207,7 @@ impl MailgunMailer {
         }
 
         // Provider options: template_options -> t:key
-        if let Some(obj) = super::option_object(email, "template_options")? {
+        if let Some(obj) = parse_template_options(email)? {
             for (key, value) in obj {
                 let value_str = encode_variable(value)?;
                 form = form.text(format!("t:{}", key), value_str);
@@ -234,6 +234,78 @@ impl MailgunMailer {
     }
 }
 
+fn is_flat_form_scalar(value: &Value) -> bool {
+    matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_))
+}
+
+fn parse_recipient_vars(
+    email: &Email,
+) -> Result<Option<&serde_json::Map<String, Value>>, MailError> {
+    let Some(map) = super::option_object(email, "recipient_vars")? else {
+        return Ok(None);
+    };
+    if !map.values().all(Value::is_object) {
+        return Err(super::invalid_provider_option(
+            "recipient_vars",
+            "JSON object mapping recipients to JSON objects",
+        ));
+    }
+    Ok(Some(map))
+}
+
+fn parse_sending_options(
+    email: &Email,
+) -> Result<Option<&serde_json::Map<String, Value>>, MailError> {
+    let Some(map) = super::option_object(email, "sending_options")? else {
+        return Ok(None);
+    };
+    if !map.values().all(is_flat_form_scalar) {
+        return Err(super::invalid_provider_option(
+            "sending_options",
+            "JSON object with string, boolean, or numeric values",
+        ));
+    }
+    Ok(Some(map))
+}
+
+fn parse_template_options(
+    email: &Email,
+) -> Result<Option<&serde_json::Map<String, Value>>, MailError> {
+    let Some(map) = super::option_object(email, "template_options")? else {
+        return Ok(None);
+    };
+    for (key, value) in map {
+        let valid = if key == "variables" {
+            value.is_object() || value.is_string()
+        } else {
+            is_flat_form_scalar(value)
+        };
+        if !valid {
+            return Err(super::invalid_provider_option(
+                "template_options",
+                "JSON object with scalar values (or JSON object for `variables`)",
+            ));
+        }
+    }
+    Ok(Some(map))
+}
+
+fn validate_mailgun_email(email: &Email) -> Result<(), MailError> {
+    if email.from.is_none() {
+        return Err(MailError::MissingField("from"));
+    }
+    if email.to.is_empty() {
+        return Err(MailError::MissingField("to"));
+    }
+    let _ = super::option_object(email, "custom_vars")?;
+    let _ = parse_recipient_vars(email)?;
+    let _ = parse_sending_options(email)?;
+    let _ = super::option_string_list(email, "tags")?;
+    let _ = super::option_str(email, "template_name")?;
+    let _ = parse_template_options(email)?;
+    Ok(())
+}
+
 fn encode_variable(value: &Value) -> Result<String, MailError> {
     match value {
         Value::String(s) => Ok(s.clone()),
@@ -248,6 +320,18 @@ fn encode_variable(value: &Value) -> Result<String, MailError> {
 )]
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for MailgunMailer {
+    fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+        PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+        if emails.is_empty() {
+            return Ok(());
+        }
+        let _ = self.messages_url()?;
+        for email in emails {
+            validate_mailgun_email(email)?;
+        }
+        Ok(())
+    }
+
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
         let url = self.messages_url()?;

@@ -997,12 +997,17 @@ async fn deliver_and_batch_reject_mistyped_provider_options_before_http() {
     let single_cases = [
         ("tags", json!(sensitive)),
         ("tags", json!(null)),
+        ("tags", json!([["env", "prod"]])),
         ("tags", json!([{"name": sensitive}])),
         ("tags", json!([{"name": "k", "value": 123}])),
         ("scheduled_at", json!(12345)),
         ("scheduled_at", json!(null)),
         ("template", json!(sensitive)),
         ("template", json!(["bad"])),
+        ("template", json!({"id": false})),
+        ("template", json!({"id": ""})),
+        ("template", json!({})),
+        ("template", json!({"id": "tmpl_1", "variables": false})),
         ("template", json!(null)),
         ("idempotency_key", json!(123)),
         ("idempotency_key", json!(null)),
@@ -1023,11 +1028,16 @@ async fn deliver_and_batch_reject_mistyped_provider_options_before_http() {
         assert!(!format!("{err:?}").contains(sensitive));
     }
 
-    // Batch must also validate option types on every email (including email 2..N)
+    // Batch must also validate option types on every email (including email 2..N),
+    // returning BuildError for mistyped scheduled_at instead of UnsupportedFeature.
     let batch_cases = [
         ("tags", json!(sensitive)),
+        ("tags", json!([["env", "prod"]])),
         ("template", json!(42)),
+        ("template", json!({"id": false})),
         ("idempotency_key", json!(false)),
+        ("scheduled_at", json!(null)),
+        ("scheduled_at", json!(12345)),
     ];
 
     for (key, bad_value) in batch_cases {

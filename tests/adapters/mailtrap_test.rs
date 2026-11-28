@@ -701,3 +701,44 @@ async fn deliver_percent_encodes_sandbox_inbox_id_and_trims_trailing_slash() {
     let result = mailer.deliver(&valid_email()).await;
     assert!(result.is_ok(), "expected Ok, got: {result:?}");
 }
+
+#[tokio::test]
+async fn deliver_many_preflights_all_emails_and_sandbox_id_before_sending_any_http() {
+    use missive::{MailError, PreparedEmail};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let mailer = MailtrapMailer::new("test-api-key").base_url(server.uri());
+    let valid = valid_email();
+    let invalid = valid_email().provider_option("category", json!(123));
+
+    let err = mailer
+        .deliver_many(&[valid.clone(), invalid.clone()])
+        .await
+        .expect_err("malformed email 2 must fail before sending email 1");
+    assert!(matches!(err, MailError::BuildError(_)));
+
+    let prepared = vec![
+        PreparedEmail::new(valid.clone()).unwrap(),
+        PreparedEmail::new(invalid).unwrap(),
+    ];
+    let err_prepared = mailer
+        .deliver_many_prepared(&prepared)
+        .await
+        .expect_err("deliver_many_prepared must preflight email 2 before sending email 1");
+    assert!(matches!(err_prepared, MailError::BuildError(_)));
+
+    let bad_inbox_mailer = MailtrapMailer::new("test-api-key")
+        .base_url(server.uri())
+        .sandbox_inbox_id("../evil");
+    let err_inbox = bad_inbox_mailer
+        .deliver_many_prepared(&[PreparedEmail::new(valid).unwrap()])
+        .await
+        .expect_err("invalid sandbox_inbox_id must fail batch preflight before HTTP");
+    assert!(matches!(err_inbox, MailError::Configuration(_)));
+}

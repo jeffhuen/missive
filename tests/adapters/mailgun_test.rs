@@ -481,8 +481,13 @@ async fn deliver_rejects_mistyped_provider_options_before_http() {
         ("custom_vars", json!(sensitive)),
         ("custom_vars", json!(null)),
         ("recipient_vars", json!(["bad"])),
+        ("recipient_vars", json!({"user@example.com": false})),
+        ("recipient_vars", json!({"user@example.com": null})),
         ("recipient_vars", json!(null)),
         ("sending_options", json!(sensitive)),
+        ("sending_options", json!({"dkim": null})),
+        ("sending_options", json!({"dkim": {"nested": true}})),
+        ("sending_options", json!({"dkim": ["yes"]})),
         ("sending_options", json!(null)),
         ("tags", json!(sensitive)),
         ("tags", json!(["ok", 42])),
@@ -490,6 +495,8 @@ async fn deliver_rejects_mistyped_provider_options_before_http() {
         ("template_name", json!(123)),
         ("template_name", json!(null)),
         ("template_options", json!(sensitive)),
+        ("template_options", json!({"version": {"nested": 1}})),
+        ("template_options", json!({"variables": false})),
         ("template_options", json!(null)),
     ];
 
@@ -553,4 +560,44 @@ async fn deliver_percent_encodes_domain_segment_and_trims_trailing_slash() {
 
     let result = mailer.deliver(&valid_email()).await;
     assert!(result.is_ok(), "expected Ok, got: {result:?}");
+}
+
+#[tokio::test]
+async fn deliver_many_preflights_all_emails_and_domain_before_sending_any_http() {
+    use missive::{MailError, PreparedEmail};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let mailer = MailgunMailer::new("fake-api-key", "avengers.com").base_url(server.uri());
+    let valid = valid_email();
+    let invalid =
+        valid_email().provider_option("recipient_vars", json!({"user@example.com": false}));
+
+    let err = mailer
+        .deliver_many(&[valid.clone(), invalid.clone()])
+        .await
+        .expect_err("malformed email 2 must fail before sending email 1");
+    assert!(matches!(err, MailError::BuildError(_)));
+
+    let prepared = vec![
+        PreparedEmail::new(valid.clone()).unwrap(),
+        PreparedEmail::new(invalid).unwrap(),
+    ];
+    let err_prepared = mailer
+        .deliver_many_prepared(&prepared)
+        .await
+        .expect_err("deliver_many_prepared must preflight email 2 before sending email 1");
+    assert!(matches!(err_prepared, MailError::BuildError(_)));
+
+    let bad_domain_mailer = MailgunMailer::new("fake-api-key", "../evil").base_url(server.uri());
+    let err_domain = bad_domain_mailer
+        .deliver_many_prepared(&[PreparedEmail::new(valid).unwrap()])
+        .await
+        .expect_err("invalid domain must fail batch preflight before HTTP");
+    assert!(matches!(err_domain, MailError::Configuration(_)));
 }

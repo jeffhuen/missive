@@ -1276,6 +1276,15 @@ async fn deliver_and_batch_reject_mistyped_provider_options_before_http() {
         ("amp_body", json!(null)),
         ("merge_data", json!(sensitive)),
         ("merge_data", json!(["bad"])),
+        ("merge_data", json!({"PerMessage": [false]})),
+        ("merge_data", json!({"PerMessage": [[false]]})),
+        (
+            "merge_data",
+            json!({"PerMessage": [[{"Field": "k", "Value": 123}]]}),
+        ),
+        ("merge_data", json!({"Global": [false]})),
+        ("merge_data", json!({"Global": false})),
+        ("merge_data", json!({"UnknownKey": {}})),
         ("merge_data", json!(null)),
     ];
 
@@ -1420,4 +1429,29 @@ async fn deliver_many_deduplicates_recipients_and_omits_empty_cc_bcc() {
 
     let results = mailer.deliver_many(&[email1, email2]).await.unwrap();
     assert_eq!(results.len(), 2);
+}
+
+#[tokio::test]
+async fn deliver_with_api_v1_merge_data_field_value_arrays_returns_ok() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+
+    let email = valid_email().provider_option(
+        "merge_data",
+        json!({
+            "PerMessage": [[{"Field": "name", "Value": "Tony"}]],
+            "Global": [{"Field": "company", "Value": "Stark"}]
+        }),
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .and(body_string_contains("\"Field\":\"name\""))
+        .and(body_string_contains("\"Field\":\"company\""))
+        .respond_with(success_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    mailer.deliver(&email).await.unwrap();
 }

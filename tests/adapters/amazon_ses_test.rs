@@ -614,6 +614,7 @@ async fn deliver_rejects_mistyped_provider_options_before_http() {
         ("configuration_set_name", json!(null)),
         ("tags", json!(sensitive)),
         ("tags", json!(null)),
+        ("tags", json!([["env", "prod"]])),
         ("tags", json!([{"name": sensitive}])),
         ("tags", json!([{"name": "env", "value": 123}])),
         ("security_token", json!(456)),
@@ -634,4 +635,38 @@ async fn deliver_rejects_mistyped_provider_options_before_http() {
         assert!(!err.to_string().contains(sensitive));
         assert!(!format!("{err:?}").contains(sensitive));
     }
+}
+
+#[tokio::test]
+async fn deliver_many_preflights_all_emails_before_sending_any_http() {
+    use missive::{MailError, PreparedEmail};
+
+    let server = MockServer::start().await;
+    let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = valid_email();
+    let invalid = valid_email().provider_option("tags", json!([["env", "prod"]]));
+
+    let err = mailer
+        .deliver_many(&[valid.clone(), invalid.clone()])
+        .await
+        .expect_err("malformed email 2 must fail before sending email 1");
+    assert!(matches!(err, MailError::BuildError(_)));
+
+    let prepared = vec![
+        PreparedEmail::new(valid).unwrap(),
+        PreparedEmail::new(invalid).unwrap(),
+    ];
+    let err_prepared = mailer
+        .deliver_many_prepared(&prepared)
+        .await
+        .expect_err("deliver_many_prepared must preflight email 2 before sending email 1");
+    assert!(matches!(err_prepared, MailError::BuildError(_)));
 }

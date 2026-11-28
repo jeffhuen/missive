@@ -435,8 +435,8 @@ async fn deliver_with_custom_args_returns_ok() {
         .provider_option(
             "custom_args",
             json!({
-                "my_var": {"my_message_id": 123},
-                "my_other_var": {"my_other_id": 1}
+                "campaign_id": "123",
+                "environment": "production"
             }),
         );
 
@@ -447,8 +447,8 @@ async fn deliver_with_custom_args_returns_ok() {
             "personalizations": [{
                 "to": [{"email": "steve.rogers@example.com"}],
                 "custom_args": {
-                    "my_var": {"my_message_id": 123},
-                    "my_other_var": {"my_other_id": 1}
+                    "campaign_id": "123",
+                    "environment": "production"
                 }
             }],
             "content": [{"type": "text/plain", "value": "Hello"}],
@@ -1072,10 +1072,20 @@ async fn deliver_rejects_mistyped_provider_options_before_http() {
         ("categories", json!(["ok", 42])),
         ("categories", json!(null)),
         ("asm", json!(sensitive)),
+        ("asm", json!({"group_id": 1, "groups_to_display": [false]})),
+        ("asm", json!({"group_id": "1"})),
+        ("asm", json!({})),
         ("asm", json!(null)),
         ("mail_settings", json!(sensitive)),
+        ("mail_settings", json!({"sandbox_mode": true})),
+        ("mail_settings", json!({"sandbox_mode": {"enable": "yes"}})),
         ("mail_settings", json!(null)),
         ("tracking_settings", json!(["bad"])),
+        ("tracking_settings", json!({"click_tracking": false})),
+        (
+            "tracking_settings",
+            json!({"click_tracking": {"enable": "no"}}),
+        ),
         ("tracking_settings", json!(null)),
         ("send_at", json!(sensitive)),
         ("send_at", json!(12.5)),
@@ -1087,9 +1097,22 @@ async fn deliver_rejects_mistyped_provider_options_before_http() {
         ("dynamic_template_data", json!(sensitive)),
         ("dynamic_template_data", json!(null)),
         ("custom_args", json!(["bad"])),
+        ("custom_args", json!({"k": 123})),
+        ("custom_args", json!({"k": {"nested": 1}})),
         ("custom_args", json!(null)),
         ("substitutions", json!(123)),
+        ("substitutions", json!({"-name-": false})),
         ("substitutions", json!(null)),
+        ("personalizations", json!(null)),
+        (
+            "personalizations",
+            json!([{"to": [{"email": "user@example.com"}], "dynamic_template_data": 42}]),
+        ),
+        (
+            "personalizations",
+            json!([{"to": [{"email": "user@example.com"}], "dynamic_template_data": null}]),
+        ),
+        ("personalizations", json!([{"to": [{"email": 123}]}])),
     ];
 
     for (key, bad_value) in cases {
@@ -1124,4 +1147,54 @@ async fn deliver_rejects_mistyped_provider_options_before_http() {
     assert!(matches!(err, MailError::BuildError(_)));
     assert!(err.to_string().contains("dynamic_template_data"));
     assert!(!err.to_string().contains(sensitive));
+}
+
+#[tokio::test]
+async fn deliver_many_preflights_all_emails_before_sending_any_http() {
+    use missive::{MailError, PreparedEmail};
+
+    let server = MockServer::start().await;
+    let mailer = SendGridMailer::new("SG.test-api-key").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/mail/send"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let valid = valid_email();
+    let invalid_asm =
+        valid_email().provider_option("asm", json!({"group_id": 1, "groups_to_display": [false]}));
+
+    let err = mailer
+        .deliver_many(&[valid.clone(), invalid_asm.clone()])
+        .await
+        .expect_err("malformed email 2 must fail before sending email 1");
+    assert!(matches!(err, MailError::BuildError(_)));
+
+    let prepared_asm = vec![
+        PreparedEmail::new(valid.clone()).unwrap(),
+        PreparedEmail::new(invalid_asm).unwrap(),
+    ];
+    let err_prepared = mailer
+        .deliver_many_prepared(&prepared_asm)
+        .await
+        .expect_err("deliver_many_prepared must preflight email 2 before sending email 1");
+    assert!(matches!(err_prepared, MailError::BuildError(_)));
+
+    // Generic PreparedEmail bypassing SendGridMailer::prepare_email with bad personalizations
+    let invalid_pers = valid_email().provider_option(
+        "personalizations",
+        json!([{"to": [{"email": "user@example.com"}], "dynamic_template_data": 42}]),
+    );
+    let prepared_pers = vec![
+        PreparedEmail::new(valid).unwrap(),
+        PreparedEmail::new(invalid_pers).unwrap(),
+    ];
+    let err_pers = mailer
+        .deliver_many_prepared(&prepared_pers)
+        .await
+        .expect_err("direct PreparedEmail with invalid personalizations must fail preflight");
+    assert!(matches!(err_pers, MailError::BuildError(_)));
 }

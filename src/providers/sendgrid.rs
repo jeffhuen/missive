@@ -127,14 +127,10 @@ impl SendGridMailer {
         // was passed directly to deliver_prepared.
         let personalizations =
             if let Some(cached) = email.provider_state::<Vec<SendGridPersonalization>>() {
-                let _ = super::option_object(email, "dynamic_template_data")?;
-                let _ = super::option_object(email, "custom_args")?;
-                let _ = super::option_object(email, "substitutions")?;
+                let _ = parse_sendgrid_personalization_options(email)?;
                 Cow::Borrowed(cached.as_slice())
             } else if let Some(custom) = email.provider_options.get("personalizations") {
-                let _ = super::option_object(email, "dynamic_template_data")?;
-                let _ = super::option_object(email, "custom_args")?;
-                let _ = super::option_object(email, "substitutions")?;
+                let _ = parse_sendgrid_personalization_options(email)?;
                 Cow::Owned(parse_personalizations(custom)?)
             } else {
                 if email.to.is_empty() {
@@ -229,21 +225,24 @@ impl SendGridMailer {
         }
 
         // Provider-specific body options
-        request.template_id = super::option_str(email, "template_id")?.map(str::to_owned);
-        request.categories = super::option_string_list(email, "categories")?;
-        request.asm = super::option_object(email, "asm")?.cloned();
-        request.mail_settings = super::option_object(email, "mail_settings")?.cloned();
-        request.tracking_settings = super::option_object(email, "tracking_settings")?.cloned();
-        request.send_at = super::option_i64(email, "send_at")?;
-        request.batch_id = super::option_str(email, "batch_id")?.map(str::to_owned);
-        request.ip_pool_name = super::option_str(email, "ip_pool_name")?.map(str::to_owned);
+        let body_options = parse_sendgrid_body_options(email)?;
+        request.template_id = body_options.template_id;
+        request.categories = body_options.categories;
+        request.asm = body_options.asm;
+        request.mail_settings = body_options.mail_settings;
+        request.tracking_settings = body_options.tracking_settings;
+        request.send_at = body_options.send_at;
+        request.batch_id = body_options.batch_id;
+        request.ip_pool_name = body_options.ip_pool_name;
 
         Ok(request)
     }
 
     fn build_personalization(&self, email: &Email) -> Result<SendGridPersonalization, MailError> {
         let recipients = email.deduplicated_recipients();
-        let mut personalization = SendGridPersonalization {
+        let options = parse_sendgrid_personalization_options(email)?;
+
+        Ok(SendGridPersonalization {
             to: recipients
                 .to
                 .into_iter()
@@ -274,25 +273,11 @@ impl SendGridMailer {
             from: None,
             subject: None,
             headers: None,
-            dynamic_template_data: None,
-            custom_args: None,
-            substitutions: None,
+            dynamic_template_data: options.dynamic_template_data,
+            custom_args: options.custom_args,
+            substitutions: options.substitutions,
             send_at: None,
-        };
-
-        // Personalization-level provider options
-        personalization.dynamic_template_data =
-            super::option_object(email, "dynamic_template_data")?
-                .cloned()
-                .map(Value::Object);
-        personalization.custom_args = super::option_object(email, "custom_args")?
-            .cloned()
-            .map(Value::Object);
-        personalization.substitutions = super::option_object(email, "substitutions")?
-            .cloned()
-            .map(Value::Object);
-
-        Ok(personalization)
+        })
     }
 
     fn compress_body(&self, body: &[u8]) -> Result<Vec<u8>, MailError> {
@@ -306,6 +291,216 @@ impl SendGridMailer {
     }
 }
 
+struct SendGridBodyOptions {
+    template_id: Option<String>,
+    categories: Option<Vec<String>>,
+    asm: Option<SendGridAsm>,
+    mail_settings: Option<serde_json::Map<String, Value>>,
+    tracking_settings: Option<serde_json::Map<String, Value>>,
+    send_at: Option<i64>,
+    batch_id: Option<String>,
+    ip_pool_name: Option<String>,
+}
+
+struct SendGridPersonalizationOptions {
+    dynamic_template_data: Option<serde_json::Map<String, Value>>,
+    custom_args: Option<HashMap<String, String>>,
+    substitutions: Option<HashMap<String, String>>,
+}
+
+fn parse_string_map_value(
+    value: &Value,
+    option_key: &str,
+) -> Result<HashMap<String, String>, MailError> {
+    let Value::Object(map) = value else {
+        return Err(super::invalid_provider_option(
+            option_key,
+            "JSON object with string values",
+        ));
+    };
+    let mut out = HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        let Value::String(s) = v else {
+            return Err(super::invalid_provider_option(
+                option_key,
+                "JSON object with string values",
+            ));
+        };
+        out.insert(k.clone(), s.clone());
+    }
+    Ok(out)
+}
+
+fn option_string_map(
+    email: &Email,
+    key: &str,
+) -> Result<Option<HashMap<String, String>>, MailError> {
+    match email.provider_options.get(key) {
+        None => Ok(None),
+        Some(value) => parse_string_map_value(value, key).map(Some),
+    }
+}
+
+fn parse_asm(email: &Email) -> Result<Option<SendGridAsm>, MailError> {
+    const EXPECTED: &str =
+        "JSON object with integer `group_id` and optional integer array `groups_to_display`";
+    let Some(map) = super::option_object(email, "asm")? else {
+        return Ok(None);
+    };
+    let Some(group_id) = map.get("group_id").and_then(Value::as_i64) else {
+        return Err(super::invalid_provider_option("asm", EXPECTED));
+    };
+    let groups_to_display = match map.get("groups_to_display") {
+        None => None,
+        Some(Value::Array(items)) => {
+            let mut groups = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(id) = item.as_i64() else {
+                    return Err(super::invalid_provider_option("asm", EXPECTED));
+                };
+                groups.push(id);
+            }
+            Some(groups)
+        }
+        Some(_) => return Err(super::invalid_provider_option("asm", EXPECTED)),
+    };
+    if map
+        .keys()
+        .any(|k| k != "group_id" && k != "groups_to_display")
+    {
+        return Err(super::invalid_provider_option("asm", EXPECTED));
+    }
+    Ok(Some(SendGridAsm {
+        group_id,
+        groups_to_display,
+    }))
+}
+
+fn validate_settings_object(
+    email: &Email,
+    key: &str,
+    validate_entry: impl Fn(&str, &serde_json::Map<String, Value>) -> bool,
+) -> Result<Option<serde_json::Map<String, Value>>, MailError> {
+    const EXPECTED: &str = "JSON object of valid setting objects";
+    let Some(map) = super::option_object(email, key)? else {
+        return Ok(None);
+    };
+    for (setting_name, setting_value) in map {
+        let Value::Object(entry) = setting_value else {
+            return Err(super::invalid_provider_option(key, EXPECTED));
+        };
+        if !validate_entry(setting_name, entry) {
+            return Err(super::invalid_provider_option(key, EXPECTED));
+        }
+    }
+    Ok(Some(map.clone()))
+}
+
+fn validate_mail_setting_entry(name: &str, entry: &serde_json::Map<String, Value>) -> bool {
+    match name {
+        "bcc" => entry.iter().all(|(k, v)| match k.as_str() {
+            "enable" => v.is_boolean(),
+            "email" => v.is_string(),
+            _ => false,
+        }),
+        "bypass_list_management"
+        | "bypass_spam_management"
+        | "bypass_bounce_management"
+        | "bypass_unsubscribe_management"
+        | "sandbox_mode" => entry.iter().all(|(k, v)| k == "enable" && v.is_boolean()),
+        "footer" => entry.iter().all(|(k, v)| match k.as_str() {
+            "enable" => v.is_boolean(),
+            "text" | "html" => v.is_string(),
+            _ => false,
+        }),
+        "spam_check" => entry.iter().all(|(k, v)| match k.as_str() {
+            "enable" => v.is_boolean(),
+            "threshold" => v.as_i64().is_some(),
+            "post_to_url" => v.is_string(),
+            _ => false,
+        }),
+        _ => entry.get("enable").is_none_or(Value::is_boolean),
+    }
+}
+
+fn validate_tracking_setting_entry(name: &str, entry: &serde_json::Map<String, Value>) -> bool {
+    match name {
+        "click_tracking" => entry
+            .iter()
+            .all(|(k, v)| matches!(k.as_str(), "enable" | "enable_text") && v.is_boolean()),
+        "open_tracking" => entry.iter().all(|(k, v)| match k.as_str() {
+            "enable" => v.is_boolean(),
+            "substitution_tag" => v.is_string(),
+            _ => false,
+        }),
+        "subscription_tracking" => entry.iter().all(|(k, v)| match k.as_str() {
+            "enable" => v.is_boolean(),
+            "text" | "html" | "substitution_tag" => v.is_string(),
+            _ => false,
+        }),
+        "ganalytics" => entry.iter().all(|(k, v)| match k.as_str() {
+            "enable" => v.is_boolean(),
+            "utm_source" | "utm_medium" | "utm_term" | "utm_content" | "utm_campaign" => {
+                v.is_string()
+            }
+            _ => false,
+        }),
+        _ => entry.get("enable").is_none_or(Value::is_boolean),
+    }
+}
+
+fn parse_sendgrid_body_options(email: &Email) -> Result<SendGridBodyOptions, MailError> {
+    Ok(SendGridBodyOptions {
+        template_id: super::option_str(email, "template_id")?.map(str::to_owned),
+        categories: super::option_string_list(email, "categories")?,
+        asm: parse_asm(email)?,
+        mail_settings: validate_settings_object(
+            email,
+            "mail_settings",
+            validate_mail_setting_entry,
+        )?,
+        tracking_settings: validate_settings_object(
+            email,
+            "tracking_settings",
+            validate_tracking_setting_entry,
+        )?,
+        send_at: super::option_i64(email, "send_at")?,
+        batch_id: super::option_str(email, "batch_id")?.map(str::to_owned),
+        ip_pool_name: super::option_str(email, "ip_pool_name")?.map(str::to_owned),
+    })
+}
+
+fn parse_sendgrid_personalization_options(
+    email: &Email,
+) -> Result<SendGridPersonalizationOptions, MailError> {
+    Ok(SendGridPersonalizationOptions {
+        dynamic_template_data: super::option_object(email, "dynamic_template_data")?.cloned(),
+        custom_args: option_string_map(email, "custom_args")?,
+        substitutions: option_string_map(email, "substitutions")?,
+    })
+}
+
+fn validate_sendgrid_email(email: &PreparedEmail) -> Result<(), MailError> {
+    if email.from.is_none() {
+        return Err(MailError::MissingField("from"));
+    }
+
+    if email
+        .provider_state::<Vec<SendGridPersonalization>>()
+        .is_none()
+    {
+        if let Some(custom) = email.provider_options.get("personalizations") {
+            let _ = parse_personalizations(custom)?;
+        } else if email.to.is_empty() {
+            return Err(MailError::MissingField("to"));
+        }
+    }
+
+    let _ = parse_sendgrid_personalization_options(email)?;
+    let _ = parse_sendgrid_body_options(email)?;
+    Ok(())
+}
+
 fn sendgrid_address(addr: &Address) -> Result<SendGridAddress, MailError> {
     Ok(SendGridAddress {
         email: addr.to_ascii()?,
@@ -313,56 +508,151 @@ fn sendgrid_address(addr: &Address) -> Result<SendGridAddress, MailError> {
     })
 }
 
-fn parse_personalizations(custom: &Value) -> Result<Vec<SendGridPersonalization>, MailError> {
-    let mut personalizations = Vec::<SendGridPersonalization>::deserialize(custom).map_err(|_| {
-        MailError::provider(
-            "sendgrid",
-            "Invalid personalizations: expected a JSON array of personalization objects with valid fields",
-        )
-    })?;
+fn parse_sendgrid_address_value(value: &Value) -> Result<SendGridAddress, MailError> {
+    const EXPECTED: &str = "array of personalization objects with valid address objects";
+    let Value::Object(map) = value else {
+        return Err(super::invalid_provider_option("personalizations", EXPECTED));
+    };
+    if map.keys().any(|k| k != "email" && k != "name") {
+        return Err(super::invalid_provider_option("personalizations", EXPECTED));
+    }
+    let Some(Value::String(raw_email)) = map.get("email") else {
+        return Err(super::invalid_provider_option("personalizations", EXPECTED));
+    };
+    let name = match map.get("name") {
+        None => None,
+        Some(Value::String(raw_name)) => {
+            validate_header_component("display name", raw_name)?;
+            Some(raw_name.clone())
+        }
+        Some(_) => return Err(super::invalid_provider_option("personalizations", EXPECTED)),
+    };
+    let email = normalize_email_to_ascii(raw_email)?.into_owned();
+    Ok(SendGridAddress { email, name })
+}
 
-    if personalizations.is_empty() || personalizations.iter().any(|p| p.to.is_empty()) {
+fn parse_sendgrid_address_array(value: &Value) -> Result<Vec<SendGridAddress>, MailError> {
+    const EXPECTED: &str = "array of personalization objects with valid address arrays";
+    let Value::Array(items) = value else {
+        return Err(super::invalid_provider_option("personalizations", EXPECTED));
+    };
+    items.iter().map(parse_sendgrid_address_value).collect()
+}
+
+fn parse_personalizations(custom: &Value) -> Result<Vec<SendGridPersonalization>, MailError> {
+    const EXPECTED: &str = "non-empty JSON array of valid personalization objects";
+    let Value::Array(items) = custom else {
+        return Err(super::invalid_provider_option("personalizations", EXPECTED));
+    };
+
+    if items.is_empty() {
         return Err(MailError::MissingField("to"));
     }
 
-    for personalization in &mut personalizations {
-        for addr in &mut personalization.to {
-            validate_sendgrid_address(addr)?;
-        }
-        if let Some(cc) = &mut personalization.cc {
-            for addr in cc {
-                validate_sendgrid_address(addr)?;
+    let mut personalizations = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(map) = item else {
+            return Err(super::invalid_provider_option("personalizations", EXPECTED));
+        };
+
+        for key in map.keys() {
+            if !matches!(
+                key.as_str(),
+                "to" | "cc"
+                    | "bcc"
+                    | "from"
+                    | "subject"
+                    | "headers"
+                    | "dynamic_template_data"
+                    | "custom_args"
+                    | "substitutions"
+                    | "send_at"
+            ) {
+                return Err(super::invalid_provider_option("personalizations", EXPECTED));
             }
         }
-        if let Some(bcc) = &mut personalization.bcc {
-            for addr in bcc {
-                validate_sendgrid_address(addr)?;
+
+        let Some(to_value) = map.get("to") else {
+            return Err(super::invalid_provider_option("personalizations", EXPECTED));
+        };
+        let to = parse_sendgrid_address_array(to_value)?;
+        if to.is_empty() {
+            return Err(MailError::MissingField("to"));
+        }
+
+        let cc = map
+            .get("cc")
+            .map(parse_sendgrid_address_array)
+            .transpose()?;
+        let bcc = map
+            .get("bcc")
+            .map(parse_sendgrid_address_array)
+            .transpose()?;
+        let from = map
+            .get("from")
+            .map(parse_sendgrid_address_value)
+            .transpose()?;
+
+        let subject = match map.get("subject") {
+            None => None,
+            Some(Value::String(s)) => {
+                validate_header_component("subject", s)?;
+                Some(s.clone())
             }
-        }
-        if let Some(from) = &mut personalization.from {
-            validate_sendgrid_address(from)?;
-        }
-        if let Some(subject) = &personalization.subject {
-            validate_header_component("subject", subject)?;
-        }
-        if let Some(headers) = &personalization.headers {
-            for (name, value) in headers {
-                validate_header_name(name)?;
-                validate_header_component("header value", value)?;
+            Some(_) => return Err(super::invalid_provider_option("personalizations", EXPECTED)),
+        };
+
+        let headers = match map.get("headers") {
+            None => None,
+            Some(val) => {
+                let parsed = parse_string_map_value(val, "personalizations")?;
+                for (name, value) in &parsed {
+                    validate_header_name(name)?;
+                    validate_header_component("header value", value)?;
+                }
+                Some(parsed)
             }
-        }
+        };
+
+        let dynamic_template_data = match map.get("dynamic_template_data") {
+            None => None,
+            Some(Value::Object(obj)) => Some(obj.clone()),
+            Some(_) => return Err(super::invalid_provider_option("personalizations", EXPECTED)),
+        };
+
+        let custom_args = map
+            .get("custom_args")
+            .map(|val| parse_string_map_value(val, "personalizations"))
+            .transpose()?;
+
+        let substitutions = map
+            .get("substitutions")
+            .map(|val| parse_string_map_value(val, "personalizations"))
+            .transpose()?;
+
+        let send_at = match map.get("send_at") {
+            None => None,
+            Some(val) => Some(
+                val.as_i64()
+                    .ok_or_else(|| super::invalid_provider_option("personalizations", EXPECTED))?,
+            ),
+        };
+
+        personalizations.push(SendGridPersonalization {
+            to,
+            cc,
+            bcc,
+            from,
+            subject,
+            headers,
+            dynamic_template_data,
+            custom_args,
+            substitutions,
+            send_at,
+        });
     }
 
     Ok(personalizations)
-}
-
-fn validate_sendgrid_address(addr: &mut SendGridAddress) -> Result<(), MailError> {
-    if let Some(name) = &addr.name {
-        validate_header_component("display name", name)?;
-    }
-
-    addr.email = normalize_email_to_ascii(&addr.email)?.into_owned();
-    Ok(())
 }
 
 #[cfg_attr(
@@ -390,6 +680,14 @@ impl Mailer for SendGridMailer {
         } else {
             PreparedEmail::with_default_from(email, default_from)
         }
+    }
+
+    fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+        PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+        for email in emails {
+            validate_sendgrid_email(email)?;
+        }
+        Ok(())
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
@@ -461,7 +759,7 @@ struct SendGridRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     categories: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    asm: Option<serde_json::Map<String, Value>>,
+    asm: Option<SendGridAsm>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mail_settings: Option<serde_json::Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -474,7 +772,14 @@ struct SendGridRequest<'a> {
     ip_pool_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
+struct SendGridAsm {
+    group_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    groups_to_display: Option<Vec<i64>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct SendGridPersonalization {
     to: Vec<SendGridAddress>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -488,16 +793,16 @@ struct SendGridPersonalization {
     #[serde(skip_serializing_if = "Option::is_none")]
     headers: Option<HashMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    dynamic_template_data: Option<Value>,
+    dynamic_template_data: Option<serde_json::Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    custom_args: Option<Value>,
+    custom_args: Option<HashMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    substitutions: Option<Value>,
+    substitutions: Option<HashMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     send_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 struct SendGridAddress {
     email: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -783,21 +1088,27 @@ mod tests {
         let mailer = SendGridMailer::new("SG.test");
 
         for malformed in [
+            json!(null),
             json!([{"to": "secret.victim@example.com"}]),
             json!({"to": "secret.victim@example.com"}),
             json!("secret.victim@example.com"),
+            json!([{"to": [{"email": "good@example.com"}], "dynamic_template_data": 42}]),
+            json!([{"to": [{"email": "good@example.com"}], "dynamic_template_data": null}]),
+            json!([{"to": [{"email": "good@example.com", "name": null}]}]),
+            json!([{"to": [{"email": 123}]}]),
+            json!([{"to": [{"email": "good@example.com"}], "cc": null}]),
+            json!([{"to": [{"email": "good@example.com"}], "custom_args": {"k": 123}}]),
+            json!([{"to": [{"email": "good@example.com"}], "substitutions": {"k": false}}]),
+            json!([{"to": [{"email": "good@example.com"}], "send_at": "123"}]),
         ] {
             let email = Email::new()
                 .from("sender@example.com")
-                .provider_option("personalizations", malformed);
+                .provider_option("personalizations", malformed.clone());
             let err = mailer.prepare_email(email, None).unwrap_err();
-            assert!(matches!(
-                err,
-                MailError::ProviderError {
-                    provider: "sendgrid",
-                    ..
-                }
-            ));
+            assert!(
+                matches!(err, MailError::BuildError(_)),
+                "expected BuildError for {malformed:?}, got {err:?}"
+            );
             let display = err.to_string();
             let debug = format!("{err:?}");
             assert!(
@@ -807,6 +1118,30 @@ mod tests {
             assert!(
                 !debug.contains("secret.victim"),
                 "Debug leaked raw PII: {debug}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_request_rejects_malformed_personalizations_from_generic_prepared_email() {
+        let mailer = SendGridMailer::new("SG.test");
+        for malformed in [
+            json!(null),
+            json!([{"to": [{"email": "good@example.com"}], "dynamic_template_data": 42}]),
+            json!([{"to": [{"email": 123}]}]),
+        ] {
+            let generic = PreparedEmail::new(
+                Email::new()
+                    .from("sender@example.com")
+                    .to("top@example.com")
+                    .subject("Hello")
+                    .provider_option("personalizations", malformed.clone()),
+            )
+            .unwrap();
+            let err = mailer.build_request(&generic).await.unwrap_err();
+            assert!(
+                matches!(err, MailError::BuildError(_)),
+                "expected BuildError on direct path for {malformed:?}, got {err:?}"
             );
         }
     }

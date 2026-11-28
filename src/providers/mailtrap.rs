@@ -219,12 +219,36 @@ impl MailtrapMailer {
     }
 }
 
+fn validate_mailtrap_email(email: &Email) -> Result<(), MailError> {
+    if email.from.is_none() {
+        return Err(MailError::MissingField("from"));
+    }
+    if email.to.is_empty() {
+        return Err(MailError::MissingField("to"));
+    }
+    let _ = super::option_str(email, "category")?;
+    let _ = super::option_object(email, "custom_variables")?;
+    Ok(())
+}
+
 #[cfg_attr(
     all(target_family = "wasm", target_os = "unknown"),
     async_trait(?Send)
 )]
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for MailtrapMailer {
+    fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+        PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+        if emails.is_empty() {
+            return Ok(());
+        }
+        let _ = self.prepare_url()?;
+        for email in emails {
+            validate_mailtrap_email(email)?;
+        }
+        Ok(())
+    }
+
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
         let url = self.prepare_url()?;

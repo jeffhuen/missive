@@ -422,16 +422,32 @@ fn option_string_list(
 }
 
 #[cfg(any(feature = "amazon_ses", feature = "resend", test))]
-fn option_deser<T: serde::de::DeserializeOwned>(
+fn option_name_value_list(
     email: &crate::Email,
     key: &str,
-    expected: &str,
-) -> Result<Option<T>, crate::MailError> {
+) -> Result<Option<Vec<(String, String)>>, crate::MailError> {
+    const EXPECTED: &str = "array of {name, value} objects";
     match email.provider_options.get(key) {
         None => Ok(None),
-        Some(value) => T::deserialize(value)
-            .map(Some)
-            .map_err(|_| invalid_provider_option(key, expected)),
+        Some(serde_json::Value::Array(items)) => {
+            let mut pairs = Vec::with_capacity(items.len());
+            for item in items {
+                let serde_json::Value::Object(map) = item else {
+                    return Err(invalid_provider_option(key, EXPECTED));
+                };
+                if map.len() != 2 {
+                    return Err(invalid_provider_option(key, EXPECTED));
+                }
+                let (Some(serde_json::Value::String(name)), Some(serde_json::Value::String(value))) =
+                    (map.get("name"), map.get("value"))
+                else {
+                    return Err(invalid_provider_option(key, EXPECTED));
+                };
+                pairs.push((name.clone(), value.clone()));
+            }
+            Ok(Some(pairs))
+        }
+        Some(_) => Err(invalid_provider_option(key, EXPECTED)),
     }
 }
 
@@ -784,20 +800,13 @@ mod tests {
 
 #[cfg(test)]
 mod option_and_path_tests {
-    use serde::Deserialize;
     use serde_json::json;
 
     use super::{
-        encode_url_path_segment, option_bool, option_deser, option_i64, option_object, option_str,
-        option_string_list,
+        encode_url_path_segment, option_bool, option_i64, option_name_value_list, option_object,
+        option_str, option_string_list,
     };
     use crate::{Email, MailError};
-
-    #[derive(Debug, PartialEq, Eq, Deserialize)]
-    struct TestTag {
-        name: String,
-        value: String,
-    }
 
     #[test]
     fn option_helpers_extract_valid_values_and_return_none_when_absent() {
@@ -807,10 +816,7 @@ mod option_and_path_tests {
         assert_eq!(option_i64(&empty, "k").unwrap(), None);
         assert_eq!(option_object(&empty, "k").unwrap(), None);
         assert_eq!(option_string_list(&empty, "k").unwrap(), None);
-        assert_eq!(
-            option_deser::<Vec<TestTag>>(&empty, "k", "array of tags").unwrap(),
-            None
-        );
+        assert_eq!(option_name_value_list(&empty, "k").unwrap(), None);
 
         let email = Email::new()
             .provider_option("str", "hello")
@@ -834,11 +840,8 @@ mod option_and_path_tests {
             Some(vec!["one".to_string(), "two".to_string()])
         );
         assert_eq!(
-            option_deser::<Vec<TestTag>>(&email, "tags", "array of tags").unwrap(),
-            Some(vec![TestTag {
-                name: "env".to_string(),
-                value: "prod".to_string(),
-            }])
+            option_name_value_list(&email, "tags").unwrap(),
+            Some(vec![("env".to_string(), "prod".to_string())])
         );
     }
 
@@ -901,16 +904,13 @@ mod option_and_path_tests {
         for bad in [
             json!(null),
             json!(sensitive),
+            json!([[sensitive, "prod"]]),
             json!([{"name": sensitive}]),
             json!([{"name": sensitive, "value": 123}]),
+            json!([{"name": sensitive, "value": "prod", "extra": true}]),
         ] {
             let email = Email::new().provider_option("structured", bad);
-            let err = option_deser::<Vec<TestTag>>(
-                &email,
-                "structured",
-                "array of {name, value} objects",
-            )
-            .unwrap_err();
+            let err = option_name_value_list(&email, "structured").unwrap_err();
             assert!(matches!(err, MailError::BuildError(_)));
             assert!(err.to_string().contains("`structured`"));
             assert!(!err.to_string().contains(sensitive));

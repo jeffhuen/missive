@@ -1101,3 +1101,56 @@ async fn deliver_many_allows_matching_or_omitted_global_fields_on_subsequent_ema
         .unwrap();
     assert_eq!(results.len(), 3);
 }
+
+#[tokio::test]
+async fn deliver_many_allows_identical_effective_wire_senders() {
+    let server = MockServer::start().await;
+    let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());
+
+    // IDN vs Punycode sender resolves to identical ASCII wire sender
+    let idn_email1 = Email::new()
+        .from("tony@例え.jp")
+        .to("steve.rogers@example.com")
+        .subject("IDN 1")
+        .text_body("Hello 1");
+    let idn_email2 = Email::new()
+        .from("tony@xn--r8jz45g.jp")
+        .to("natasha.romanova@example.com")
+        .subject("IDN 2")
+        .text_body("Hello 2");
+
+    // Same sender_id omits display name on the wire, so differing display names match
+    let sender_id_email1 = Email::new()
+        .from(("Tony Stark", "tony.stark@example.com"))
+        .to("steve.rogers@example.com")
+        .subject("SenderId 1")
+        .text_body("Hello 1")
+        .provider_option("sender_id", 42);
+    let sender_id_email2 = Email::new()
+        .from(("Iron Man", "tony.stark@example.com"))
+        .to("natasha.romanova@example.com")
+        .subject("SenderId 2")
+        .text_body("Hello 2")
+        .provider_option("sender_id", 42);
+
+    Mock::given(method("POST"))
+        .and(path("/smtp/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messageIds": ["<1@example.com>", "<2@example.com>"]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let res_idn = mailer
+        .deliver_many(&[idn_email1, idn_email2])
+        .await
+        .expect("IDN and Punycode identical senders must succeed in batch");
+    assert_eq!(res_idn.len(), 2);
+
+    let res_sender_id = mailer
+        .deliver_many(&[sender_id_email1, sender_id_email2])
+        .await
+        .expect("same sender_id with differing display names must succeed in batch");
+    assert_eq!(res_sender_id.len(), 2);
+}

@@ -59,7 +59,6 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use reqwest::Client;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::address::{encode_rfc2047_phrase, validate_header_component};
@@ -206,13 +205,11 @@ impl AmazonSesMailer {
         }
 
         // Provider options: tags
-        if let Some(tags) =
-            super::option_deser::<Vec<SesTag>>(email, "tags", "array of {name, value} objects")?
-        {
-            for (i, tag) in tags.into_iter().enumerate() {
+        if let Some(tags) = super::option_name_value_list(email, "tags")? {
+            for (i, (name, value)) in tags.into_iter().enumerate() {
                 let index = i + 1;
-                params.push((format!("Tags.member.{}.Name", index), tag.name));
-                params.push((format!("Tags.member.{}.Value", index), tag.value));
+                params.push((format!("Tags.member.{}.Name", index), name));
+                params.push((format!("Tags.member.{}.Value", index), value));
             }
         }
 
@@ -662,10 +659,17 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
     Ok(message.into_bytes())
 }
 
-#[derive(Deserialize)]
-struct SesTag {
-    name: String,
-    value: String,
+fn validate_ses_email(email: &Email) -> Result<(), MailError> {
+    if email.from.is_none() {
+        return Err(MailError::MissingField("from"));
+    }
+    if email.to.is_empty() {
+        return Err(MailError::MissingField("to"));
+    }
+    let _ = super::option_str(email, "configuration_set_name")?;
+    let _ = super::option_name_value_list(email, "tags")?;
+    let _ = super::option_str(email, "security_token")?;
+    Ok(())
 }
 
 #[cfg_attr(
@@ -674,6 +678,14 @@ struct SesTag {
 )]
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for AmazonSesMailer {
+    fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+        PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
+        for email in emails {
+            validate_ses_email(email)?;
+        }
+        Ok(())
+    }
+
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
         email.ensure_provider(self.provider_name())?;
         let security_token = super::option_str(email, "security_token")?;

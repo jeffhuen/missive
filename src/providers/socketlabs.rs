@@ -196,7 +196,7 @@ impl SocketLabsMailer {
         message.mailing_id = super::option_str(email, "mailing_id")?.map(str::to_owned);
         message.charset = super::option_str(email, "charset")?.map(str::to_owned);
         message.amp_body = super::option_str(email, "amp_body")?.map(str::to_owned);
-        message.merge_data = super::option_object(email, "merge_data")?.cloned();
+        message.merge_data = parse_merge_data(email)?;
 
         Ok(message)
     }
@@ -528,6 +528,59 @@ impl Mailer for SocketLabsMailer {
     fn provider_name(&self) -> &'static str {
         "socketlabs"
     }
+}
+
+fn is_socketlabs_merge_entry(value: &Value) -> bool {
+    let Value::Object(map) = value else {
+        return false;
+    };
+    let field = map.get("Field").or_else(|| map.get("field"));
+    let val = map.get("Value").or_else(|| map.get("value"));
+    map.len() == 2
+        && matches!(field, Some(Value::String(_)))
+        && matches!(val, Some(Value::String(_)))
+}
+
+fn is_string_object(value: &Value) -> bool {
+    matches!(value, Value::Object(map) if map.values().all(Value::is_string))
+}
+
+fn parse_merge_data(email: &Email) -> Result<Option<serde_json::Map<String, Value>>, MailError> {
+    const EXPECTED: &str = "JSON object with optional `PerMessage` and `Global` merge data";
+    let Some(map) = super::option_object(email, "merge_data")? else {
+        return Ok(None);
+    };
+
+    for (key, value) in map {
+        match key.as_str() {
+            "PerMessage" => {
+                let Value::Array(items) = value else {
+                    return Err(super::invalid_provider_option("merge_data", EXPECTED));
+                };
+                let valid = items.iter().all(|item| match item {
+                    Value::Array(entries) => entries.iter().all(is_socketlabs_merge_entry),
+                    Value::Object(_) => is_string_object(item),
+                    _ => false,
+                });
+                if !valid {
+                    return Err(super::invalid_provider_option("merge_data", EXPECTED));
+                }
+            }
+            "Global" => {
+                let valid = match value {
+                    Value::Array(entries) => entries.iter().all(is_socketlabs_merge_entry),
+                    Value::Object(_) => is_string_object(value),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(super::invalid_provider_option("merge_data", EXPECTED));
+                }
+            }
+            _ => return Err(super::invalid_provider_option("merge_data", EXPECTED)),
+        }
+    }
+
+    Ok(Some(map.clone()))
 }
 
 fn batch_message_id(receipt: Option<&str>, index: usize) -> String {

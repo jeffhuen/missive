@@ -259,13 +259,42 @@ impl ResendMailer {
         }
 
         // Add provider-specific options
-        request.tags =
-            super::option_deser::<Vec<ResendTag>>(email, "tags", "array of {name, value} objects")?;
+        request.tags = super::option_name_value_list(email, "tags")?.map(|tags| {
+            tags.into_iter()
+                .map(|(name, value)| ResendTag { name, value })
+                .collect()
+        });
         request.scheduled_at = super::option_str(email, "scheduled_at")?.map(str::to_owned);
-        request.template = super::option_object(email, "template")?.cloned();
+        request.template = parse_resend_template(email)?;
 
         Ok(request)
     }
+}
+
+fn parse_resend_template(
+    email: &Email,
+) -> Result<Option<serde_json::Map<String, Value>>, MailError> {
+    const EXPECTED: &str = "JSON object with non-empty string `id` and optional object `variables`";
+    let Some(map) = super::option_object(email, "template")? else {
+        return Ok(None);
+    };
+    let Some(Value::String(id)) = map.get("id") else {
+        return Err(super::invalid_provider_option("template", EXPECTED));
+    };
+    if id.is_empty() {
+        return Err(super::invalid_provider_option("template", EXPECTED));
+    }
+    if let Some(variables) = map.get("variables") {
+        if !variables.is_object() {
+            return Err(super::invalid_provider_option("template", EXPECTED));
+        }
+    }
+    if let Some(data) = map.get("data") {
+        if !data.is_object() {
+            return Err(super::invalid_provider_option("template", EXPECTED));
+        }
+    }
+    Ok(Some(map.clone()))
 }
 
 #[cfg_attr(
@@ -303,15 +332,20 @@ impl Mailer for ResendMailer {
         }
     }
 
-    /// Validate emails for Resend batch API limitations.
+    /// Validate emails for Resend batch API limitations and provider option types.
     ///
     /// Resend's batch API does not support:
     /// - `scheduled_at` option
     /// - Attachments
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+        PreparedEmail::ensure_all_for_provider(emails, self.provider_name())?;
         for (i, email) in emails.iter().enumerate() {
-            email.ensure_provider(self.provider_name())?;
-            if email.provider_options.contains_key("scheduled_at") {
+            let _ = super::option_name_value_list(email, "tags")?;
+            let scheduled_at = super::option_str(email, "scheduled_at")?;
+            let _ = parse_resend_template(email)?;
+            let _ = super::option_str(email, "idempotency_key")?;
+
+            if scheduled_at.is_some() {
                 return Err(MailError::UnsupportedFeature(format!(
                     "scheduled_at is not supported in batch sends (email {})",
                     i + 1
