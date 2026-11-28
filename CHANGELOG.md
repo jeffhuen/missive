@@ -39,11 +39,12 @@
   serialize unique headers in insertion order and reject ASCII
   case-insensitive duplicate header names with `MailError::UnsupportedFeature`
   before delivery. On `lettre`-backed transports (SMTP, Proton Bridge, Gmail),
-  custom headers that override a prebuilt/generated MIME header (such as
-  `From`, `Subject`, `Reply-To`, `MIME-Version`, or `Content-Type`) replace
-  that generated header in place at its generated position, while all other
-  unique custom headers and raw `To`/`Cc`/`Bcc` overrides preserve exact
-  insertion order.
+  custom headers that override a prebuilt MIME header (`From`, `Subject`, or a
+  structured `Reply-To`) replace that prebuilt header in place at its generated
+  position (body-managed `Content-Type` and `MIME-Version` are applied by
+  `lettre` after custom headers and are excluded from this guarantee), while
+  all other unique custom headers and raw `To`/`Cc`/`Bcc` overrides preserve
+  exact insertion order.
 
 ### Added
 

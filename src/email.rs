@@ -64,12 +64,13 @@ type ProviderState = Arc<dyn Any + Send + Sync>;
 ///   insertion order and reject duplicate header names (matched ASCII
 ///   case-insensitively) with [`MailError::UnsupportedFeature`] before sending.
 /// - On `lettre`-backed transports (SMTP, Proton Bridge, Gmail), a custom
-///   header that overrides a prebuilt/generated MIME header (such as `From`,
-///   `Subject`, `Reply-To`, `MIME-Version`, or `Content-Type`) replaces that
-///   generated header in place at its generated position (because `lettre`'s
-///   `Headers::insert_raw` replaces existing headers in place), while all other
-///   unique custom headers and raw `To`/`Cc`/`Bcc` overrides preserve exact
-///   insertion order.
+///   header that overrides a prebuilt MIME header (`From`, `Subject`, or a
+///   structured `Reply-To`) replaces that prebuilt header in place at its
+///   generated position (because `lettre`'s `Headers::insert_raw` replaces
+///   existing headers in place). Body-managed MIME headers (`Content-Type` and
+///   `MIME-Version`) are applied by `lettre` after custom headers and are not
+///   covered by this in-place override guarantee. All other unique custom
+///   headers and raw `To`/`Cc`/`Bcc` overrides preserve exact insertion order.
 ///
 /// ## Duplicate-Recipient Delivery Semantics
 ///
@@ -527,11 +528,13 @@ impl Email {
     /// [`MailError::UnsupportedFeature`]. Amazon SES and JMAP also reject
     /// duplicate single-occurrence headers with
     /// [`MailError::UnsupportedFeature`]. On `lettre`-backed transports (SMTP,
-    /// Proton Bridge, Gmail), custom headers that override a prebuilt/generated
-    /// MIME header (such as `From`, `Subject`, `Reply-To`, `MIME-Version`, or
-    /// `Content-Type`) replace that header in place at its generated position,
-    /// while all other unique custom headers and raw `To`/`Cc`/`Bcc` overrides
-    /// preserve exact insertion order.
+    /// Proton Bridge, Gmail), custom headers that override a prebuilt MIME
+    /// header (`From`, `Subject`, or a structured `Reply-To`) replace that
+    /// prebuilt header in place at its generated position (body-managed
+    /// `Content-Type` and `MIME-Version` are applied by `lettre` after custom
+    /// headers and are excluded from this guarantee), while all other unique
+    /// custom headers and raw `To`/`Cc`/`Bcc` overrides preserve exact
+    /// insertion order.
     ///
     /// # Examples
     ///

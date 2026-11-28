@@ -141,10 +141,12 @@ pub(super) async fn build_message(
     }
     // Emit custom headers and any surviving raw To/Cc/Bcc overrides in-place at
     // their original insertion positions. Note that `lettre`'s
-    // `Headers::insert_raw` replaces any already-prebuilt MIME header (such as
-    // `From`, `Subject`, `Reply-To`, `MIME-Version`, or `Content-Type`) in
-    // place at its generated position, while all other unique custom headers
-    // and raw `To`/`Cc`/`Bcc` overrides preserve exact insertion order.
+    // `Headers::insert_raw` replaces any prebuilt MIME header (`From`,
+    // `Subject`, or a structured `Reply-To`) in place at its generated
+    // position; body-managed `Content-Type` and `MIME-Version` are applied by
+    // `lettre` after custom headers and are excluded from this guarantee. All
+    // other unique custom headers and raw `To`/`Cc`/`Bcc` overrides preserve
+    // exact insertion order.
     for (name, value) in &email.headers {
         let (header_name, header_value) = if name.eq_ignore_ascii_case("to") {
             let Some((raw_name, raw_value)) = raw_to.take() else {
