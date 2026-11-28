@@ -32,6 +32,12 @@
 //! This provider uses Gmail's media upload endpoint with `uploadType=media` and
 //! `Content-Type: message/rfc822`. The RFC 2822 message is built using lettre
 //! (shared with the SMTP provider).
+//!
+//! ## Inline attachments
+//!
+//! If an inline attachment's filename contains whitespace, non-ASCII characters,
+//! or MIME delimiters, set an explicit [`Attachment::content_id`](crate::Attachment::content_id)
+//! such as `logo.png`. Use that ID in the HTML `cid:` URL.
 
 use async_trait::async_trait;
 use reqwest::Client;

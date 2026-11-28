@@ -3,7 +3,7 @@
 //! Ported from Swoosh's gmail_test.exs
 
 use missive::providers::GmailMailer;
-use missive::{Attachment, Email, Mailer};
+use missive::{Attachment, Email, MailError, Mailer};
 use serde_json::json;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -171,12 +171,13 @@ async fn deliver_groups_inline_attachments_in_related() {
     let inline_only = valid_email()
         .html_body("<img src=\"cid:logo\">")
         .attachment(
-            Attachment::from_bytes("logo.png", vec![1, 2, 3])
+            Attachment::from_bytes("café logo.png", vec![1, 2, 3])
                 .inline()
                 .content_id("<logo>"),
         );
     let mixed = inline_only
         .clone()
+        .text_body("Logo")
         .attachment(Attachment::from_bytes("report.txt", b"Report".to_vec()));
     mailer.deliver(&inline_only).await.unwrap();
     mailer.deliver(&mixed).await.unwrap();
@@ -187,13 +188,37 @@ async fn deliver_groups_inline_attachments_in_related() {
 
     let (headers, body) = inline_raw.split_once("\r\n\r\n").unwrap();
     assert!(headers.contains("Content-Type: multipart/related;"));
+    assert!(headers.contains("type=\"text/html\""));
     assert!(!inline_raw.contains("multipart/mixed"));
     assert!(body.contains("Content-Disposition: inline"));
 
     let (headers, body) = mixed_raw.split_once("\r\n\r\n").unwrap();
     assert!(headers.contains("Content-Type: multipart/mixed;"));
-    assert!(body.contains("Content-Type: multipart/related;"));
+    let (_, related) = body.split_once("Content-Type: multipart/related;").unwrap();
+    let (related_headers, _) = related.split_once("\r\n\r\n").unwrap();
+    assert!(related_headers.contains("type=\"multipart/alternative\""));
     assert!(body.contains("Content-Disposition: attachment; filename=\"report.txt\""));
+}
+
+#[tokio::test]
+async fn deliver_rejects_non_ascii_and_whitespace_content_ids_before_upload() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    for filename in ["café.png", "logo image.png", "logo\timage.png"] {
+        let email =
+            valid_email().attachment(Attachment::from_bytes(filename, vec![1, 2, 3]).inline());
+        assert!(matches!(
+            mailer.deliver(&email).await,
+            Err(MailError::BuildError(_))
+        ));
+    }
 }
 
 // ============================================================================

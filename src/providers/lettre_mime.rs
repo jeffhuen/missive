@@ -8,7 +8,7 @@ use lettre::{
     Message,
 };
 
-use crate::address::{validate_header_component, Address};
+use crate::address::Address;
 use crate::attachment::AttachmentType;
 use crate::email::Email;
 use crate::error::MailError;
@@ -39,13 +39,22 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
         builder = builder.raw_header(HeaderValue::new(name, value.clone()));
     }
 
-    let mut body = match (&email.html_body, &email.text_body) {
-        (Some(html), Some(text)) => Body::Multi(MultiPart::alternative_plain_html(
-            text.clone(),
-            html.clone(),
-        )),
-        (Some(html), None) => Body::Single(ContentType::TEXT_HTML, html.clone()),
-        (None, text) => Body::Single(ContentType::TEXT_PLAIN, text.clone().unwrap_or_default()),
+    let (mut body, root_type) = match (&email.html_body, &email.text_body) {
+        (Some(html), Some(text)) => (
+            Body::Multi(MultiPart::alternative_plain_html(
+                text.clone(),
+                html.clone(),
+            )),
+            "multipart/alternative",
+        ),
+        (Some(html), None) => (
+            Body::Single(ContentType::TEXT_HTML, html.clone()),
+            "text/html",
+        ),
+        (None, text) => (
+            Body::Single(ContentType::TEXT_PLAIN, text.clone().unwrap_or_default()),
+            "text/plain",
+        ),
     };
     let mut inline = Vec::new();
     let mut regular = Vec::new();
@@ -66,10 +75,13 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
                     .strip_prefix('<')
                     .and_then(|s| s.strip_suffix('>'))
                     .unwrap_or(cid);
-                validate_header_component("attachment content ID", cid)?;
-                if cid.is_empty() || cid.contains(['<', '>']) {
+                if cid.is_empty()
+                    || !cid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.@".contains(&b))
+                {
                     return Err(MailError::BuildError(
-                        "Invalid attachment content ID".into(),
+                        "Invalid attachment content ID. Set a safe ASCII content_id such as logo.png".into(),
                     ));
                 }
                 inline.push(LettreAttachment::new_inline(cid.to_owned()).body(data, content_type));
@@ -80,6 +92,13 @@ pub(super) async fn build_message(email: &Email) -> Result<Message, MailError> {
     }
     if !inline.is_empty() {
         let mut related = body.wrap(MultiPart::related());
+        // RFC 2387 requires the root media type, which lettre omits by default.
+        let boundary = related.boundary();
+        let content_type = ContentType::parse(&format!(
+            "multipart/related; boundary=\"{boundary}\"; type=\"{root_type}\""
+        ))
+        .map_err(|_| MailError::BuildError("Invalid multipart/related content type".into()))?;
+        related.headers_mut().set(content_type);
         for part in inline {
             related = related.singlepart(part);
         }

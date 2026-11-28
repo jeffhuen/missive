@@ -13,6 +13,12 @@
 //! // Without authentication (local relay)
 //! let mailer = SmtpMailer::localhost();
 //! ```
+//!
+//! ## Inline attachments
+//!
+//! If an inline attachment's filename contains whitespace, non-ASCII characters,
+//! or MIME delimiters, set an explicit [`Attachment::content_id`](crate::Attachment::content_id)
+//! such as `logo.png`. Use that ID in the HTML `cid:` URL.
 
 use async_trait::async_trait;
 use lettre::{
@@ -261,6 +267,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn build_message_puts_single_part_body_directly_in_mixed() {
+        for (email, root_type) in [
+            (message_email().text_body("Hello"), "text/plain"),
+            (message_email().html_body("<h1>Hello</h1>"), "text/html"),
+        ] {
+            let email = email.attachment(Attachment::from_bytes("report.txt", b"Report".to_vec()));
+            let message = build_message(&email).await.unwrap();
+            let raw = String::from_utf8(message.formatted()).unwrap();
+            let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+            assert!(headers.contains("Content-Type: multipart/mixed;"));
+            assert_eq!(raw.matches("multipart/mixed").count(), 1);
+            let boundary = mime_boundary(headers);
+            assert!(body.starts_with(&format!("--{boundary}\r\nContent-Type: {root_type};")));
+            assert!(body.contains("Content-Disposition: attachment; filename=\"report.txt\""));
+        }
+    }
+
+    fn mime_boundary(headers: &str) -> &str {
+        headers
+            .split("boundary=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+    }
+
+    #[tokio::test]
     async fn build_message_groups_inline_attachments_with_html() {
         let mut fallback = Attachment::from_bytes("fallback.png", vec![1, 2, 3]).inline();
         fallback.content_id = None;
@@ -277,6 +311,7 @@ mod tests {
         let raw = String::from_utf8(message.formatted()).unwrap();
         let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("Content-Type: multipart/related;"));
+        assert!(headers.contains("type=\"text/html\""));
         assert!(!raw.contains("multipart/mixed"));
         assert!(body.contains("Content-Type: text/html;"));
         assert!(body.contains("Content-ID: <logo>\r\n"));
@@ -304,13 +339,9 @@ mod tests {
             .split_once("Content-Type: multipart/related;")
             .unwrap()
             .1;
-        let boundary = related
-            .split_once("boundary=\"")
-            .unwrap()
-            .1
-            .split_once('"')
-            .unwrap()
-            .0;
+        let related_headers = related.split_once("\r\n\r\n").unwrap().0;
+        assert!(related_headers.contains("type=\"multipart/alternative\""));
+        let boundary = mime_boundary(related_headers);
         let (related, mixed) = related.split_once(&format!("--{boundary}--\r\n")).unwrap();
         assert!(related.contains("Content-Type: multipart/alternative;"));
         assert!(related.contains("Content-ID: <logo>\r\n"));
@@ -319,8 +350,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn build_message_sets_plain_text_as_related_root_type() {
+        let email = message_email().text_body("Logo").attachment(
+            Attachment::from_bytes("logo.png", vec![1, 2, 3])
+                .inline()
+                .content_id("logo@example.com"),
+        );
+
+        let message = build_message(&email).await.unwrap();
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("Content-Type: multipart/related;"));
+        assert!(headers.contains("type=\"text/plain\""));
+        let boundary = mime_boundary(headers);
+        assert!(body.starts_with(&format!("--{boundary}\r\nContent-Type: text/plain;")));
+        assert!(body.contains("Content-ID: <logo@example.com>\r\n"));
+    }
+
+    #[tokio::test]
     async fn build_message_rejects_invalid_inline_content_ids() {
-        for cid in ["<<logo>>", "", "line\r\nbreak"] {
+        for cid in [
+            "<<logo>>",
+            "",
+            "line\r\nbreak",
+            "café.png",
+            "logo image",
+            "logo\timage",
+            "logo\"image",
+            "logo\\image",
+        ] {
             let email = message_email().attachment(
                 Attachment::from_bytes("logo.png", vec![1, 2, 3])
                     .inline()
