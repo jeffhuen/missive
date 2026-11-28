@@ -115,9 +115,7 @@ impl Mailer for UnsentMailer {
         let response = self
             .client
             .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
+            .bearer_auth(&self.api_key)
             .json(&request)
             .send()
             .await?;
@@ -125,18 +123,14 @@ impl Mailer for UnsentMailer {
         let status = response.status();
 
         if status.is_success() {
-            let result: UnsentResponse = response.json().await?;
+            let result: UnsentResponse = super::read_bounded_json(response, "unsent").await?;
             Ok(DeliveryResult::with_response(
                 result.email_id,
                 serde_json::json!({ "provider": "unsent" }),
             ))
         } else {
-            let error_text = response.text().await.unwrap_or_default();
-            Err(MailError::provider_with_status(
-                "unsent",
-                error_text,
-                status.as_u16(),
-            ))
+            let bytes = super::read_bounded_bytes(response, "unsent").await?;
+            Err(parse_unsent_error(&bytes, status.as_u16()))
         }
     }
 
@@ -166,8 +160,55 @@ struct UnsentRequest {
     reply_to: Option<String>,
 }
 
+fn parse_unsent_error(bytes: &[u8], status_code: u16) -> MailError {
+    let Ok(err) = serde_json::from_slice::<UnsentError>(bytes) else {
+        return super::unparseable_json_error("unsent", status_code);
+    };
+
+    let code = super::safe_code_token(err.code.as_deref())
+        .or_else(|| super::safe_code_token(err.name.as_deref()))
+        .or_else(|| {
+            err.error.as_ref().and_then(|detail| {
+                super::safe_code_token(detail.code.as_deref())
+                    .or_else(|| super::safe_code_token(detail.name.as_deref()))
+            })
+        });
+
+    match code {
+        Some(code) => MailError::provider_with_code(
+            "unsent",
+            code,
+            format!("[{code}] request rejected (HTTP {status_code})"),
+            Some(status_code),
+        ),
+        None => MailError::provider_with_status(
+            "unsent",
+            format!("request rejected (HTTP {status_code})"),
+            status_code,
+        ),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct UnsentResponse {
     #[serde(rename = "emailId")]
     email_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UnsentError {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    error: Option<UnsentErrorDetail>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UnsentErrorDetail {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
 }

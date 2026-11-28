@@ -692,20 +692,20 @@ impl Mailer for AmazonSesMailer {
         for (name, value) in headers {
             request = request.header(&name, &value);
         }
-        request = request.header("User-Agent", format!("missive/{}", crate::VERSION));
         request = request.body(body);
 
         let response = request.send().await?;
         let status = response.status();
-        let bytes = response.bytes().await?;
+        let status_code = status.as_u16();
+        let bytes = super::read_bounded_bytes(response, "amazon_ses").await?;
         let xml = std::str::from_utf8(&bytes).ok();
 
         if status.is_success() {
             let (message_id, request_id) = xml.and_then(parse_ses_success).ok_or_else(|| {
                 MailError::provider_with_status(
                     "amazon_ses",
-                    format!("SES response missing MessageId (HTTP {})", status.as_u16()),
-                    status.as_u16(),
+                    format!("SES response missing MessageId (HTTP {status_code})"),
+                    status_code,
                 )
             })?;
 
@@ -717,15 +717,19 @@ impl Mailer for AmazonSesMailer {
                 }),
             ))
         } else {
-            let error = xml.and_then(parse_ses_error).unwrap_or_else(|| {
-                format!("Invalid SES error response (HTTP {})", status.as_u16())
-            });
-
-            Err(MailError::provider_with_status(
-                "amazon_ses",
-                error,
-                status.as_u16(),
-            ))
+            Err(match xml.and_then(parse_ses_error_code) {
+                Some(code) => MailError::provider_with_code(
+                    "amazon_ses",
+                    code.clone(),
+                    format!("[{code}] SES request rejected (HTTP {status_code})"),
+                    Some(status_code),
+                ),
+                None => MailError::provider_with_status(
+                    "amazon_ses",
+                    format!("Invalid SES error response (HTTP {status_code})"),
+                    status_code,
+                ),
+            })
         }
     }
 
@@ -748,7 +752,7 @@ fn parse_ses_success(xml: &str) -> Option<(String, String)> {
     Some((message_id, request_id))
 }
 
-fn parse_ses_error(xml: &str) -> Option<String> {
+fn parse_ses_error_code(xml: &str) -> Option<String> {
     let response = xml_root(xml, "ErrorResponse")?;
     let ("Error", fields, metadata) = take_xml_element(response)? else {
         return None;
@@ -765,24 +769,23 @@ fn parse_ses_error(xml: &str) -> Option<String> {
     }
 
     let mut code = None;
-    let mut message = None;
+    let mut has_message = false;
     let mut fields = skip_xml_misc(fields)?;
     while !fields.is_empty() {
         let (tag, value, tail) = take_xml_element(fields)?;
         let value = xml_text(value)?;
         match tag {
             "Code" if code.is_none() && !value.trim().is_empty() => code = Some(value),
-            "Message" if message.is_none() && !value.trim().is_empty() => message = Some(value),
+            "Message" if !has_message && !value.trim().is_empty() => has_message = true,
             "Type" | "Detail" => (),
             _ => return None,
         }
         fields = skip_xml_misc(tail)?;
     }
-    Some(format!(
-        "[{}] {}",
-        code?.chars().take(128).collect::<String>(),
-        message?.chars().take(512).collect::<String>()
-    ))
+    if !has_message {
+        return None;
+    }
+    super::safe_code_token(code.as_deref()).map(str::to_owned)
 }
 
 fn xml_root<'xml>(xml: &'xml str, expected: &str) -> Option<&'xml str> {
@@ -1119,21 +1122,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_ses_error_limits_decoded_diagnostics() {
-        let code = "A".repeat(200);
-        let message = "&#233;".repeat(600);
-        let xml = format!("<ErrorResponse><Error><Code>{code}</Code><Message>{message}</Message></Error></ErrorResponse>");
+    fn parse_ses_error_code_extracts_only_safe_code_without_echoing_message() {
+        let valid = "<ErrorResponse><Error><Code>MessageRejected</Code><Message>Unverified address: secret@example.com</Message></Error></ErrorResponse>";
+        assert_eq!(parse_ses_error_code(valid), Some("MessageRejected".into()));
 
-        assert_eq!(
-            parse_ses_error(&xml),
-            Some(format!("[{}] {}", "A".repeat(128), "é".repeat(512)))
+        let overlong_code = "A".repeat(200);
+        let overlong = format!(
+            "<ErrorResponse><Error><Code>{overlong_code}</Code><Message>Denied</Message></Error></ErrorResponse>"
         );
+        assert_eq!(parse_ses_error_code(&overlong), None);
+
+        let pii_code = "<ErrorResponse><Error><Code>secret@example.com</Code><Message>Denied</Message></Error></ErrorResponse>";
+        assert_eq!(parse_ses_error_code(pii_code), None);
     }
 
     #[test]
     fn parse_ses_error_rejects_invalid_xml_declaration() {
         let xml = "<?xml encoding='UTF-8'?><ErrorResponse><Error><Code>Denied</Code><Message>Denied</Message></Error></ErrorResponse>";
-        assert_eq!(parse_ses_error(xml), None);
+        assert_eq!(parse_ses_error_code(xml), None);
     }
 
     #[tokio::test]

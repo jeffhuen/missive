@@ -346,12 +346,10 @@ async fn deliver_with_error_response() {
         .mount(&server)
         .await;
 
-    let result = mailer.deliver(&valid_email()).await;
-    assert!(result.is_err());
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("AuthenticationFailed"));
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.provider_status(), Some(200));
+    assert_eq!(err.provider_code(), Some("AuthenticationFailed"));
+    assert!(err.to_string().contains("AuthenticationFailed"));
 }
 
 #[tokio::test]
@@ -1163,6 +1161,43 @@ async fn deliver_with_malformed_200_json_does_not_leak_typed_field_email() {
         !format!("{err:?}").contains(sensitive),
         "Debug leaked typed-field email: {err:?}"
     );
+}
+
+#[tokio::test]
+async fn deliver_with_502_html_and_oversized_response_is_bounded_and_redacted() {
+    let server = MockServer::start().await;
+    let mailer = SocketLabsMailer::new("1234", "some_key").base_url(server.uri());
+    let sensitive = "secret-recipient@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_body_string(format!("<html>Bad Gateway for {sensitive}</html>")),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let html_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(html_err.provider_status(), Some(502));
+    assert_eq!(html_err.provider_code(), None);
+    assert!(html_err.to_string().contains("HTTP 502"));
+    assert!(!html_err.to_string().contains("Unknown error"));
+    assert!(!format!("{html_err}").contains(sensitive));
+    assert!(!format!("{html_err:?}").contains(sensitive));
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 1024 * 1024 + 1]))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let big_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(big_err.provider_status(), Some(200));
+    assert!(big_err.to_string().contains("exceeded size limit"));
 }
 
 // ============================================================================

@@ -250,9 +250,7 @@ impl PostmarkMailer {
             .client
             .post(url)
             .header("X-Postmark-Server-Token", &self.api_token)
-            .header("Content-Type", "application/json")
             .header("Accept", "application/json")
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
             .json(body)
             .send()
             .await?)
@@ -287,10 +285,11 @@ impl PostmarkMailer {
                 };
                 Ok(DeliveryResult::with_response(message_id, provider_response))
             }
-            Some(code) => Err(MailError::provider_with_status(
+            Some(code) => Err(MailError::provider_with_code(
                 "postmark",
+                code.to_string(),
                 format!("[{code}] delivery rejected"),
-                status_code,
+                Some(status_code),
             )),
             None => Err(MailError::provider_with_status(
                 "postmark",
@@ -302,11 +301,19 @@ impl PostmarkMailer {
 
     fn parse_error(status: reqwest::StatusCode, error: PostmarkError) -> MailError {
         let status_code = status.as_u16();
-        let message = match error.error_code {
-            Some(code) => format!("[{code}] request rejected (HTTP {status_code})"),
-            None => format!("request rejected (HTTP {status_code})"),
-        };
-        MailError::provider_with_status("postmark", message, status_code)
+        match error.error_code {
+            Some(code) => MailError::provider_with_code(
+                "postmark",
+                code.to_string(),
+                format!("[{code}] request rejected (HTTP {status_code})"),
+                Some(status_code),
+            ),
+            None => MailError::provider_with_status(
+                "postmark",
+                format!("request rejected (HTTP {status_code})"),
+                status_code,
+            ),
+        }
     }
 }
 
@@ -330,16 +337,15 @@ impl Mailer for PostmarkMailer {
         let response = self.send_request(&url, &request).await?;
         let status = response.status();
         let status_code = status.as_u16();
-        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let result: PostmarkResponse = serde_json::from_slice(&bytes).map_err(|_| {
-                MailError::provider_with_status("postmark", "invalid JSON response", status_code)
-            })?;
+            let result: PostmarkResponse = super::read_bounded_json(response, "postmark").await?;
             Self::parse_item_result(result, status_code, false)
         } else {
-            let error: PostmarkError =
-                serde_json::from_slice(&bytes).unwrap_or(PostmarkError { error_code: None });
+            let bytes = super::read_bounded_bytes(response, "postmark").await?;
+            let Ok(error) = serde_json::from_slice::<PostmarkError>(&bytes) else {
+                return Err(super::unparseable_json_error("postmark", status_code));
+            };
             Err(Self::parse_error(status, error))
         }
     }
@@ -382,12 +388,10 @@ impl Mailer for PostmarkMailer {
 
         let status = response.status();
         let status_code = status.as_u16();
-        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let results: Vec<PostmarkResponse> = serde_json::from_slice(&bytes).map_err(|_| {
-                MailError::provider_with_status("postmark", "invalid JSON response", status_code)
-            })?;
+            let results: Vec<PostmarkResponse> =
+                super::read_bounded_json(response, "postmark").await?;
             if results.len() != emails.len() {
                 return Err(MailError::provider_with_status(
                     "postmark",
@@ -417,8 +421,10 @@ impl Mailer for PostmarkMailer {
                 outcomes.into_iter().collect()
             }
         } else {
-            let error: PostmarkError =
-                serde_json::from_slice(&bytes).unwrap_or(PostmarkError { error_code: None });
+            let bytes = super::read_bounded_bytes(response, "postmark").await?;
+            let Ok(error) = serde_json::from_slice::<PostmarkError>(&bytes) else {
+                return Err(super::unparseable_json_error("postmark", status_code));
+            };
             Err(Self::parse_error(status, error))
         }
     }

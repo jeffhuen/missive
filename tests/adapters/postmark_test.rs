@@ -596,6 +596,7 @@ async fn deliver_with_200_nonzero_error_code_returns_error() {
         .expect_err("non-zero Postmark ErrorCode on 200 OK must fail");
     assert_eq!(err.kind(), "provider_error");
     assert_eq!(err.provider_status(), Some(200));
+    assert_eq!(err.provider_code(), Some("406"));
     let display = format!("{err}");
     let debug = format!("{err:?}");
     assert!(display.contains("[406]"), "display was: {display}");
@@ -1049,6 +1050,43 @@ async fn deliver_with_malformed_200_json_does_not_leak_typed_field_email() {
         !format!("{batch_err:?}").contains(sensitive),
         "Batch Debug leaked typed-field email: {batch_err:?}"
     );
+}
+
+#[tokio::test]
+async fn deliver_with_502_html_and_oversized_response_is_bounded_and_redacted() {
+    let server = MockServer::start().await;
+    let mailer = PostmarkMailer::new("jarvis").base_url(server.uri());
+    let sensitive = "secret-recipient@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_body_string(format!("<html>Bad Gateway for {sensitive}</html>")),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let html_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(html_err.provider_status(), Some(502));
+    assert_eq!(html_err.provider_code(), None);
+    assert!(html_err.to_string().contains("HTTP 502"));
+    assert!(!html_err.to_string().contains("Unknown error"));
+    assert!(!format!("{html_err}").contains(sensitive));
+    assert!(!format!("{html_err:?}").contains(sensitive));
+
+    Mock::given(method("POST"))
+        .and(path("/email"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 1024 * 1024 + 1]))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let big_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(big_err.provider_status(), Some(200));
+    assert!(big_err.to_string().contains("exceeded size limit"));
 }
 
 // ============================================================================

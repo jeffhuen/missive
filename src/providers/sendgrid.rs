@@ -406,23 +406,18 @@ impl Mailer for SendGridMailer {
         let request = self.build_request(email).await?;
 
         let url = format!("{}/mail/send", self.base_url);
-        let json_body = serde_json::to_vec(&request)?;
-
-        let mut req = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .header("User-Agent", format!("missive/{}", crate::VERSION));
-
-        let body = if self.compress {
-            req = req.header("Content-Encoding", "gzip");
-            self.compress_body(&json_body)?
+        let req = self.client.post(&url).bearer_auth(&self.api_key);
+        let response = if self.compress {
+            let json_body = serde_json::to_vec(&request)?;
+            let compressed = self.compress_body(&json_body)?;
+            req.header("Content-Type", "application/json")
+                .header("Content-Encoding", "gzip")
+                .body(compressed)
+                .send()
+                .await?
         } else {
-            json_body
+            req.json(&request).send().await?
         };
-
-        let response = req.body(body).send().await?;
 
         let status = response.status();
 
@@ -441,26 +436,8 @@ impl Mailer for SendGridMailer {
                 serde_json::json!({ "provider": "sendgrid" }),
             ))
         } else {
-            let error: SendGridError = response.json().await.unwrap_or_else(|_| SendGridError {
-                errors: vec![SendGridErrorDetail {
-                    message: "Unknown error".to_string(),
-                    field: None,
-                    help: None,
-                }],
-            });
-
-            let error_msg = error
-                .errors
-                .iter()
-                .map(|e| e.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-
-            Err(MailError::provider_with_status(
-                "sendgrid",
-                error_msg,
-                status.as_u16(),
-            ))
+            let bytes = super::read_bounded_bytes(response, "sendgrid").await?;
+            Err(parse_sendgrid_error(&bytes, status.as_u16()))
         }
     }
 
@@ -555,18 +532,27 @@ struct SendGridAttachment {
     content_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct SendGridError {
-    errors: Vec<SendGridErrorDetail>,
+fn parse_sendgrid_error(bytes: &[u8], status_code: u16) -> MailError {
+    let Ok(error) = serde_json::from_slice::<SendGridError>(bytes) else {
+        return super::unparseable_json_error("sendgrid", status_code);
+    };
+
+    let message = if error.errors.is_empty() {
+        format!("request rejected (HTTP {status_code})")
+    } else {
+        format!(
+            "request rejected with {} error(s) (HTTP {status_code})",
+            error.errors.len()
+        )
+    };
+
+    MailError::provider_with_status("sendgrid", message, status_code)
 }
 
 #[derive(Debug, Deserialize)]
-struct SendGridErrorDetail {
-    message: String,
-    #[allow(dead_code)]
-    field: Option<String>,
-    #[allow(dead_code)]
-    help: Option<String>,
+struct SendGridError {
+    #[serde(default)]
+    errors: Vec<serde::de::IgnoredAny>,
 }
 
 #[cfg(test)]

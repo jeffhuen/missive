@@ -47,7 +47,6 @@
 //! * `template_options` (map) - Template options like `version`, `text`
 
 use async_trait::async_trait;
-use base64::Engine;
 use reqwest::{
     multipart::{Form, Part},
     Client,
@@ -99,12 +98,6 @@ impl MailgunMailer {
     pub fn base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
         self
-    }
-
-    fn auth_header(&self) -> String {
-        let credentials = format!("api:{}", self.api_key);
-        let encoded = base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes());
-        format!("Basic {}", encoded)
     }
 
     async fn build_form(&self, email: &Email) -> Result<Form, MailError> {
@@ -266,8 +259,7 @@ impl Mailer for MailgunMailer {
         let response = self
             .client
             .post(&url)
-            .header("Authorization", self.auth_header())
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
+            .basic_auth("api", Some(&self.api_key))
             .multipart(form)
             .send()
             .await?;
@@ -275,7 +267,7 @@ impl Mailer for MailgunMailer {
         let status = response.status();
 
         if status.is_success() {
-            let result: MailgunResponse = response.json().await?;
+            let result: MailgunResponse = super::read_bounded_json(response, "mailgun").await?;
             Ok(DeliveryResult::with_response(
                 result.id,
                 serde_json::json!({
@@ -284,16 +276,8 @@ impl Mailer for MailgunMailer {
                 }),
             ))
         } else {
-            let error_body = response.text().await.unwrap_or_default();
-            let error_msg = serde_json::from_str::<MailgunError>(&error_body)
-                .map(|e| e.message)
-                .unwrap_or_else(|_| error_body);
-
-            Err(MailError::provider_with_status(
-                "mailgun",
-                error_msg,
-                status.as_u16(),
-            ))
+            let bytes = super::read_bounded_bytes(response, "mailgun").await?;
+            Err(parse_mailgun_error(&bytes, status.as_u16()))
         }
     }
 
@@ -306,13 +290,20 @@ impl Mailer for MailgunMailer {
 // Mailgun API Types
 // ============================================================================
 
-#[derive(Debug, Deserialize)]
-struct MailgunResponse {
-    id: String,
-    message: String,
+fn parse_mailgun_error(bytes: &[u8], status_code: u16) -> MailError {
+    if serde_json::from_slice::<serde_json::Map<String, Value>>(bytes).is_ok() {
+        MailError::provider_with_status(
+            "mailgun",
+            format!("request rejected (HTTP {status_code})"),
+            status_code,
+        )
+    } else {
+        super::unparseable_json_error("mailgun", status_code)
+    }
 }
 
 #[derive(Debug, Deserialize)]
-struct MailgunError {
+struct MailgunResponse {
+    id: String,
     message: String,
 }

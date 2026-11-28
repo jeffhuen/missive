@@ -54,7 +54,6 @@ use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
 const SOCKETLABS_API_URL: &str = "https://inject-cx.socketlabs.com/api/v1";
-const MAX_ERROR_CODE_LEN: usize = 64;
 const MAX_ADDRESS_ERROR_CODES: usize = 8;
 
 /// SocketLabs Injection API email provider.
@@ -254,8 +253,8 @@ impl SocketLabsMailer {
                     .collect());
             }
 
-            return Err(MailError::provider_with_status(
-                "socketlabs",
+            return Err(provider_error_from_code(
+                &result.error_code,
                 format!(
                     "[{}] Batch request failed",
                     safe_error_code(&result.error_code)
@@ -330,14 +329,18 @@ impl SocketLabsMailer {
                             "error_code": "Success",
                         }),
                     )),
-                    Some(reason) => Err(MailError::provider_with_status(
-                        "socketlabs",
-                        reason,
-                        status_code,
-                    )),
+                    Some((code, reason)) => Err(match code {
+                        Some(code) => MailError::provider_with_code(
+                            "socketlabs",
+                            code,
+                            reason,
+                            Some(status_code),
+                        ),
+                        None => MailError::provider_with_status("socketlabs", reason, status_code),
+                    }),
                 },
-                None => Err(MailError::provider_with_status(
-                    "socketlabs",
+                None => Err(provider_error_from_code(
+                    &result.error_code,
                     format!(
                         "[{}] missing message result for index {}",
                         safe_error_code(&result.error_code),
@@ -356,8 +359,8 @@ impl SocketLabsMailer {
         if has_failure {
             Err(MailError::batch_failure("socketlabs", outcomes))
         } else if !http_success || result.error_code != "Success" {
-            Err(MailError::provider_with_status(
-                "socketlabs",
+            Err(provider_error_from_code(
+                &result.error_code,
                 format!(
                     "[{}] Batch request failed",
                     safe_error_code(&result.error_code)
@@ -385,36 +388,36 @@ impl Mailer for SocketLabsMailer {
         let response = self
             .client
             .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
+            .bearer_auth(&self.api_key)
             .json(&request)
             .send()
             .await?;
 
         let status = response.status();
         let status_code = status.as_u16();
-        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let result: SocketLabsResponse = serde_json::from_slice(&bytes).map_err(|_| {
-                MailError::provider_with_status("socketlabs", "invalid JSON response", status_code)
-            })?;
+            let result: SocketLabsResponse =
+                super::read_bounded_json(response, "socketlabs").await?;
 
             // SocketLabs returns "Success" for successful requests
             if result.error_code == "Success" {
-                if let Some(reason) = result
+                if let Some((code, reason)) = result
                     .message_results
                     .as_deref()
                     .into_iter()
                     .flatten()
                     .find_map(message_failure_reason)
                 {
-                    return Err(MailError::provider_with_status(
-                        "socketlabs",
-                        reason,
-                        status_code,
-                    ));
+                    return Err(match code {
+                        Some(code) => MailError::provider_with_code(
+                            "socketlabs",
+                            code,
+                            reason,
+                            Some(status_code),
+                        ),
+                        None => MailError::provider_with_status("socketlabs", reason, status_code),
+                    });
                 }
 
                 let receipt = result
@@ -437,7 +440,8 @@ impl Mailer for SocketLabsMailer {
                     .message_results
                     .as_deref()
                     .and_then(|r| r.first())
-                    .and_then(message_failure_reason);
+                    .and_then(message_failure_reason)
+                    .map(|(_, reason)| reason);
                 let message = match detail {
                     Some(detail) => format!("[{}] {}", safe_error_code(&result.error_code), detail),
                     None => format!(
@@ -445,30 +449,29 @@ impl Mailer for SocketLabsMailer {
                         safe_error_code(&result.error_code)
                     ),
                 };
-                Err(MailError::provider_with_status(
-                    "socketlabs",
+                Err(provider_error_from_code(
+                    &result.error_code,
                     message,
                     status_code,
                 ))
             }
         } else {
-            let error: SocketLabsResponse =
-                serde_json::from_slice(&bytes).unwrap_or_else(|_| SocketLabsResponse {
-                    error_code: "UnknownError".to_string(),
-                    message_results: None,
-                    transaction_receipt: None,
-                });
+            let bytes = super::read_bounded_bytes(response, "socketlabs").await?;
+            let Ok(error) = serde_json::from_slice::<SocketLabsResponse>(&bytes) else {
+                return Err(super::unparseable_json_error("socketlabs", status_code));
+            };
             let detail = error
                 .message_results
                 .as_deref()
                 .and_then(|r| r.first())
-                .and_then(message_failure_reason);
+                .and_then(message_failure_reason)
+                .map(|(_, reason)| reason);
             let message = match detail {
                 Some(detail) => format!("[{}] {}", safe_error_code(&error.error_code), detail),
                 None => format!("[{}] Request failed", safe_error_code(&error.error_code)),
             };
-            Err(MailError::provider_with_status(
-                "socketlabs",
+            Err(provider_error_from_code(
+                &error.error_code,
                 message,
                 status_code,
             ))
@@ -497,57 +500,38 @@ impl Mailer for SocketLabsMailer {
         let response = self
             .client
             .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
+            .bearer_auth(&self.api_key)
             .json(&request)
             .send()
             .await?;
 
         let status = response.status();
         let status_code = status.as_u16();
-        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let result: SocketLabsResponse = serde_json::from_slice(&bytes).map_err(|_| {
-                MailError::provider_with_status("socketlabs", "invalid JSON response", status_code)
-            })?;
+            let result: SocketLabsResponse =
+                super::read_bounded_json(response, "socketlabs").await?;
             Self::map_batch_response(result, emails.len(), status_code, true)
-        } else if status == reqwest::StatusCode::BAD_REQUEST {
-            let parsed: Option<SocketLabsResponse> = serde_json::from_slice(&bytes).ok();
-            match parsed {
-                Some(result)
-                    if result.error_code == "Warning"
-                        && result
-                            .message_results
-                            .as_deref()
-                            .is_some_and(|r| !r.is_empty()) =>
-                {
-                    Self::map_batch_response(result, emails.len(), status_code, false)
-                }
-                Some(error) => Err(MailError::provider_with_status(
-                    "socketlabs",
+        } else {
+            let bytes = super::read_bounded_bytes(response, "socketlabs").await?;
+            let Ok(error) = serde_json::from_slice::<SocketLabsResponse>(&bytes) else {
+                return Err(super::unparseable_json_error("socketlabs", status_code));
+            };
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && error.error_code == "Warning"
+                && error
+                    .message_results
+                    .as_deref()
+                    .is_some_and(|r| !r.is_empty())
+            {
+                Self::map_batch_response(error, emails.len(), status_code, false)
+            } else {
+                Err(provider_error_from_code(
+                    &error.error_code,
                     format!("[{}] Request failed", safe_error_code(&error.error_code)),
                     status_code,
-                )),
-                None => Err(MailError::provider_with_status(
-                    "socketlabs",
-                    "[UnknownError] Request failed",
-                    status_code,
-                )),
+                ))
             }
-        } else {
-            let error: SocketLabsResponse =
-                serde_json::from_slice(&bytes).unwrap_or_else(|_| SocketLabsResponse {
-                    error_code: "UnknownError".to_string(),
-                    message_results: None,
-                    transaction_receipt: None,
-                });
-            Err(MailError::provider_with_status(
-                "socketlabs",
-                format!("[{}] Request failed", safe_error_code(&error.error_code)),
-                status_code,
-            ))
         }
     }
 
@@ -563,24 +547,20 @@ fn batch_message_id(receipt: Option<&str>, index: usize) -> String {
     }
 }
 
-fn safe_code_token(raw: Option<&str>) -> Option<&str> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_ERROR_CODE_LEN
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return None;
-    }
-    Some(trimmed)
-}
-
 fn safe_error_code(raw: &str) -> &str {
-    safe_code_token(Some(raw)).unwrap_or("UnknownError")
+    super::safe_code_token(Some(raw)).unwrap_or("UnknownError")
 }
 
-fn failed_address_error_codes(addresses: Option<&[SocketLabsAddressResult]>) -> Vec<&str> {
+fn provider_error_from_code(raw_code: &str, message: String, status_code: u16) -> MailError {
+    match super::safe_code_token(Some(raw_code)) {
+        Some(code) => MailError::provider_with_code("socketlabs", code, message, Some(status_code)),
+        None => MailError::provider_with_status("socketlabs", message, status_code),
+    }
+}
+
+fn failed_address_error_codes(
+    addresses: Option<&[SocketLabsAddressResult]>,
+) -> Vec<(&str, Option<&str>)> {
     let Some(addresses) = addresses else {
         return Vec::new();
     };
@@ -596,11 +576,12 @@ fn failed_address_error_codes(addresses: Option<&[SocketLabsAddressResult]>) -> 
             let rejected = addr.accepted == Some(false);
             let bad_code = raw_code.is_some_and(|c| c != "Success");
             if rejected || bad_code {
-                let label = match raw_code {
-                    Some(c) if c != "Success" => safe_code_token(Some(c)).unwrap_or("Rejected"),
-                    _ => "Rejected",
+                let real_code = match raw_code {
+                    Some(c) if c != "Success" => super::safe_code_token(Some(c)),
+                    _ => None,
                 };
-                Some(label)
+                let label = real_code.unwrap_or("Rejected");
+                Some((label, real_code))
             } else {
                 None
             }
@@ -609,32 +590,57 @@ fn failed_address_error_codes(addresses: Option<&[SocketLabsAddressResult]>) -> 
         .collect()
 }
 
-fn message_failure_reason(mr: &SocketLabsMessageResult) -> Option<String> {
+fn message_failure_reason(mr: &SocketLabsMessageResult) -> Option<(Option<String>, String)> {
     let failed_addrs = failed_address_error_codes(mr.address_result.as_deref());
+    let failed_labels: Vec<&str> = failed_addrs.iter().map(|(label, _)| *label).collect();
+    let first_addr_code = failed_addrs
+        .iter()
+        .find_map(|(_, code)| *code)
+        .map(str::to_owned);
     let raw_code = mr
         .error_code
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let reason = match raw_code {
-        Some("Success") if failed_addrs.is_empty() => return None,
-        Some("Success") => format!("[Success] address errors: {}", failed_addrs.join(", ")),
-        Some(code) if failed_addrs.is_empty() => {
-            format!("[{}] message delivery failed", safe_error_code(code))
+    match raw_code {
+        Some("Success") if failed_labels.is_empty() => None,
+        Some("Success") => Some((
+            first_addr_code,
+            format!("[Success] address errors: {}", failed_labels.join(", ")),
+        )),
+        Some(code) if failed_labels.is_empty() => {
+            let structured = super::safe_code_token(Some(code)).map(str::to_owned);
+            Some((
+                structured,
+                format!("[{}] message delivery failed", safe_error_code(code)),
+            ))
         }
-        Some(code) => format!(
-            "[{}] address errors: {}",
-            safe_error_code(code),
-            failed_addrs.join(", ")
-        ),
-        None if failed_addrs.is_empty() => {
-            "[UnknownError] missing message error code in response".to_string()
+        Some(code) => {
+            let structured = super::safe_code_token(Some(code))
+                .map(str::to_owned)
+                .or(first_addr_code);
+            Some((
+                structured,
+                format!(
+                    "[{}] address errors: {}",
+                    safe_error_code(code),
+                    failed_labels.join(", ")
+                ),
+            ))
         }
-        None => format!("[UnknownError] address errors: {}", failed_addrs.join(", ")),
-    };
-
-    Some(reason)
+        None if failed_labels.is_empty() => Some((
+            None,
+            "[UnknownError] missing message error code in response".to_string(),
+        )),
+        None => Some((
+            first_addr_code,
+            format!(
+                "[UnknownError] address errors: {}",
+                failed_labels.join(", ")
+            ),
+        )),
+    }
 }
 
 // ============================================================================

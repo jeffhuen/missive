@@ -230,23 +230,28 @@ impl Mailer for MailtrapMailer {
         let response = self
             .client
             .post(&url)
-            .header("Content-Type", "application/json")
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
-            .header("Authorization", format!("Bearer {}", self.api_key))
+            .bearer_auth(&self.api_key)
             .json(&request)
             .send()
             .await?;
 
         let status = response.status();
+        let status_code = status.as_u16();
 
         if status.is_success() {
-            let result: MailtrapResponse = response.json().await?;
-            // Return the first message ID, or join them if multiple
-            let message_id = result
+            let result: MailtrapResponse = super::read_bounded_json(response, "mailtrap").await?;
+            let Some(message_id) = result
                 .message_ids
-                .first()
+                .iter()
+                .find(|id| !id.trim().is_empty())
                 .cloned()
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            else {
+                return Err(MailError::provider_with_status(
+                    "mailtrap",
+                    "missing message ID in response",
+                    status_code,
+                ));
+            };
 
             Ok(DeliveryResult::with_response(
                 message_id,
@@ -256,14 +261,8 @@ impl Mailer for MailtrapMailer {
                 }),
             ))
         } else {
-            let error: MailtrapError = response.json().await.unwrap_or_else(|_| MailtrapError {
-                errors: vec!["Unknown error".to_string()],
-            });
-            Err(MailError::provider_with_status(
-                "mailtrap",
-                error.errors.join("; "),
-                status.as_u16(),
-            ))
+            let bytes = super::read_bounded_bytes(response, "mailtrap").await?;
+            Err(parse_mailtrap_error(&bytes, status_code))
         }
     }
 
@@ -323,8 +322,25 @@ struct MailtrapResponse {
     message_ids: Vec<String>,
 }
 
+fn parse_mailtrap_error(bytes: &[u8], status_code: u16) -> MailError {
+    let Ok(error) = serde_json::from_slice::<MailtrapError>(bytes) else {
+        return super::unparseable_json_error("mailtrap", status_code);
+    };
+
+    let message = if error.errors.is_empty() {
+        format!("request rejected (HTTP {status_code})")
+    } else {
+        format!(
+            "request rejected with {} error(s) (HTTP {status_code})",
+            error.errors.len()
+        )
+    };
+
+    MailError::provider_with_status("mailtrap", message, status_code)
+}
+
 #[derive(Debug, Deserialize)]
 struct MailtrapError {
     #[serde(default)]
-    errors: Vec<String>,
+    errors: Vec<serde::de::IgnoredAny>,
 }

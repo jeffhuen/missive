@@ -343,11 +343,16 @@ async fn rejected_cached_ids_refresh_without_session_state_change() {
         assert!(
             matches!(
                 &error,
-                MailError::ProviderError { provider: "jmap", status: None, message }
-                    if message.starts_with(error_type)
+                MailError::ProviderError {
+                    provider: "jmap",
+                    status: None,
+                    message,
+                    ..
+                } if message.starts_with(error_type)
             ),
             "expected {error_type}, got {error}"
         );
+        assert_eq!(error.provider_code(), Some(error_type));
         server.verify().await;
         assert_eq!(server.received_requests().await.unwrap().len(), 5);
         server.reset().await;
@@ -449,8 +454,12 @@ async fn identity_get_failures_stop_delivery() {
         assert!(
             matches!(
                 &error,
-                MailError::ProviderError { provider: "jmap", status, message }
-                    if *status == expected_status && message.contains(expected_message)
+                MailError::ProviderError {
+                    provider: "jmap",
+                    status,
+                    message,
+                    ..
+                } if *status == expected_status && message.contains(expected_message)
             ),
             "{error:?}"
         );
@@ -490,8 +499,12 @@ async fn submission_requires_a_created_id() {
         assert!(
             matches!(
                 &error,
-                MailError::ProviderError { provider: "jmap", status: None, message }
-                    if message.contains(expected_message)
+                MailError::ProviderError {
+                    provider: "jmap",
+                    status: None,
+                    message,
+                    ..
+                } if message.contains(expected_message)
             ),
             "{error:?}"
         );
@@ -585,8 +598,10 @@ async fn deliver_with_http_error() {
         .mount(&server)
         .await;
 
-    let result = mailer.deliver(&valid_email()).await;
-    assert!(result.is_err());
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.provider_status(), Some(500));
+    assert!(err.to_string().contains("HTTP 500"));
+    assert!(!err.to_string().contains("Internal Server Error"));
 }
 
 #[tokio::test]
@@ -607,8 +622,114 @@ async fn deliver_with_401_unauthorized() {
         .mount(&server)
         .await;
 
-    let result = mailer.deliver(&valid_email()).await;
-    assert!(result.is_err());
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.provider_status(), Some(401));
+    assert!(err.to_string().contains("HTTP 401"));
+    assert!(!err.to_string().contains("Unauthorized"));
+}
+
+#[tokio::test]
+async fn deliver_with_pii_http_and_method_errors_never_leaks_pii() {
+    let server = MockServer::start().await;
+    let api_url = format!("{}/api", server.uri());
+    let sensitive = "secret-recipient@example.com";
+
+    let mailer = JmapMailer::new(&server.uri())
+        .credentials("user", "pass")
+        .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
+        .build()
+        .unwrap();
+
+    // 1. Non-JSON 502 HTML proxy response containing PII
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_body_string(format!("<html>Bad Gateway for {sensitive}</html>")),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let html_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(html_err.provider_status(), Some(502));
+    assert_eq!(html_err.provider_code(), None);
+    assert!(html_err.to_string().contains("HTTP 502"));
+    assert!(!html_err.to_string().contains("Unknown error"));
+    assert!(!format!("{html_err}").contains(sensitive));
+    assert!(!format!("{html_err:?}").contains(sensitive));
+
+    // 2. HTTP 400 RFC 7807 Problem Details JSON containing PII in detail
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "type": "urn:ietf:params:jmap:error:limit",
+            "status": 400,
+            "detail": format!("Recipient limit exceeded for {sensitive}")
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let problem_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(problem_err.provider_status(), Some(400));
+    assert_eq!(
+        problem_err.provider_code(),
+        Some("urn:ietf:params:jmap:error:limit")
+    );
+    assert!(!format!("{problem_err}").contains(sensitive));
+    assert!(!format!("{problem_err:?}").contains(sensitive));
+
+    // 3. HTTP 200 JMAP method-level notCreated error containing PII in description
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "methodResponses": [
+                ["Email/set", {
+                    "accountId": "u123456",
+                    "notCreated": {
+                        "draft": {
+                            "type": "invalidProperties",
+                            "description": format!("Invalid recipient {sensitive}")
+                        }
+                    }
+                }, "e0"]
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let method_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(method_err.provider_status(), None);
+    assert_eq!(method_err.provider_code(), Some("invalidProperties"));
+    assert!(!format!("{method_err}").contains(sensitive));
+    assert!(!format!("{method_err:?}").contains(sensitive));
+}
+
+#[tokio::test]
+async fn deliver_rejects_oversized_response_body() {
+    let server = MockServer::start().await;
+    let api_url = format!("{}/api", server.uri());
+
+    let mailer = JmapMailer::new(&server.uri())
+        .credentials("user", "pass")
+        .test_session_with_mailbox(&api_url, "u123456", "mb-drafts")
+        .build()
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 1024 * 1024 + 1]))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("exceeded size limit"));
 }
 
 // ============================================================================

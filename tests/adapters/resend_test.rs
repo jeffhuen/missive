@@ -38,10 +38,13 @@ async fn successful_delivery_returns_ok() {
     let server = MockServer::start().await;
     let mailer = ResendMailer::new("re_123456789").base_url(server.uri());
 
+    let expected_user_agent = format!("missive/{}", missive::VERSION);
+
     Mock::given(method("POST"))
         .and(path("/emails"))
         .and(header("Authorization", "Bearer re_123456789"))
         .and(header("Content-Type", "application/json"))
+        .and(header("User-Agent", expected_user_agent.as_str()))
         .and(body_json(json!({
             "from": "tony.stark@example.com",
             "to": ["steve.rogers@example.com"],
@@ -442,10 +445,12 @@ async fn deliver_with_400_response() {
         .mount(&server)
         .await;
 
-    let result = mailer.deliver(&valid_email()).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(err.to_string().contains("Missing required field"));
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(400));
+    assert_eq!(err.provider_code(), Some("validation_error"));
+    assert!(err.to_string().contains("validation_error"));
+    assert!(!err.to_string().contains("Missing required field"));
 }
 
 #[tokio::test]
@@ -464,18 +469,21 @@ async fn deliver_with_429_response() {
         .mount(&server)
         .await;
 
-    let result = mailer.deliver(&valid_email()).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(err.to_string().contains("Too many requests"));
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert!(err.to_string().contains("rate_limit_exceeded"));
     assert_eq!(err.kind(), "provider_error");
     assert_eq!(err.provider_status(), Some(429));
+    assert_eq!(err.provider_code(), Some("rate_limit_exceeded"));
     match err {
         MailError::ProviderError {
-            provider, status, ..
+            provider,
+            status,
+            code,
+            ..
         } => {
             assert_eq!(provider, "resend");
             assert_eq!(status, Some(429));
+            assert_eq!(code.as_deref(), Some("rate_limit_exceeded"));
         }
         other => panic!("expected provider error, got {other:?}"),
     }
@@ -493,8 +501,75 @@ async fn deliver_with_500_response() {
         .mount(&server)
         .await;
 
-    let result = mailer.deliver(&valid_email()).await;
-    assert!(result.is_err());
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(500));
+    assert_eq!(err.provider_code(), None);
+    assert!(err.to_string().contains("HTTP 500"));
+    assert!(!err.to_string().contains("Unknown error"));
+    assert!(!err.to_string().contains("Internal Server Error"));
+}
+
+#[tokio::test]
+async fn deliver_with_pii_json_and_502_html_never_leaks_pii() {
+    let server = MockServer::start().await;
+    let mailer = ResendMailer::new("re_123456789").base_url(server.uri());
+    let sensitive = "secret-recipient@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "statusCode": 400,
+            "message": format!("Invalid recipient {sensitive}"),
+            "name": "validation_error"
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let json_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(json_err.provider_status(), Some(400));
+    assert_eq!(json_err.provider_code(), Some("validation_error"));
+    assert!(!format!("{json_err}").contains(sensitive));
+    assert!(!format!("{json_err:?}").contains(sensitive));
+
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(ResponseTemplate::new(502).set_body_string(format!(
+            "<html><body>Bad Gateway for {sensitive}</body></html>"
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let html_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(html_err.kind(), "provider_error");
+    assert_eq!(html_err.provider_status(), Some(502));
+    assert_eq!(html_err.provider_code(), None);
+    assert!(html_err.to_string().contains("HTTP 502"));
+    assert!(!html_err.to_string().contains("Unknown error"));
+    assert!(!format!("{html_err}").contains(sensitive));
+    assert!(!format!("{html_err:?}").contains(sensitive));
+}
+
+#[tokio::test]
+async fn deliver_rejects_oversized_response_body() {
+    let server = MockServer::start().await;
+    let mailer = ResendMailer::new("re_123456789").base_url(server.uri());
+    let oversized = vec![b'x'; 1024 * 1024 + 1];
+
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(oversized))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.kind(), "provider_error");
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("exceeded size limit"));
 }
 
 // ============================================================================

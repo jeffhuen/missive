@@ -43,7 +43,6 @@
 //! * `url_tags` (string) - URL query parameters to append to message links
 
 use async_trait::async_trait;
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,7 +52,6 @@ use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
 const MAILJET_API_URL: &str = "https://api.mailjet.com/v3.1";
-const MAX_ERROR_CODE_LEN: usize = 64;
 const MAX_ERROR_ITEMS: usize = 8;
 
 /// Mailjet API email provider.
@@ -94,11 +92,6 @@ impl MailjetMailer {
     pub fn base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
         self
-    }
-
-    fn auth_header(&self) -> String {
-        let credentials = format!("{}:{}", self.api_key, self.secret_key);
-        format!("Basic {}", BASE64.encode(credentials.as_bytes()))
     }
 
     async fn build_message(&self, email: &Email) -> Result<MailjetMessage, MailError> {
@@ -304,23 +297,30 @@ impl MailjetMailer {
             ));
         }
 
-        let error_msg = match msg.errors.as_deref() {
-            Some(errors) if !errors.is_empty() => format_mailjet_errors(errors),
-            Some(_) => "provider returned error details on message".to_string(),
+        let (error_code, error_msg) = match msg.errors.as_deref() {
+            Some(errors) if !errors.is_empty() => (
+                first_mailjet_error_code(errors),
+                format_mailjet_errors(errors),
+            ),
+            Some(_) => (
+                None,
+                "provider returned error details on message".to_string(),
+            ),
             None if msg.status.trim().is_empty() => {
-                "missing message status in response".to_string()
+                (None, "missing message status in response".to_string())
             }
-            None => match safe_code_token(Some(&msg.status)) {
-                Some(status) => format!("unexpected message status: {status}"),
-                None => "unexpected message status".to_string(),
+            None => match super::safe_code_token(Some(&msg.status)) {
+                Some(status) => (None, format!("unexpected message status: {status}")),
+                None => (None, "unexpected message status".to_string()),
             },
         };
 
-        Err(MailError::provider_with_status(
-            "mailjet",
-            error_msg,
-            status_code,
-        ))
+        Err(match error_code {
+            Some(code) => {
+                MailError::provider_with_code("mailjet", code, error_msg, Some(status_code))
+            }
+            None => MailError::provider_with_status("mailjet", error_msg, status_code),
+        })
     }
 
     fn map_batch_outcomes(
@@ -345,19 +345,23 @@ impl MailjetMailer {
         for msg in body.messages.as_deref().unwrap_or(&[]) {
             if let Some(errors) = msg.errors.as_deref() {
                 if !errors.is_empty() {
-                    return MailError::provider_with_status(
-                        "mailjet",
-                        format_mailjet_errors(errors),
-                        status_code,
-                    );
+                    let message = format_mailjet_errors(errors);
+                    return match first_mailjet_error_code(errors) {
+                        Some(code) => MailError::provider_with_code(
+                            "mailjet",
+                            code,
+                            message,
+                            Some(status_code),
+                        ),
+                        None => MailError::provider_with_status("mailjet", message, status_code),
+                    };
                 }
             }
         }
 
-        let error_msg = match (
-            safe_code_token(body.error_code.as_deref()),
-            safe_code_token(body.error_identifier.as_deref()),
-        ) {
+        let code = super::safe_code_token(body.error_code.as_deref());
+        let id = super::safe_code_token(body.error_identifier.as_deref());
+        let error_msg = match (code, id) {
             (Some(code), Some(id)) => {
                 format!("[{code}] request rejected (id: {id}, HTTP {status_code})")
             }
@@ -366,7 +370,12 @@ impl MailjetMailer {
             (None, None) => format!("request rejected (HTTP {status_code})"),
         };
 
-        MailError::provider_with_status("mailjet", error_msg, status_code)
+        match code {
+            Some(code) => {
+                MailError::provider_with_code("mailjet", code, error_msg, Some(status_code))
+            }
+            None => MailError::provider_with_status("mailjet", error_msg, status_code),
+        }
     }
 }
 
@@ -387,21 +396,16 @@ impl Mailer for MailjetMailer {
         let response = self
             .client
             .post(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
+            .basic_auth(&self.api_key, Some(&self.secret_key))
             .json(&request)
             .send()
             .await?;
 
         let status = response.status();
         let status_code = status.as_u16();
-        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let body: MailjetResponse = serde_json::from_slice(&bytes).map_err(|_| {
-                MailError::provider_with_status("mailjet", "invalid JSON response", status_code)
-            })?;
+            let body: MailjetResponse = super::read_bounded_json(response, "mailjet").await?;
             let messages = body.messages.as_deref().unwrap_or(&[]);
             let [msg] = messages else {
                 return Err(MailError::provider_with_status(
@@ -415,7 +419,10 @@ impl Mailer for MailjetMailer {
             };
             Self::parse_message_result(msg, status_code, false)
         } else {
-            let body: MailjetResponse = serde_json::from_slice(&bytes).unwrap_or_default();
+            let bytes = super::read_bounded_bytes(response, "mailjet").await?;
+            let Ok(body) = serde_json::from_slice::<MailjetResponse>(&bytes) else {
+                return Err(super::unparseable_json_error("mailjet", status_code));
+            };
             Err(Self::parse_error_response(&body, status_code))
         }
     }
@@ -440,21 +447,16 @@ impl Mailer for MailjetMailer {
         let response = self
             .client
             .post(&url)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/json")
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
+            .basic_auth(&self.api_key, Some(&self.secret_key))
             .json(&request)
             .send()
             .await?;
 
         let status = response.status();
         let status_code = status.as_u16();
-        let bytes = response.bytes().await?;
 
         if status.is_success() {
-            let body: MailjetResponse = serde_json::from_slice(&bytes).map_err(|_| {
-                MailError::provider_with_status("mailjet", "invalid JSON response", status_code)
-            })?;
+            let body: MailjetResponse = super::read_bounded_json(response, "mailjet").await?;
             let messages = body.messages.as_deref().unwrap_or(&[]);
             if messages.len() != emails.len() {
                 return Err(MailError::provider_with_status(
@@ -475,7 +477,10 @@ impl Mailer for MailjetMailer {
                 outcomes.into_iter().collect()
             }
         } else {
-            let body: MailjetResponse = serde_json::from_slice(&bytes).unwrap_or_default();
+            let bytes = super::read_bounded_bytes(response, "mailjet").await?;
+            let Ok(body) = serde_json::from_slice::<MailjetResponse>(&bytes) else {
+                return Err(super::unparseable_json_error("mailjet", status_code));
+            };
             let messages = body.messages.as_deref().unwrap_or(&[]);
             if !messages.is_empty() && messages.len() == emails.len() {
                 let (outcomes, has_failure) = Self::map_batch_outcomes(messages, status_code);
@@ -492,24 +497,18 @@ impl Mailer for MailjetMailer {
     }
 }
 
-fn safe_code_token(raw: Option<&str>) -> Option<&str> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_ERROR_CODE_LEN
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return None;
-    }
-    Some(trimmed)
+fn first_mailjet_error_code(errors: &[MailjetError]) -> Option<&str> {
+    errors
+        .iter()
+        .take(MAX_ERROR_ITEMS)
+        .find_map(|err| super::safe_code_token(err.error_code.as_deref()))
 }
 
 fn format_mailjet_errors(errors: &[MailjetError]) -> String {
     let mut parts = Vec::new();
     for err in errors.iter().take(MAX_ERROR_ITEMS) {
-        let code = safe_code_token(err.error_code.as_deref());
-        let id = safe_code_token(err.error_identifier.as_deref());
+        let code = super::safe_code_token(err.error_code.as_deref());
+        let id = super::safe_code_token(err.error_identifier.as_deref());
         match (code, id, err.status_code) {
             (Some(code), Some(id), _) => parts.push(format!("[{code}] (id: {id})")),
             (Some(code), None, _) => parts.push(format!("[{code}]")),

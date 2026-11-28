@@ -107,8 +107,7 @@ impl Mailer for GmailMailer {
             .client
             .post(&self.base_url)
             .header("Content-Type", "message/rfc822")
-            .header("Authorization", format!("Bearer {}", self.access_token))
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
+            .bearer_auth(&self.access_token)
             .body(raw_message)
             .send()
             .await?;
@@ -116,7 +115,7 @@ impl Mailer for GmailMailer {
         let status = response.status();
 
         if status.is_success() {
-            let result: GmailResponse = response.json().await?;
+            let result: GmailResponse = super::read_bounded_json(response, "gmail").await?;
             Ok(DeliveryResult::with_response(
                 result.id.clone(),
                 serde_json::json!({
@@ -127,12 +126,8 @@ impl Mailer for GmailMailer {
                 }),
             ))
         } else {
-            let error_text = response.text().await.unwrap_or_default();
-            Err(MailError::provider_with_status(
-                "gmail",
-                error_text,
-                status.as_u16(),
-            ))
+            let bytes = super::read_bounded_bytes(response, "gmail").await?;
+            Err(parse_gmail_error(&bytes, status.as_u16()))
         }
     }
 
@@ -145,6 +140,38 @@ impl Mailer for GmailMailer {
 // Gmail API Types
 // ============================================================================
 
+fn parse_gmail_error(bytes: &[u8], status_code: u16) -> MailError {
+    let Ok(envelope) = serde_json::from_slice::<GmailErrorEnvelope>(bytes) else {
+        return super::unparseable_json_error("gmail", status_code);
+    };
+
+    let code = super::safe_code_token(envelope.error.status.as_deref())
+        .map(str::to_owned)
+        .or_else(|| {
+            envelope
+                .error
+                .errors
+                .iter()
+                .find_map(|item| super::safe_code_token(item.reason.as_deref()))
+                .map(str::to_owned)
+        })
+        .or_else(|| envelope.error.code.map(|code| code.to_string()));
+
+    match code {
+        Some(code) => MailError::provider_with_code(
+            "gmail",
+            code.clone(),
+            format!("[{code}] request rejected (HTTP {status_code})"),
+            Some(status_code),
+        ),
+        None => MailError::provider_with_status(
+            "gmail",
+            format!("request rejected (HTTP {status_code})"),
+            status_code,
+        ),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GmailResponse {
@@ -152,6 +179,27 @@ struct GmailResponse {
     thread_id: String,
     #[serde(default)]
     label_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GmailErrorEnvelope {
+    error: GmailErrorBody,
+}
+
+#[derive(Debug, Deserialize)]
+struct GmailErrorBody {
+    #[serde(default)]
+    code: Option<u16>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    errors: Vec<GmailErrorItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GmailErrorItem {
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[cfg(test)]

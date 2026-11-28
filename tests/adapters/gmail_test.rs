@@ -243,10 +243,13 @@ async fn deliver_with_unauthorized_error() {
         .mount(&server)
         .await;
 
-    let result = mailer.deliver(&valid_email()).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(err.contains("401") || err.contains("Invalid"));
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.provider_status(), Some(401));
+    assert_eq!(err.provider_code(), Some("UNAUTHENTICATED"));
+    let display = err.to_string();
+    assert!(display.contains("UNAUTHENTICATED"));
+    assert!(display.contains("401"));
+    assert!(!display.contains("Invalid Credentials"));
 }
 
 #[tokio::test]
@@ -266,8 +269,71 @@ async fn deliver_with_500_response() {
         .mount(&server)
         .await;
 
-    let result = mailer.deliver(&valid_email()).await;
-    assert!(result.is_err());
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.provider_status(), Some(500));
+    assert_eq!(err.provider_code(), Some("500"));
+}
+
+#[tokio::test]
+async fn deliver_with_pii_json_and_502_html_never_leaks_pii() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+    let sensitive = "secret-recipient@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": format!("Invalid To header: {sensitive}")
+            }
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let json_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(json_err.provider_status(), Some(400));
+    assert_eq!(json_err.provider_code(), Some("INVALID_ARGUMENT"));
+    assert!(!format!("{json_err}").contains(sensitive));
+    assert!(!format!("{json_err:?}").contains(sensitive));
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_body_string(format!("<html>Bad Gateway for {sensitive}</html>")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let html_err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(html_err.provider_status(), Some(502));
+    assert_eq!(html_err.provider_code(), None);
+    assert!(html_err.to_string().contains("HTTP 502"));
+    assert!(!html_err.to_string().contains("Unknown error"));
+    assert!(!format!("{html_err}").contains(sensitive));
+    assert!(!format!("{html_err:?}").contains(sensitive));
+}
+
+#[tokio::test]
+async fn deliver_rejects_oversized_response_body() {
+    let server = MockServer::start().await;
+    let mailer = GmailMailer::new("test_access_token").base_url(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 1024 * 1024 + 1]))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("exceeded size limit"));
 }
 
 // ============================================================================

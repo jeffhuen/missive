@@ -284,12 +284,7 @@ impl Mailer for ResendMailer {
         let request = self.build_request(email).await?;
 
         let url = format!("{}/emails", self.base_url);
-        let mut req = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .header("User-Agent", format!("missive/{}", crate::VERSION));
+        let mut req = self.client.post(&url).bearer_auth(&self.api_key);
 
         // Add idempotency key header if provided
         if let Some(idempotency_key) = email.provider_options.get("idempotency_key") {
@@ -303,21 +298,14 @@ impl Mailer for ResendMailer {
         let status = response.status();
 
         if status.is_success() {
-            let result: ResendResponse = response.json().await?;
+            let result: ResendResponse = super::read_bounded_json(response, "resend").await?;
             Ok(DeliveryResult::with_response(
                 result.id,
                 serde_json::json!({ "provider": "resend" }),
             ))
         } else {
-            let error: ResendError = response.json().await.unwrap_or_else(|_| ResendError {
-                message: "Unknown error".to_string(),
-                name: None,
-            });
-            Err(MailError::provider_with_status(
-                "resend",
-                error.message,
-                status.as_u16(),
-            ))
+            let bytes = super::read_bounded_bytes(response, "resend").await?;
+            Err(parse_resend_error(&bytes, status.as_u16()))
         }
     }
 
@@ -366,9 +354,7 @@ impl Mailer for ResendMailer {
         let response = self
             .client
             .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
+            .bearer_auth(&self.api_key)
             .json(&requests)
             .send()
             .await?;
@@ -376,7 +362,7 @@ impl Mailer for ResendMailer {
         let status = response.status();
 
         if status.is_success() {
-            let result: ResendBatchResponse = response.json().await?;
+            let result: ResendBatchResponse = super::read_bounded_json(response, "resend").await?;
             Ok(result
                 .data
                 .into_iter()
@@ -385,15 +371,8 @@ impl Mailer for ResendMailer {
                 })
                 .collect())
         } else {
-            let error: ResendError = response.json().await.unwrap_or_else(|_| ResendError {
-                message: "Unknown error".to_string(),
-                name: None,
-            });
-            Err(MailError::provider_with_status(
-                "resend",
-                error.message,
-                status.as_u16(),
-            ))
+            let bytes = super::read_bounded_bytes(response, "resend").await?;
+            Err(parse_resend_error(&bytes, status.as_u16()))
         }
     }
 
@@ -466,10 +445,28 @@ struct ResendBatchResponse {
     data: Vec<ResendResponse>,
 }
 
+fn parse_resend_error(bytes: &[u8], status_code: u16) -> MailError {
+    let Ok(error) = serde_json::from_slice::<ResendError>(bytes) else {
+        return super::unparseable_json_error("resend", status_code);
+    };
+
+    match super::safe_code_token(error.name.as_deref()) {
+        Some(code) => MailError::provider_with_code(
+            "resend",
+            code,
+            format!("[{code}] request rejected (HTTP {status_code})"),
+            Some(status_code),
+        ),
+        None => MailError::provider_with_status(
+            "resend",
+            format!("request rejected (HTTP {status_code})"),
+            status_code,
+        ),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ResendError {
-    message: String,
     #[serde(default)]
-    #[allow(dead_code)]
     name: Option<String>,
 }

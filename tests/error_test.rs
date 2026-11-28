@@ -134,3 +134,59 @@ fn batch_failure_computes_counts_kind_and_results() {
         .batch_results()
         .is_none());
 }
+
+#[test]
+fn provider_error_exposes_status_and_structured_code() {
+    let plain = MailError::provider("jmap", "method error");
+    assert_eq!(plain.kind(), "provider_error");
+    assert_eq!(plain.provider_status(), None);
+    assert_eq!(plain.provider_code(), None);
+
+    let with_status =
+        MailError::provider_with_status("mailgun", "request rejected (HTTP 429)", 429);
+    assert_eq!(with_status.kind(), "provider_error");
+    assert_eq!(with_status.provider_status(), Some(429));
+    assert_eq!(with_status.provider_code(), None);
+
+    let with_code = MailError::provider_with_code(
+        "resend",
+        "rate_limit_exceeded",
+        "[rate_limit_exceeded] request rejected (HTTP 429)",
+        Some(429),
+    );
+    assert_eq!(with_code.kind(), "provider_error");
+    assert_eq!(with_code.provider_status(), Some(429));
+    assert_eq!(with_code.provider_code(), Some("rate_limit_exceeded"));
+    assert_eq!(
+        with_code.to_string(),
+        "provider error (resend): [rate_limit_exceeded] request rejected (HTTP 429)"
+    );
+
+    match with_code {
+        MailError::ProviderError {
+            provider,
+            message,
+            status,
+            code,
+            ..
+        } => {
+            assert_eq!(provider, "resend");
+            assert_eq!(message, "[rate_limit_exceeded] request rejected (HTTP 429)");
+            assert_eq!(status, Some(429));
+            assert_eq!(code.as_deref(), Some("rate_limit_exceeded"));
+        }
+        other => panic!("expected MailError::ProviderError, got {other:?}"),
+    }
+
+    let jmap_method_err = MailError::provider_with_code(
+        "jmap",
+        "invalidArguments",
+        "invalidArguments: method error",
+        None,
+    );
+    assert_eq!(jmap_method_err.provider_status(), None);
+    assert_eq!(jmap_method_err.provider_code(), Some("invalidArguments"));
+
+    assert_eq!(MailError::NotConfigured.provider_status(), None);
+    assert_eq!(MailError::NotConfigured.provider_code(), None);
+}

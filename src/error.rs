@@ -38,6 +38,7 @@ pub enum MailError {
 
     /// Failed to read attachment file.
     #[error("failed to read attachment {path}: {source}")]
+    #[non_exhaustive]
     AttachmentReadError {
         /// Attachment path that failed to read.
         path: String,
@@ -60,11 +61,16 @@ pub enum MailError {
 
     /// Provider-specific error with details.
     #[error("provider error ({provider}): {message}")]
+    #[non_exhaustive]
     ProviderError {
+        /// Provider name.
         provider: &'static str,
+        /// Redacted diagnostic message.
         message: String,
-        /// Optional HTTP status code
+        /// Optional HTTP status code.
         status: Option<u16>,
+        /// Optional structured provider error code.
+        code: Option<String>,
     },
 
     /// One or more messages in a batch failed to deliver while others may have succeeded.
@@ -135,6 +141,7 @@ impl MailError {
             provider,
             message: message.into(),
             status: None,
+            code: None,
         }
     }
 
@@ -148,6 +155,37 @@ impl MailError {
             provider,
             message: message.into(),
             status: Some(status),
+            code: None,
+        }
+    }
+
+    /// Create a provider error with a structured provider error code and optional HTTP status.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use missive::MailError;
+    ///
+    /// let err = MailError::provider_with_code(
+    ///     "resend",
+    ///     "rate_limit_exceeded",
+    ///     "[rate_limit_exceeded] request rejected (HTTP 429)",
+    ///     Some(429),
+    /// );
+    /// assert_eq!(err.provider_code(), Some("rate_limit_exceeded"));
+    /// assert_eq!(err.provider_status(), Some(429));
+    /// ```
+    pub fn provider_with_code(
+        provider: &'static str,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        status: Option<u16>,
+    ) -> Self {
+        Self::ProviderError {
+            provider,
+            message: message.into(),
+            status,
+            code: Some(code.into()),
         }
     }
 
@@ -215,6 +253,14 @@ impl MailError {
     pub fn provider_status(&self) -> Option<u16> {
         match self {
             MailError::ProviderError { status, .. } => *status,
+            _ => None,
+        }
+    }
+
+    /// Structured error code reported by a provider error, when available.
+    pub fn provider_code(&self) -> Option<&str> {
+        match self {
+            MailError::ProviderError { code, .. } => code.as_deref(),
             _ => None,
         }
     }

@@ -257,8 +257,6 @@ impl Mailer for BrevoMailer {
             .client
             .post(&url)
             .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
             .header("Api-Key", &self.api_key)
             .json(&request)
             .send()
@@ -267,21 +265,14 @@ impl Mailer for BrevoMailer {
         let status = response.status();
 
         if status.is_success() {
-            let result: BrevoResponse = response.json().await?;
+            let result: BrevoResponse = super::read_bounded_json(response, "brevo").await?;
             Ok(DeliveryResult::with_response(
                 result.message_id,
                 serde_json::json!({ "provider": "brevo" }),
             ))
         } else {
-            let error: BrevoError = response.json().await.unwrap_or_else(|_| BrevoError {
-                code: "unknown".to_string(),
-                message: "Unknown error".to_string(),
-            });
-            Err(MailError::provider_with_status(
-                "brevo",
-                format!("[{}] {}", error.code, error.message),
-                status.as_u16(),
-            ))
+            let bytes = super::read_bounded_bytes(response, "brevo").await?;
+            Err(parse_brevo_error(&bytes, status.as_u16()))
         }
     }
 
@@ -361,8 +352,6 @@ impl Mailer for BrevoMailer {
             .client
             .post(&url)
             .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
             .header("Api-Key", &self.api_key)
             .json(&batch_request)
             .send()
@@ -371,7 +360,7 @@ impl Mailer for BrevoMailer {
         let status = response.status();
 
         if status.is_success() {
-            let result: BrevoBatchResponse = response.json().await?;
+            let result: BrevoBatchResponse = super::read_bounded_json(response, "brevo").await?;
             Ok(result
                 .message_ids
                 .into_iter()
@@ -380,15 +369,8 @@ impl Mailer for BrevoMailer {
                 })
                 .collect())
         } else {
-            let error: BrevoError = response.json().await.unwrap_or_else(|_| BrevoError {
-                code: "unknown".to_string(),
-                message: "Unknown error".to_string(),
-            });
-            Err(MailError::provider_with_status(
-                "brevo",
-                format!("[{}] {}", error.code, error.message),
-                status.as_u16(),
-            ))
+            let bytes = super::read_bounded_bytes(response, "brevo").await?;
+            Err(parse_brevo_error(&bytes, status.as_u16()))
         }
     }
 
@@ -570,8 +552,28 @@ struct BrevoBatchResponse {
     message_ids: Vec<String>,
 }
 
+fn parse_brevo_error(bytes: &[u8], status_code: u16) -> MailError {
+    let Ok(error) = serde_json::from_slice::<BrevoError>(bytes) else {
+        return super::unparseable_json_error("brevo", status_code);
+    };
+
+    match super::safe_code_token(error.code.as_deref()) {
+        Some(code) => MailError::provider_with_code(
+            "brevo",
+            code,
+            format!("[{code}] request rejected (HTTP {status_code})"),
+            Some(status_code),
+        ),
+        None => MailError::provider_with_status(
+            "brevo",
+            format!("request rejected (HTTP {status_code})"),
+            status_code,
+        ),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct BrevoError {
-    code: String,
-    message: String,
+    #[serde(default)]
+    code: Option<String>,
 }

@@ -199,7 +199,7 @@ impl JmapMailer {
         session: &Arc<JmapSession>,
         response: reqwest::Response,
     ) -> Result<JmapResponse, MailError> {
-        let response: JmapResponse = response.json().await?;
+        let response: JmapResponse = super::read_bounded_json(response, "jmap").await?;
         if let (Some(expected), Some(actual)) = (&session.state, &response.session_state) {
             if expected != actual {
                 self.invalidate_session(session)?;
@@ -221,7 +221,7 @@ impl JmapMailer {
             ));
         }
 
-        let session: JmapSessionResponse = response.json().await?;
+        let session: JmapSessionResponse = super::read_bounded_json(response, "jmap").await?;
 
         // Get the primary account ID
         let account_id = session
@@ -278,11 +278,7 @@ impl JmapMailer {
         };
 
         let req = self.apply_auth(self.client.post(&session.api_url));
-        let response = req
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await?;
+        let response = req.json(&request).send().await?;
 
         if !response.status().is_success() {
             return Err(MailError::provider_with_status(
@@ -297,11 +293,15 @@ impl JmapMailer {
         let mut identity_id = None;
         for (method, result, _) in &jmap_response.method_responses {
             if method == "error" {
-                let error_type = result["type"].as_str().unwrap_or("unknown");
-                return Err(MailError::provider(
-                    "jmap",
-                    format!("Identity/get failed: {error_type}"),
-                ));
+                return Err(match safe_jmap_error_code(result["type"].as_str()) {
+                    Some(code) => MailError::provider_with_code(
+                        "jmap",
+                        code,
+                        format!("Identity/get failed: {code}"),
+                        None,
+                    ),
+                    None => MailError::provider("jmap", "Identity/get failed"),
+                });
             }
             if method == "Identity/get" {
                 identity_id = result["list"]
@@ -348,11 +348,7 @@ impl JmapMailer {
         };
 
         let req = self.apply_auth(self.client.post(&session.api_url));
-        let response = req
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await?;
+        let response = req.json(&request).send().await?;
 
         if !response.status().is_success() {
             return Err(MailError::provider_with_status(
@@ -732,22 +728,13 @@ impl Mailer for JmapMailer {
 
         // Send request
         let req = self.apply_auth(self.client.post(&session.api_url));
-        let response = req
-            .header("Content-Type", "application/json")
-            .header("User-Agent", format!("missive/{}", crate::VERSION))
-            .json(&request)
-            .send()
-            .await?;
+        let response = req.json(&request).send().await?;
 
         let status = response.status();
 
         if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(MailError::provider_with_status(
-                "jmap",
-                format!("JMAP request failed: {}", error_text),
-                status.as_u16(),
-            ));
+            let bytes = super::read_bounded_bytes(response, "jmap").await?;
+            return Err(parse_jmap_http_error(&bytes, status.as_u16()));
         }
 
         let jmap_response = self.read_method_response(&session, response).await?;
@@ -762,10 +749,10 @@ impl Mailer for JmapMailer {
                 {
                     // A removed mailbox or identity need not change the session state.
                     invalidate_cache = true;
-                    first_error.get_or_insert((error, "Creation failed"));
+                    first_error.get_or_insert((error, "creation failed"));
                 }
             } else if method == "error" {
-                first_error.get_or_insert((result, "Unknown error"));
+                first_error.get_or_insert((result, "method error"));
                 let id_property = match call_id.as_str() {
                     "e0" => Some("mailboxIds"),
                     "s0" => Some("identityId"),
@@ -787,15 +774,16 @@ impl Mailer for JmapMailer {
         if invalidate_cache {
             self.invalidate_session(&session)?;
         }
-        if let Some((error, fallback_description)) = first_error {
-            let error_type = error["type"].as_str().unwrap_or("unknown");
-            let description = error["description"]
-                .as_str()
-                .unwrap_or(fallback_description);
-            return Err(MailError::provider(
-                "jmap",
-                format!("{error_type}: {description}"),
-            ));
+        if let Some((error, fallback_message)) = first_error {
+            return Err(match safe_jmap_error_code(error["type"].as_str()) {
+                Some(code) => MailError::provider_with_code(
+                    "jmap",
+                    code,
+                    format!("{code}: {fallback_message}"),
+                    None,
+                ),
+                None => MailError::provider("jmap", fallback_message),
+            });
         }
 
         let submission_id = jmap_response
@@ -826,6 +814,40 @@ impl Mailer for JmapMailer {
 // ============================================================================
 // JMAP Protocol Types
 // ============================================================================
+
+fn safe_jmap_error_code(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if let Some(suffix) = trimmed.strip_prefix("urn:ietf:params:jmap:error:") {
+        return super::safe_code_token(Some(suffix)).map(|_| trimmed);
+    }
+    super::safe_code_token(Some(trimmed))
+}
+
+fn parse_jmap_http_error(bytes: &[u8], status_code: u16) -> MailError {
+    let Ok(problem) = serde_json::from_slice::<JmapProblemDetails>(bytes) else {
+        return super::unparseable_json_error("jmap", status_code);
+    };
+
+    match safe_jmap_error_code(problem.problem_type.as_deref()) {
+        Some(code) => MailError::provider_with_code(
+            "jmap",
+            code,
+            format!("[{code}] JMAP request failed (HTTP {status_code})"),
+            Some(status_code),
+        ),
+        None => MailError::provider_with_status(
+            "jmap",
+            format!("JMAP request failed (HTTP {status_code})"),
+            status_code,
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct JmapProblemDetails {
+    #[serde(default, rename = "type")]
+    problem_type: Option<String>,
+}
 
 #[derive(Debug, Serialize)]
 struct JmapRequest {

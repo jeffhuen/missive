@@ -259,13 +259,12 @@ async fn api_error_parses_correctly() {
         .mount(&server)
         .await;
 
-    let result = mailer.deliver(&valid_email()).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
     assert_eq!(err.provider_status(), Some(500));
-    assert!(err
-        .to_string()
-        .contains("[ErrorCode] Error Message & \"details\""));
+    assert_eq!(err.provider_code(), Some("ErrorCode"));
+    assert!(err.to_string().contains("[ErrorCode]"));
+    assert!(err.to_string().contains("HTTP 500"));
+    assert!(!err.to_string().contains("Error Message"));
 }
 
 #[tokio::test]
@@ -282,7 +281,51 @@ async fn api_error_with_comments_preserves_the_ses_diagnostic() {
 
     let err = mailer.deliver(&valid_email()).await.unwrap_err();
     assert_eq!(err.provider_status(), Some(403));
-    assert!(err.to_string().ends_with("[Denied] Access denied"));
+    assert_eq!(err.provider_code(), Some("Denied"));
+    assert!(err.to_string().contains("[Denied]"));
+    assert!(err.to_string().contains("HTTP 403"));
+    assert!(!err.to_string().contains("Access denied"));
+}
+
+#[tokio::test]
+async fn valid_ses_xml_error_does_not_leak_recipient_pii_from_message() {
+    let server = MockServer::start().await;
+    let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+    let sensitive = "secret-recipient@example.com";
+    let body = format!(
+        "<ErrorResponse><Error><Type>Sender</Type><Code>MessageRejected</Code><Message>Email address is not verified: {sensitive}</Message></Error></ErrorResponse>"
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.provider_status(), Some(400));
+    assert_eq!(err.provider_code(), Some("MessageRejected"));
+    assert!(err.to_string().contains("[MessageRejected]"));
+    assert!(!format!("{err}").contains(sensitive));
+    assert!(!format!("{err:?}").contains(sensitive));
+}
+
+#[tokio::test]
+async fn oversized_ses_response_is_rejected() {
+    let server = MockServer::start().await;
+    let mailer = AmazonSesMailer::new("us-east-1", "test_access", "test_secret").host(server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 1024 * 1024 + 1]))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = mailer.deliver(&valid_email()).await.unwrap_err();
+    assert_eq!(err.provider_status(), Some(200));
+    assert!(err.to_string().contains("exceeded size limit"));
 }
 
 #[tokio::test]

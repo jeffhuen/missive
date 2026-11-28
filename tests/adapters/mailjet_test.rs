@@ -279,6 +279,7 @@ async fn deliver_with_400_response() {
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(err.provider_status(), Some(400));
+    assert_eq!(err.provider_code(), Some("mj-0004"));
     assert!(err.to_string().contains("mj-0004"));
 }
 
@@ -304,6 +305,7 @@ async fn deliver_with_global_400_error() {
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(err.provider_status(), Some(400));
+    assert_eq!(err.provider_code(), Some("mj-0002"));
     assert!(err.to_string().contains("mj-0002"));
 }
 
@@ -996,6 +998,49 @@ async fn deliver_with_malformed_200_json_does_not_leak_typed_field_email() {
         !format!("{err:?}").contains(sensitive),
         "Debug leaked typed-field email: {err:?}"
     );
+}
+
+#[tokio::test]
+async fn deliver_with_502_html_and_oversized_response_is_bounded_and_redacted() {
+    let server = MockServer::start().await;
+    let mailer = MailjetMailer::new("public_key", "private_key").base_url(server.uri());
+    let sensitive = "secret-recipient@example.com";
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_body_string(format!("<html>Bad Gateway for {sensitive}</html>")),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let html_err = mailer
+        .deliver(&valid_email().text_body("Hello"))
+        .await
+        .unwrap_err();
+    assert_eq!(html_err.provider_status(), Some(502));
+    assert_eq!(html_err.provider_code(), None);
+    assert!(html_err.to_string().contains("HTTP 502"));
+    assert!(!html_err.to_string().contains("Unknown error"));
+    assert!(!format!("{html_err}").contains(sensitive));
+    assert!(!format!("{html_err:?}").contains(sensitive));
+
+    Mock::given(method("POST"))
+        .and(path("/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 1024 * 1024 + 1]))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let big_err = mailer
+        .deliver(&valid_email().text_body("Hello"))
+        .await
+        .unwrap_err();
+    assert_eq!(big_err.provider_status(), Some(200));
+    assert!(big_err.to_string().contains("exceeded size limit"));
 }
 
 // ============================================================================
