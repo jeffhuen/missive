@@ -138,8 +138,10 @@ jobs:
       - name: Supported WASM providers avoid Tokio and parking_lot
         run: |
           tree=$(cargo tree --target wasm32-unknown-unknown --no-default-features --features "wasm,resend" --edges normal)
-          ! printf '%s\n' "$tree" | grep -F "tokio v"
-          ! printf '%s\n' "$tree" | grep -F "parking_lot"
+          if printf '%s\n' "$tree" | grep -Eq 'tokio v|parking_lot v'; then
+            echo "Forbidden native dependency found in WASM tree" >&2
+            exit 1
+          fi
 
   audit:
     name: Security Audit

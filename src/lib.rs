@@ -437,8 +437,10 @@ pub async fn deliver(email: &Email) -> Result<DeliveryResult, MailError> {
 ///
 /// let mailer = ResendMailer::new("different_api_key");
 /// let email = Email::new()
+///     .from("sender@example.com")
 ///     .to("user@example.com")
-///     .subject("Hello!");
+///     .subject("Hello!")
+///     .text_body("Hello from missive!");
 ///
 /// deliver_with(&email, &mailer).await?;
 /// # Ok(())
