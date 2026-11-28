@@ -2,8 +2,12 @@
 //!
 //! These tests define the expected behavior for interceptors.
 
+use async_trait::async_trait;
 use missive::providers::LocalMailer;
-use missive::{Address, Email, Interceptor, InterceptorExt, MailError, Mailer};
+use missive::{
+    Address, DeliveryResult, Email, Interceptor, InterceptorExt, MailError, Mailer, PrepareContext,
+    PreparedEmail,
+};
 
 /// Test that a basic interceptor can modify an email.
 #[tokio::test]
@@ -272,5 +276,189 @@ async fn test_interceptor_replace_header() {
             ("X-Keep".to_string(), "yes".to_string()),
             ("X-Trace".to_string(), "override".to_string()),
         ]
+    );
+}
+
+/// Custom middleware forwarding `prepare_with_context` preserves interceptor state
+/// across partial-stack `PreparedEmail` delivery for both single and batch paths.
+#[tokio::test]
+async fn custom_forwarding_middleware_preserves_applied_interceptors_in_single_and_batch_delivery()
+{
+    struct CustomForwarder<M> {
+        inner: M,
+    }
+
+    #[async_trait]
+    impl<M: Mailer> Mailer for CustomForwarder<M> {
+        fn prepare_email(
+            &self,
+            email: Email,
+            default_from: Option<Address>,
+        ) -> Result<PreparedEmail, MailError> {
+            self.inner.prepare_email(email, default_from)
+        }
+
+        fn prepare_with_context(
+            &self,
+            context: PrepareContext,
+        ) -> Result<PreparedEmail, MailError> {
+            self.inner.prepare_with_context(context)
+        }
+
+        async fn deliver_prepared(
+            &self,
+            email: &PreparedEmail,
+        ) -> Result<DeliveryResult, MailError> {
+            self.inner.deliver_prepared(email).await
+        }
+
+        async fn deliver_many_prepared(
+            &self,
+            emails: &[PreparedEmail],
+        ) -> Result<Vec<DeliveryResult>, MailError> {
+            self.inner.deliver_many_prepared(emails).await
+        }
+
+        fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+            self.inner.validate_batch(emails)
+        }
+
+        fn provider_name(&self) -> &'static str {
+            self.inner.provider_name()
+        }
+
+        fn validate_config(&self) -> Result<(), MailError> {
+            self.inner.validate_config()
+        }
+    }
+
+    let local = LocalMailer::new();
+    let inner = local.clone().with_interceptor(|email: Email| {
+        let subject = format!("{}I", email.subject_line());
+        Ok(email.subject(subject))
+    });
+    let outer = CustomForwarder {
+        inner: inner.clone(),
+    }
+    .with_interceptor(|email: Email| {
+        let subject = format!("{}O", email.subject_line());
+        Ok(email.subject(subject))
+    });
+
+    let prepared_single = inner
+        .prepare_email(
+            Email::new()
+                .from("sender@example.com")
+                .to("recipient@example.com")
+                .subject("Hi"),
+            None,
+        )
+        .unwrap();
+    outer.deliver_prepared(&prepared_single).await.unwrap();
+
+    let prepared_batch = vec![
+        inner
+            .prepare_email(
+                Email::new()
+                    .from("sender@example.com")
+                    .to("one@example.com")
+                    .subject("Hi"),
+                None,
+            )
+            .unwrap(),
+        inner
+            .prepare_email(
+                Email::new()
+                    .from("sender@example.com")
+                    .to("two@example.com")
+                    .subject("Hi"),
+                None,
+            )
+            .unwrap(),
+    ];
+    outer.deliver_many_prepared(&prepared_batch).await.unwrap();
+
+    let subjects: Vec<String> = local
+        .emails()
+        .into_iter()
+        .map(|stored| stored.email.subject_line().to_string())
+        .collect();
+    assert_eq!(subjects, vec!["HiIO", "HiIO", "HiIO"]);
+}
+
+/// `WithInterceptor`, `PrepareContext`, and `PreparedEmail` do not leak internal
+/// interceptor IDs in `Debug` output, and callers cannot use `PrepareContext`
+/// to bypass a rejecting interceptor.
+#[tokio::test]
+async fn prepare_context_is_unforgeable_and_debug_omits_interceptor_ids() {
+    #[derive(Debug)]
+    struct DebugMailer;
+
+    #[async_trait]
+    impl Mailer for DebugMailer {
+        async fn deliver_prepared(
+            &self,
+            email: &PreparedEmail,
+        ) -> Result<DeliveryResult, MailError> {
+            email.ensure_provider(self.provider_name())?;
+            Ok(DeliveryResult::new("ok"))
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "debug_mailer"
+        }
+    }
+
+    #[derive(Debug)]
+    struct RejectBlocked;
+
+    impl Interceptor for RejectBlocked {
+        fn intercept(&self, email: Email) -> Result<Email, MailError> {
+            if email.subject_line().contains("BLOCKED") {
+                return Err(MailError::SendError("blocked by interceptor".into()));
+            }
+            Ok(email)
+        }
+    }
+
+    let mailer = DebugMailer.with_interceptor(RejectBlocked);
+    let wrapper_debug = format!("{mailer:?}");
+    assert!(!wrapper_debug.contains("marker_id"), "{wrapper_debug}");
+    assert!(
+        !wrapper_debug.chars().any(|c| c.is_ascii_digit()),
+        "Debug output must not leak numeric marker_id: {wrapper_debug}"
+    );
+    assert!(wrapper_debug.contains("WithInterceptor"), "{wrapper_debug}");
+    assert!(wrapper_debug.contains("RejectBlocked"), "{wrapper_debug}");
+
+    let allowed = Email::new()
+        .from("sender@example.com")
+        .to("recipient@example.com")
+        .subject("Allowed");
+    let prepared_allowed = mailer.prepare_email(allowed, None).unwrap();
+    let prepared_debug = format!("{prepared_allowed:?}");
+    assert!(
+        !prepared_debug.contains("applied_interceptors"),
+        "{prepared_debug}"
+    );
+
+    let default_from = Address::new("default@example.com");
+    let blocked = Email::new().to("recipient@example.com").subject("BLOCKED");
+    let ctx = PrepareContext::new(blocked.clone(), Some(default_from.clone()));
+    assert_eq!(ctx.email().subject_line(), "BLOCKED");
+    assert_eq!(ctx.default_from(), Some(&default_from));
+
+    let ctx_debug = format!("{ctx:?}");
+    assert!(!ctx_debug.contains("applied_interceptors"), "{ctx_debug}");
+
+    let (email, from) = ctx.into_parts();
+    let rebuilt = PrepareContext::new(email, from);
+    let err = mailer.prepare_with_context(rebuilt).unwrap_err();
+    assert!(matches!(err, MailError::SendError(ref msg) if msg == "blocked by interceptor"));
+
+    let fresh_prepared = PreparedEmail::with_default_from(blocked, Some(default_from)).unwrap();
+    let deliver_err = mailer.deliver_prepared(&fresh_prepared).await.unwrap_err();
+    assert!(
+        matches!(deliver_err, MailError::SendError(ref msg) if msg == "blocked by interceptor")
     );
 }

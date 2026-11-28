@@ -154,7 +154,7 @@ pub struct Email {
 /// (such as SendGrid custom `personalizations`) supply their own recipient
 /// lists. Call [`PreparedEmail::unique_recipients`] to inspect the deduplicated
 /// top-level `to`, `cc`, and `bcc` recipients in `To -> Cc -> Bcc` order.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PreparedEmail {
     email: Email,
     provider_scope: Option<&'static str>,
@@ -167,6 +167,97 @@ pub struct PreparedEmail {
     )]
     provider_state: Option<ProviderState>,
     applied_interceptors: Vec<usize>,
+}
+
+impl std::fmt::Debug for PreparedEmail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedEmail")
+            .field("email", &self.email)
+            .field("provider_scope", &self.provider_scope)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Opaque preparation context passed through [`Mailer::prepare_with_context`](crate::Mailer::prepare_with_context).
+///
+/// Carries the raw [`Email`], optional default sender, and crate-internal
+/// interceptor tracking state so custom [`Mailer`](crate::Mailer) middleware
+/// can forward preparation without exposing or allowing callers to forge
+/// interceptor IDs.
+#[derive(Clone)]
+pub struct PrepareContext {
+    email: Email,
+    default_from: Option<Address>,
+    applied_interceptors: Vec<usize>,
+}
+
+impl PrepareContext {
+    /// Create a fresh preparation context with no applied interceptors.
+    pub fn new(email: Email, default_from: Option<Address>) -> Self {
+        Self {
+            email,
+            default_from,
+            applied_interceptors: Vec::new(),
+        }
+    }
+
+    /// Borrow the email being prepared.
+    pub fn email(&self) -> &Email {
+        &self.email
+    }
+
+    /// Borrow the optional default sender address.
+    pub fn default_from(&self) -> Option<&Address> {
+        self.default_from.as_ref()
+    }
+
+    /// Consume the context and return its `(Email, Option<Address>)` parts.
+    ///
+    /// Drops any crate-internal interceptor tracking state so tracking state
+    /// cannot be transferred to a different message.
+    pub fn into_parts(self) -> (Email, Option<Address>) {
+        (self.email, self.default_from)
+    }
+
+    pub(crate) fn from_prepared(prepared: &PreparedEmail) -> Self {
+        Self {
+            email: prepared.as_email().clone(),
+            default_from: None,
+            applied_interceptors: prepared.applied_interceptors().to_vec(),
+        }
+    }
+
+    pub(crate) fn interceptor_applied(&self, id: usize) -> bool {
+        self.applied_interceptors.contains(&id)
+    }
+
+    pub(crate) fn map_email_and_mark_applied<F>(
+        mut self,
+        id: usize,
+        f: F,
+    ) -> Result<Self, MailError>
+    where
+        F: FnOnce(Email) -> Result<Email, MailError>,
+    {
+        self.email = f(self.email)?;
+        if !self.applied_interceptors.contains(&id) {
+            self.applied_interceptors.push(id);
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn into_inner(self) -> (Email, Option<Address>, Vec<usize>) {
+        (self.email, self.default_from, self.applied_interceptors)
+    }
+}
+
+impl std::fmt::Debug for PrepareContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrepareContext")
+            .field("email", &self.email)
+            .field("default_from", &self.default_from)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PreparedEmail {

@@ -79,6 +79,11 @@
 - Added `missive::try_configure` and `missive::try_configure_arc` to fail with
   `MailError::Configuration` when a global mailer is already set without
   replacing it.
+- Added opaque `PrepareContext` and `Mailer::prepare_with_context` (with a
+  default implementation delegating to `prepare_email`) so custom `Mailer`
+  middleware wrapping an inner mailer can forward preparation while preserving
+  crate-internal interceptor tracking state across partial-stack `PreparedEmail`
+  delivery.
 - Added `SendGridCompression`, `LoggerVerbosity`, and `JmapAuthKind` enums, and
   exposed direct read accessors on `PreparedEmail`.
 - Added `Email::replace_header()`, `Email::header_value()`, and

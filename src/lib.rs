@@ -200,7 +200,7 @@ pub use config::SocketLabsConfig;
 pub use config::{ApiKeyConfig, MailerConfig};
 #[cfg(feature = "jmap")]
 pub use config::{JmapAuthKind, JmapConfig};
-pub use email::{Email, PreparedEmail};
+pub use email::{Email, PrepareContext, PreparedEmail};
 pub use error::MailError;
 pub use interceptor::{Interceptor, InterceptorExt, WithInterceptor};
 pub use mailer::{DeliveryResult, Mailer};
@@ -718,6 +718,7 @@ mod tests {
         assert_send_sync::<Attachment>();
         assert_send_sync::<AttachmentType>();
         assert_send_sync::<Email>();
+        assert_send_sync::<PrepareContext>();
         assert_send_sync::<PreparedEmail>();
         assert_send_sync::<MailError>();
         assert_send_sync::<DeliveryResult>();

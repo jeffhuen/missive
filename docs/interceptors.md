@@ -187,6 +187,59 @@ For raw `Email` inputs and freshly constructed `PreparedEmail` values, chained i
 })
 ```
 
+### Custom `Mailer` middleware forwarding
+
+If you write a custom `Mailer` wrapper that delegates `prepare_email` and `deliver_prepared` to an inner mailer, also forward `Mailer::prepare_with_context(context: PrepareContext)` to the inner mailer. Forwarding `PrepareContext` preserves crate-internal interceptor tracking state when a `PreparedEmail` prepared by an inner subset of a shared stack is later delivered through an outer wrapper:
+
+```rust
+use async_trait::async_trait;
+use missive::{
+    Address, DeliveryResult, Email, MailError, Mailer, PrepareContext, PreparedEmail,
+};
+
+struct LoggingWrapper<M> {
+    inner: M,
+}
+
+#[async_trait]
+impl<M: Mailer> Mailer for LoggingWrapper<M> {
+    fn prepare_email(
+        &self,
+        email: Email,
+        default_from: Option<Address>,
+    ) -> Result<PreparedEmail, MailError> {
+        self.inner.prepare_email(email, default_from)
+    }
+
+    fn prepare_with_context(&self, context: PrepareContext) -> Result<PreparedEmail, MailError> {
+        self.inner.prepare_with_context(context)
+    }
+
+    async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        self.inner.deliver_prepared(email).await
+    }
+
+    async fn deliver_many_prepared(
+        &self,
+        emails: &[PreparedEmail],
+    ) -> Result<Vec<DeliveryResult>, MailError> {
+        self.inner.deliver_many_prepared(emails).await
+    }
+
+    fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+        self.inner.validate_batch(emails)
+    }
+
+    fn provider_name(&self) -> &'static str {
+        self.inner.provider_name()
+    }
+
+    fn validate_config(&self) -> Result<(), MailError> {
+        self.inner.validate_config()
+    }
+}
+```
+
 ### One concern per interceptor
 
 Good interceptors are focused and reusable:

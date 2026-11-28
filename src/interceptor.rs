@@ -16,12 +16,13 @@
 //!     });
 //! ```
 
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 
 use crate::address::Address;
-use crate::email::{Email, PreparedEmail};
+use crate::email::{Email, PrepareContext, PreparedEmail};
 use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
@@ -85,11 +86,19 @@ where
 /// A mailer wrapper that applies an interceptor before delivery.
 ///
 /// Created by [`InterceptorExt::with_interceptor`].
-#[derive(Debug)]
 pub struct WithInterceptor<M, I> {
     inner: M,
     interceptor: I,
     marker_id: usize,
+}
+
+impl<M: fmt::Debug, I: fmt::Debug> fmt::Debug for WithInterceptor<M, I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WithInterceptor")
+            .field("inner", &self.inner)
+            .field("interceptor", &self.interceptor)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<M: Clone, I: Clone> Clone for WithInterceptor<M, I> {
@@ -132,31 +141,18 @@ where
         email: Email,
         default_from: Option<Address>,
     ) -> Result<PreparedEmail, MailError> {
-        self.prepare_email_with_applied(email, default_from, &[])
+        self.prepare_with_context(PrepareContext::new(email, default_from))
     }
 
-    fn prepare_email_with_applied(
-        &self,
-        email: Email,
-        default_from: Option<Address>,
-        applied_interceptors: &[usize],
-    ) -> Result<PreparedEmail, MailError> {
+    fn prepare_with_context(&self, context: PrepareContext) -> Result<PreparedEmail, MailError> {
         let marker_id = self.marker_id();
-        if applied_interceptors.contains(&marker_id) {
-            return self.inner.prepare_email_with_applied(
-                email,
-                default_from,
-                applied_interceptors,
-            );
+        if context.interceptor_applied(marker_id) {
+            return self.inner.prepare_with_context(context);
         }
 
-        let email = self.interceptor.intercept(email)?;
-        let mut next_applied = Vec::with_capacity(applied_interceptors.len() + 1);
-        next_applied.extend_from_slice(applied_interceptors);
-        next_applied.push(marker_id);
-
-        self.inner
-            .prepare_email_with_applied(email, default_from, &next_applied)
+        let context = context
+            .map_email_and_mark_applied(marker_id, |email| self.interceptor.intercept(email))?;
+        self.inner.prepare_with_context(context)
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
@@ -166,11 +162,7 @@ where
             return self.inner.deliver_prepared(email).await;
         }
 
-        let prepared = self.prepare_email_with_applied(
-            email.as_email().clone(),
-            None,
-            email.applied_interceptors(),
-        )?;
+        let prepared = self.prepare_with_context(PrepareContext::from_prepared(email))?;
         self.inner.deliver_prepared(&prepared).await
     }
 
@@ -195,11 +187,7 @@ where
                     return Ok(email.clone());
                 }
 
-                self.prepare_email_with_applied(
-                    email.as_email().clone(),
-                    None,
-                    email.applied_interceptors(),
-                )
+                self.prepare_with_context(PrepareContext::from_prepared(email))
             })
             .collect::<Result<Vec<_>, MailError>>()?;
 

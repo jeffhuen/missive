@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::address::Address;
-use crate::email::{Email, PreparedEmail};
+use crate::email::{Email, PrepareContext, PreparedEmail};
 use crate::error::MailError;
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -132,18 +132,22 @@ pub trait Mailer: MailerThreadSafety {
         PreparedEmail::with_default_from(email, default_from)
     }
 
-    /// Internal helper that carries already-applied interceptor IDs down a
-    /// wrapper stack without storing interceptor state on [`Email`] or in
-    /// thread-local storage.
-    #[doc(hidden)]
-    fn prepare_email_with_applied(
-        &self,
-        email: Email,
-        default_from: Option<Address>,
-        applied_interceptors: &[usize],
-    ) -> Result<PreparedEmail, MailError> {
+    /// Prepare an email using an opaque [`PrepareContext`].
+    ///
+    /// Leaf providers normally implement [`prepare_email`](Self::prepare_email)
+    /// and [`deliver_prepared`](Self::deliver_prepared) and rely on the default
+    /// implementation here, which delegates to `prepare_email` and preserves
+    /// crate-internal interceptor tracking state carried by `context`.
+    ///
+    /// Custom `Mailer` middleware that wraps an inner mailer and forwards
+    /// `prepare_email` and `deliver_prepared` should also forward
+    /// `prepare_with_context(context)` to the inner mailer so already-applied
+    /// interceptor state is preserved when a [`PreparedEmail`] prepared by part
+    /// of a shared interceptor stack is later delivered through an outer wrapper.
+    fn prepare_with_context(&self, context: PrepareContext) -> Result<PreparedEmail, MailError> {
+        let (email, default_from, applied) = context.into_inner();
         let mut prepared = self.prepare_email(email, default_from)?;
-        prepared.extend_applied_interceptors(applied_interceptors);
+        prepared.extend_applied_interceptors(&applied);
         Ok(prepared)
     }
 
@@ -261,13 +265,8 @@ impl<T: Mailer + ?Sized> Mailer for &T {
         (**self).prepare_email(email, default_from)
     }
 
-    fn prepare_email_with_applied(
-        &self,
-        email: Email,
-        default_from: Option<Address>,
-        applied_interceptors: &[usize],
-    ) -> Result<PreparedEmail, MailError> {
-        (**self).prepare_email_with_applied(email, default_from, applied_interceptors)
+    fn prepare_with_context(&self, context: PrepareContext) -> Result<PreparedEmail, MailError> {
+        (**self).prepare_with_context(context)
     }
 
     async fn deliver(&self, email: &Email) -> Result<DeliveryResult, MailError> {
@@ -316,13 +315,8 @@ impl<T: Mailer + ?Sized> Mailer for Arc<T> {
         (**self).prepare_email(email, default_from)
     }
 
-    fn prepare_email_with_applied(
-        &self,
-        email: Email,
-        default_from: Option<Address>,
-        applied_interceptors: &[usize],
-    ) -> Result<PreparedEmail, MailError> {
-        (**self).prepare_email_with_applied(email, default_from, applied_interceptors)
+    fn prepare_with_context(&self, context: PrepareContext) -> Result<PreparedEmail, MailError> {
+        (**self).prepare_with_context(context)
     }
 
     async fn deliver(&self, email: &Email) -> Result<DeliveryResult, MailError> {
@@ -365,7 +359,7 @@ mod tests {
 
     use super::{DeliveryResult, Mailer};
     use crate::address::Address;
-    use crate::email::{Email, PreparedEmail};
+    use crate::email::{Email, PrepareContext, PreparedEmail};
     use crate::error::MailError;
 
     #[derive(Clone, Default)]
@@ -406,15 +400,14 @@ mod tests {
             PreparedEmail::with_default_from(email, default_from)
         }
 
-        fn prepare_email_with_applied(
+        fn prepare_with_context(
             &self,
-            email: Email,
-            default_from: Option<Address>,
-            applied_interceptors: &[usize],
+            context: PrepareContext,
         ) -> Result<PreparedEmail, MailError> {
-            self.record("prepare_email_with_applied");
+            self.record("prepare_with_context");
+            let (email, default_from, applied) = context.into_inner();
             let mut prepared = PreparedEmail::with_default_from(email, default_from)?;
-            prepared.extend_applied_interceptors(applied_interceptors);
+            prepared.extend_applied_interceptors(&applied);
             Ok(prepared)
         }
 
@@ -480,10 +473,10 @@ mod tests {
             .subject("Forward");
 
         let prepared = wrapper.prepare_email(raw.clone(), None).unwrap();
-        let prepared_with_applied = wrapper
-            .prepare_email_with_applied(raw.clone(), None, &[42])
+        let prepared_with_context = wrapper
+            .prepare_with_context(PrepareContext::new(raw.clone(), None))
             .unwrap();
-        assert!(prepared_with_applied.interceptor_applied(42));
+        assert_eq!(prepared_with_context.subject_line(), "Forward");
         assert_eq!(wrapper.deliver(&raw).await.unwrap().message_id, "Forward");
         assert_eq!(
             wrapper
@@ -519,7 +512,7 @@ mod tests {
             spy.take_calls(),
             vec![
                 "prepare_email",
-                "prepare_email_with_applied",
+                "prepare_with_context",
                 "deliver",
                 "provider_name",
                 "deliver_prepared",
