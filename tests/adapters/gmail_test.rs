@@ -634,7 +634,7 @@ async fn deliver_encodes_raw_idn_bcc_header_as_punycode_addr_spec() {
         .and(path("/"))
         .and(header("Content-Type", "message/rfc822"))
         .respond_with(success_response())
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
 
@@ -645,6 +645,13 @@ async fn deliver_encodes_raw_idn_bcc_header_as_punycode_addr_spec() {
         .subject("Raw IDN Bcc")
         .text_body("Hello");
 
+    let trailing_space_raw_idn = Email::new()
+        .from("steve.rogers@example.com")
+        .to("tony@example.com")
+        .header("Bcc", "agent@例え.jp ")
+        .subject("Raw IDN Bcc with trailing space")
+        .text_body("Hello");
+
     let dedup_raw_idn = Email::new()
         .from("steve.rogers@example.com")
         .to("tony@example.com")
@@ -653,6 +660,7 @@ async fn deliver_encodes_raw_idn_bcc_header_as_punycode_addr_spec() {
         .text_body("Hello");
 
     mailer.deliver(&raw_idn).await.unwrap();
+    mailer.deliver(&trailing_space_raw_idn).await.unwrap();
     mailer.deliver(&dedup_raw_idn).await.unwrap();
 
     let requests = server.received_requests().await.unwrap();
