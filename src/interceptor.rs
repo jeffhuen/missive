@@ -16,7 +16,6 @@
 //!     });
 //! ```
 
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
@@ -27,45 +26,6 @@ use crate::error::MailError;
 use crate::mailer::{DeliveryResult, Mailer};
 
 static NEXT_INTERCEPTOR_ID: AtomicUsize = AtomicUsize::new(1);
-
-thread_local! {
-    static SKIP_APPLIED_INTERCEPTORS: RefCell<Vec<Vec<usize>>> = const { RefCell::new(Vec::new()) };
-}
-
-struct AppliedInterceptorsGuard {
-    pushed: bool,
-}
-
-impl AppliedInterceptorsGuard {
-    fn enter(applied: &[usize]) -> Self {
-        if applied.is_empty() {
-            return Self { pushed: false };
-        }
-        SKIP_APPLIED_INTERCEPTORS.with(|stack| {
-            stack.borrow_mut().push(applied.to_vec());
-        });
-        Self { pushed: true }
-    }
-}
-
-impl Drop for AppliedInterceptorsGuard {
-    fn drop(&mut self) {
-        if self.pushed {
-            SKIP_APPLIED_INTERCEPTORS.with(|stack| {
-                stack.borrow_mut().pop();
-            });
-        }
-    }
-}
-
-fn is_interceptor_skipped(id: usize) -> bool {
-    SKIP_APPLIED_INTERCEPTORS.with(|stack| {
-        stack
-            .borrow()
-            .last()
-            .is_some_and(|applied| applied.contains(&id))
-    })
-}
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[doc(hidden)]
@@ -155,22 +115,6 @@ impl<M, I> WithInterceptor<M, I> {
     fn marker_id(&self) -> usize {
         self.marker_id
     }
-
-    fn intercept_and_reprepare(&self, email: &PreparedEmail) -> Result<PreparedEmail, MailError>
-    where
-        M: Mailer,
-        I: Interceptor,
-    {
-        let intercepted = self.interceptor.intercept(email.as_email().clone())?;
-        let prior = email.applied_interceptors();
-        let mut prepared = {
-            let _guard = AppliedInterceptorsGuard::enter(prior);
-            self.inner.prepare_email(intercepted, None)?
-        };
-        prepared.extend_applied_interceptors(prior);
-        prepared.mark_interceptor_applied(self.marker_id());
-        Ok(prepared)
-    }
 }
 
 #[cfg_attr(
@@ -185,17 +129,34 @@ where
 {
     fn prepare_email(
         &self,
-        mut email: Email,
+        email: Email,
         default_from: Option<Address>,
     ) -> Result<PreparedEmail, MailError> {
+        self.prepare_email_with_applied(email, default_from, &[])
+    }
+
+    fn prepare_email_with_applied(
+        &self,
+        email: Email,
+        default_from: Option<Address>,
+        applied_interceptors: &[usize],
+    ) -> Result<PreparedEmail, MailError> {
         let marker_id = self.marker_id();
-        if !is_interceptor_skipped(marker_id) {
-            email = self.interceptor.intercept(email)?;
+        if applied_interceptors.contains(&marker_id) {
+            return self.inner.prepare_email_with_applied(
+                email,
+                default_from,
+                applied_interceptors,
+            );
         }
 
-        let mut prepared = self.inner.prepare_email(email, default_from)?;
-        prepared.mark_interceptor_applied(marker_id);
-        Ok(prepared)
+        let email = self.interceptor.intercept(email)?;
+        let mut next_applied = Vec::with_capacity(applied_interceptors.len() + 1);
+        next_applied.extend_from_slice(applied_interceptors);
+        next_applied.push(marker_id);
+
+        self.inner
+            .prepare_email_with_applied(email, default_from, &next_applied)
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
@@ -205,7 +166,11 @@ where
             return self.inner.deliver_prepared(email).await;
         }
 
-        let prepared = self.intercept_and_reprepare(email)?;
+        let prepared = self.prepare_email_with_applied(
+            email.as_email().clone(),
+            None,
+            email.applied_interceptors(),
+        )?;
         self.inner.deliver_prepared(&prepared).await
     }
 
@@ -230,7 +195,11 @@ where
                     return Ok(email.clone());
                 }
 
-                self.intercept_and_reprepare(email)
+                self.prepare_email_with_applied(
+                    email.as_email().clone(),
+                    None,
+                    email.applied_interceptors(),
+                )
             })
             .collect::<Result<Vec<_>, MailError>>()?;
 
@@ -803,5 +772,150 @@ mod tests {
             failing.validate_batch(std::slice::from_ref(&prepared)),
             Err(MailError::UnsupportedFeature(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn nested_prepare_inside_reprepare_does_not_leak_applied_interceptors() {
+        let recorder = RecordingMailer::default();
+        let inner = recorder.clone().with_interceptor(|email: Email| {
+            if email.subject_line().contains("BLOCK") {
+                return Err(MailError::SendError("blocked by inner".into()));
+            }
+            let subject = format!("{}I", email.subject_line());
+            Ok(email.subject(subject))
+        });
+
+        let prepared_b_slot: Arc<Mutex<Option<PreparedEmail>>> = Arc::new(Mutex::new(None));
+        let blocked_b_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let inner_for_middle = inner.clone();
+        let prepared_b_writer = Arc::clone(&prepared_b_slot);
+        let blocked_b_writer = Arc::clone(&blocked_b_err);
+        let middle = inner.clone().with_interceptor(move |email: Email| {
+            let b = Email::new()
+                .from("sender@example.com")
+                .to("b@example.com")
+                .subject("B");
+            let prepared_b = inner_for_middle.prepare_email(b, None)?;
+            *prepared_b_writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(prepared_b);
+
+            let blocked_b = Email::new()
+                .from("sender@example.com")
+                .to("blocked@example.com")
+                .subject("BLOCK");
+            let err = inner_for_middle.prepare_email(blocked_b, None).unwrap_err();
+            *blocked_b_writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err.to_string());
+
+            let subject = format!("{}M", email.subject_line());
+            Ok(email.subject(subject))
+        });
+
+        let outer = middle.with_interceptor(|email: Email| {
+            let subject = format!("{}O", email.subject_line());
+            Ok(email.subject(subject))
+        });
+
+        // Prepare A with Inner only, then deliver A through Outer(Middle(Inner)).
+        let make_a = || {
+            inner
+                .prepare_email(
+                    Email::new()
+                        .from("sender@example.com")
+                        .to("a@example.com")
+                        .subject("A"),
+                    None,
+                )
+                .unwrap()
+        };
+
+        async fn deliver_prepared_via<M: Mailer>(
+            mailer: M,
+            prepared: &PreparedEmail,
+        ) -> DeliveryResult {
+            mailer.deliver_prepared(prepared).await.unwrap()
+        }
+
+        // Direct stack
+        deliver_prepared_via(&outer, &make_a()).await;
+        let prepared_b = prepared_b_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap();
+        deliver_prepared_via(&inner, &prepared_b).await;
+        assert!(blocked_b_err
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap()
+            .contains("blocked by inner"));
+
+        // Direct owned/borrowed call on concrete WithInterceptor
+        outer.deliver_prepared(&make_a()).await.unwrap();
+        let prepared_b_direct = prepared_b_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap();
+        inner.deliver_prepared(&prepared_b_direct).await.unwrap();
+
+        // Through Arc<T> and Arc<dyn Mailer> wrappers
+        let outer_arc_concrete = Arc::new(outer);
+        deliver_prepared_via(Arc::clone(&outer_arc_concrete), &make_a()).await;
+        let prepared_b_arc = prepared_b_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap();
+        let inner_arc_concrete = Arc::new(inner.clone());
+        deliver_prepared_via(Arc::clone(&inner_arc_concrete), &prepared_b_arc).await;
+
+        let outer_dyn: Arc<dyn Mailer> = outer_arc_concrete;
+        deliver_prepared_via(outer_dyn, &make_a()).await;
+        let prepared_b_dyn = prepared_b_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap();
+        let inner_dyn: Arc<dyn Mailer> = inner_arc_concrete;
+        deliver_prepared_via(inner_dyn, &prepared_b_dyn).await;
+
+        // A ran Inner once (during prepare), then Outer, then Middle -> "AIOM".
+        // B ran Inner once (during Middle's nested prepare) -> "BI".
+        assert_eq!(
+            recorder.subjects(),
+            vec!["AIOM", "BI", "AIOM", "BI", "AIOM", "BI", "AIOM", "BI"]
+        );
+    }
+
+    #[tokio::test]
+    async fn applied_interceptors_flow_through_arc_dyn_mailer_in_middle_of_stack() {
+        let recorder = RecordingMailer::default();
+        let inner = recorder.clone().with_interceptor(|email: Email| {
+            let subject = format!("{}I", email.subject_line());
+            Ok(email.subject(subject))
+        });
+        let inner_dyn: Arc<dyn Mailer> = Arc::new(inner.clone());
+        let outer = inner_dyn.with_interceptor(|email: Email| {
+            let subject = format!("{}O", email.subject_line());
+            Ok(email.subject(subject))
+        });
+
+        let prepared = inner
+            .prepare_email(
+                Email::new()
+                    .from("sender@example.com")
+                    .to("a@example.com")
+                    .subject("Hi"),
+                None,
+            )
+            .unwrap();
+        outer.deliver_prepared(&prepared).await.unwrap();
+
+        assert_eq!(recorder.subjects(), vec!["HiIO"]);
     }
 }

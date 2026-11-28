@@ -39,12 +39,51 @@ use crate::providers::{self, LoggerVerbosity};
 
 const REDACTED: &str = "[REDACTED]";
 
+#[cfg(any(
+    feature = "resend",
+    feature = "amazon_ses",
+    feature = "mailtrap",
+    feature = "mailjet",
+    feature = "socketlabs",
+    all(
+        feature = "mailgun",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    )
+))]
+struct RedactedOptional<'a, T>(&'a Option<T>);
+
+#[cfg(any(
+    feature = "resend",
+    feature = "amazon_ses",
+    feature = "mailtrap",
+    feature = "mailjet",
+    feature = "socketlabs",
+    all(
+        feature = "mailgun",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    )
+))]
+impl<T> fmt::Debug for RedactedOptional<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(_) => f.debug_tuple("Some").field(&REDACTED).finish(),
+            None => f.write_str("None"),
+        }
+    }
+}
+
 macro_rules! impl_redacted_debug {
-    ($name:ident, visible: [$($visible:ident),* $(,)?], secret: [$($secret:ident),* $(,)?]) => {
+    (
+        $name:ident,
+        visible: [$($visible:ident),* $(,)?],
+        $(opt_secret: [$($opt_secret:ident),* $(,)?],)?
+        secret: [$($secret:ident),* $(,)?]
+    ) => {
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 let mut debug = f.debug_struct(stringify!($name));
                 $(debug.field(stringify!($visible), &self.$visible);)*
+                $($(debug.field(stringify!($opt_secret), &RedactedOptional(&self.$opt_secret));)*)?
                 $(debug.field(stringify!($secret), &REDACTED);)*
                 debug.finish()
             }
@@ -529,7 +568,12 @@ impl ResendConfig {
 }
 
 #[cfg(feature = "resend")]
-impl_redacted_debug!(ResendConfig, visible: [base_url], secret: [api_key]);
+impl_redacted_debug!(
+    ResendConfig,
+    visible: [],
+    opt_secret: [base_url],
+    secret: [api_key]
+);
 
 #[cfg(all(
     feature = "smtp",
@@ -749,7 +793,8 @@ impl MailgunConfig {
 ))]
 impl_redacted_debug!(
     MailgunConfig,
-    visible: [domain, base_url],
+    visible: [domain],
+    opt_secret: [base_url],
     secret: [api_key]
 );
 
@@ -825,7 +870,8 @@ impl AmazonSesConfig {
 #[cfg(feature = "amazon_ses")]
 impl_redacted_debug!(
     AmazonSesConfig,
-    visible: [region, base_url],
+    visible: [region],
+    opt_secret: [base_url],
     secret: [access_key_id, secret_access_key]
 );
 
@@ -901,7 +947,8 @@ impl MailtrapConfig {
 #[cfg(feature = "mailtrap")]
 impl_redacted_debug!(
     MailtrapConfig,
-    visible: [sandbox_inbox_id, base_url],
+    visible: [sandbox_inbox_id],
+    opt_secret: [base_url],
     secret: [api_key]
 );
 
@@ -964,7 +1011,8 @@ impl MailjetConfig {
 #[cfg(feature = "mailjet")]
 impl_redacted_debug!(
     MailjetConfig,
-    visible: [base_url],
+    visible: [],
+    opt_secret: [base_url],
     secret: [api_key, secret_key]
 );
 
@@ -1032,7 +1080,8 @@ impl SocketLabsConfig {
 #[cfg(feature = "socketlabs")]
 impl_redacted_debug!(
     SocketLabsConfig,
-    visible: [server_id, base_url],
+    visible: [server_id],
+    opt_secret: [base_url],
     secret: [api_key]
 );
 
@@ -1148,11 +1197,14 @@ pub enum JmapAuthKind {
 
 /// JMAP provider configuration.
 #[cfg(feature = "jmap")]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JmapConfig {
     url: String,
     auth: JmapAuthConfig,
 }
+
+#[cfg(feature = "jmap")]
+impl_redacted_debug!(JmapConfig, visible: [auth], secret: [url]);
 
 #[cfg(feature = "jmap")]
 #[derive(Clone)]

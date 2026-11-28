@@ -132,6 +132,21 @@ pub trait Mailer: MailerThreadSafety {
         PreparedEmail::with_default_from(email, default_from)
     }
 
+    /// Internal helper that carries already-applied interceptor IDs down a
+    /// wrapper stack without storing interceptor state on [`Email`] or in
+    /// thread-local storage.
+    #[doc(hidden)]
+    fn prepare_email_with_applied(
+        &self,
+        email: Email,
+        default_from: Option<Address>,
+        applied_interceptors: &[usize],
+    ) -> Result<PreparedEmail, MailError> {
+        let mut prepared = self.prepare_email(email, default_from)?;
+        prepared.extend_applied_interceptors(applied_interceptors);
+        Ok(prepared)
+    }
+
     /// Validate and send a single email.
     ///
     /// Provider implementations should normally implement
@@ -246,6 +261,15 @@ impl<T: Mailer + ?Sized> Mailer for &T {
         (**self).prepare_email(email, default_from)
     }
 
+    fn prepare_email_with_applied(
+        &self,
+        email: Email,
+        default_from: Option<Address>,
+        applied_interceptors: &[usize],
+    ) -> Result<PreparedEmail, MailError> {
+        (**self).prepare_email_with_applied(email, default_from, applied_interceptors)
+    }
+
     async fn deliver(&self, email: &Email) -> Result<DeliveryResult, MailError> {
         (**self).deliver(email).await
     }
@@ -290,6 +314,15 @@ impl<T: Mailer + ?Sized> Mailer for Arc<T> {
         default_from: Option<Address>,
     ) -> Result<PreparedEmail, MailError> {
         (**self).prepare_email(email, default_from)
+    }
+
+    fn prepare_email_with_applied(
+        &self,
+        email: Email,
+        default_from: Option<Address>,
+        applied_interceptors: &[usize],
+    ) -> Result<PreparedEmail, MailError> {
+        (**self).prepare_email_with_applied(email, default_from, applied_interceptors)
     }
 
     async fn deliver(&self, email: &Email) -> Result<DeliveryResult, MailError> {
@@ -373,6 +406,18 @@ mod tests {
             PreparedEmail::with_default_from(email, default_from)
         }
 
+        fn prepare_email_with_applied(
+            &self,
+            email: Email,
+            default_from: Option<Address>,
+            applied_interceptors: &[usize],
+        ) -> Result<PreparedEmail, MailError> {
+            self.record("prepare_email_with_applied");
+            let mut prepared = PreparedEmail::with_default_from(email, default_from)?;
+            prepared.extend_applied_interceptors(applied_interceptors);
+            Ok(prepared)
+        }
+
         async fn deliver(&self, email: &Email) -> Result<DeliveryResult, MailError> {
             self.record("deliver");
             let prepared = PreparedEmail::new(email.clone())?;
@@ -435,6 +480,10 @@ mod tests {
             .subject("Forward");
 
         let prepared = wrapper.prepare_email(raw.clone(), None).unwrap();
+        let prepared_with_applied = wrapper
+            .prepare_email_with_applied(raw.clone(), None, &[42])
+            .unwrap();
+        assert!(prepared_with_applied.interceptor_applied(42));
         assert_eq!(wrapper.deliver(&raw).await.unwrap().message_id, "Forward");
         assert_eq!(
             wrapper
@@ -470,6 +519,7 @@ mod tests {
             spy.take_calls(),
             vec![
                 "prepare_email",
+                "prepare_email_with_applied",
                 "deliver",
                 "provider_name",
                 "deliver_prepared",

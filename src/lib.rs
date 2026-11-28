@@ -317,31 +317,35 @@ fn set_configured_mailer(mailer: Arc<dyn Mailer>) {
 }
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-fn try_set_configured_mailer(mailer: Arc<dyn Mailer>) -> Result<(), MailError> {
+fn try_install_configured_mailer(mailer: Arc<dyn Mailer>) -> Result<(), Arc<dyn Mailer>> {
     let mut guard = MAILER.write();
     if let Some(existing) = guard.as_ref() {
-        return Err(MailError::Configuration(format!(
-            "global mailer is already configured (provider: '{}'); call reset() first or use EmailClient for independent instances",
-            existing.provider_name()
-        )));
+        return Err(Arc::clone(existing));
     }
     *guard = Some(mailer);
     Ok(())
 }
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-fn try_set_configured_mailer(mailer: Arc<dyn Mailer>) -> Result<(), MailError> {
+fn try_install_configured_mailer(mailer: Arc<dyn Mailer>) -> Result<(), Arc<dyn Mailer>> {
     MAILER.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some(existing) = slot.as_ref() {
-            return Err(MailError::Configuration(format!(
-                "global mailer is already configured (provider: '{}'); call reset() first or use EmailClient for independent instances",
-                existing.provider_name()
-            )));
+            return Err(Arc::clone(existing));
         }
         *slot = Some(mailer);
         Ok(())
     })
+}
+
+fn try_set_configured_mailer(mailer: Arc<dyn Mailer>) -> Result<(), MailError> {
+    if let Err(existing) = try_install_configured_mailer(mailer) {
+        return Err(MailError::Configuration(format!(
+            "global mailer is already configured (provider: '{}'); call reset() first or use EmailClient for independent instances",
+            existing.provider_name()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -668,6 +672,41 @@ mod tests {
         assert!(mailer().is_none());
         try_configure_arc(Arc::new(NamedMailer("after_reset"))).unwrap();
         assert_eq!(mailer().unwrap().provider_name(), "after_reset");
+
+        // A custom Mailer whose provider_name() calls missive::mailer() must
+        // neither deadlock on native nor panic on wasm when try_configure
+        // rejects or configure overwrites it.
+        struct ReentrantProviderNameMailer(&'static str);
+
+        #[cfg_attr(
+            all(target_family = "wasm", target_os = "unknown"),
+            async_trait(?Send)
+        )]
+        #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
+        impl Mailer for ReentrantProviderNameMailer {
+            async fn deliver_prepared(
+                &self,
+                email: &PreparedEmail,
+            ) -> Result<DeliveryResult, MailError> {
+                email.ensure_provider(self.provider_name())?;
+                Ok(DeliveryResult::new(self.0))
+            }
+
+            fn provider_name(&self) -> &'static str {
+                let _ = mailer();
+                self.0
+            }
+        }
+
+        reset();
+        try_configure(ReentrantProviderNameMailer("reentrant_first")).unwrap();
+        let reentrant_err =
+            try_configure(ReentrantProviderNameMailer("reentrant_second")).unwrap_err();
+        assert!(
+            matches!(reentrant_err, MailError::Configuration(ref msg) if msg.contains("reentrant_first"))
+        );
+        configure(ReentrantProviderNameMailer("reentrant_replaced"));
+        assert_eq!(mailer().unwrap().provider_name(), "reentrant_replaced");
     }
 
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]

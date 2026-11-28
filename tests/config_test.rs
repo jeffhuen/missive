@@ -275,6 +275,67 @@ fn config_debug_redacts_secrets_across_all_config_types() {
 }
 
 #[test]
+fn config_debug_redacts_urls_with_embedded_credentials_and_queries() {
+    let urls = [
+        "https://alice:super_secret_pw@api.example.com/v1?token=secret_q",
+        "not a url://bob:malformed_secret_pw@bad host:99999/v1?api_key=malformed_q",
+    ];
+
+    for url in urls {
+        let resend = ResendConfig::new("re-key").unwrap().with_base_url(url);
+        let mailgun = MailgunConfig::new("mg-key", "mg.example.com")
+            .unwrap()
+            .with_base_url(url);
+        let ses = AmazonSesConfig::new("us-east-1", "aws-id", "aws-secret")
+            .unwrap()
+            .with_base_url(url);
+        let mailtrap = MailtrapConfig::new("mt-key").unwrap().with_base_url(url);
+        let mailjet = MailjetConfig::new("mj-key", "mj-secret")
+            .unwrap()
+            .with_base_url(url);
+        let socketlabs = SocketLabsConfig::new("12345", "sl-key")
+            .unwrap()
+            .with_base_url(url);
+        let jmap_basic = JmapConfig::with_basic_auth(url, "jmap-user", "jmap-pass").unwrap();
+        let jmap_bearer = JmapConfig::with_bearer_token(url, "jmap-token").unwrap();
+
+        let outputs = [
+            format!("{resend:?}"),
+            format!("{:?}", MailerConfig::Resend(resend)),
+            format!("{mailgun:?}"),
+            format!("{:?}", MailerConfig::Mailgun(mailgun)),
+            format!("{ses:?}"),
+            format!("{:?}", MailerConfig::AmazonSes(ses)),
+            format!("{mailtrap:?}"),
+            format!("{:?}", MailerConfig::Mailtrap(mailtrap)),
+            format!("{mailjet:?}"),
+            format!("{:?}", MailerConfig::Mailjet(mailjet)),
+            format!("{socketlabs:?}"),
+            format!("{:?}", MailerConfig::SocketLabs(socketlabs)),
+            format!("{jmap_basic:?}"),
+            format!("{:?}", MailerConfig::Jmap(jmap_basic)),
+            format!("{jmap_bearer:?}"),
+            format!("{:?}", MailerConfig::Jmap(jmap_bearer)),
+        ];
+
+        for debug in outputs {
+            assert!(debug.contains("[REDACTED]"), "{debug}");
+            for leaked in [
+                "alice",
+                "bob",
+                "super_secret_pw",
+                "secret_q",
+                "malformed_secret_pw",
+                "malformed_q",
+                "api.example.com",
+            ] {
+                assert!(!debug.contains(leaked), "{debug}");
+            }
+        }
+    }
+}
+
+#[test]
 fn mailer_config_from_env_prefers_explicit_provider() {
     let config = MailerConfig::from_env_with(env(&[
         ("EMAIL_PROVIDER", "sendgrid"),

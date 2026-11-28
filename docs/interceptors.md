@@ -139,6 +139,8 @@ let mailer = ResendMailer::new(api_key)
 
 All interceptors run once per email in outer-to-inner order before delivery across `EmailClient::deliver`, `EmailClient::deliver_many`, `Mailer::deliver`, `Mailer::deliver_many`, `Mailer::deliver_prepared`, and `Mailer::deliver_many_prepared`.
 
+When you deliver a `PreparedEmail` that was already prepared by part of a shared interceptor stack (for example, prepared with `Inner` and then delivered through `Outer(Inner)`), already-applied interceptors are not re-run. Only the missing interceptors run in outer-to-inner order, while earlier transformations stay in their original order (for example, `Inner` appends `"I"` during preparation and `Outer` appends `"O"` during delivery, producing `"HiIO"` instead of `"HiOI"`).
+
 ## Best Practices
 
 ### Keep interceptors independent
@@ -166,7 +168,7 @@ Each interceptor should do one thing and not depend on other interceptors. If yo
 
 ### Keep order-sensitive rules in one interceptor
 
-Chained interceptors run in outer-to-inner order (the last `.with_interceptor(...)` added runs first, followed by inner layers, before the underlying mailer prepares and sends the email). Even with that predictable order, putting coupled rules in a single interceptor keeps behavior clearer:
+For raw `Email` inputs and freshly constructed `PreparedEmail` values, chained interceptors run in outer-to-inner order (the last `.with_interceptor(...)` added runs first, followed by inner layers, before the underlying mailer prepares and sends the email). When a `PreparedEmail` already passed through an inner subset of the stack, only the missing outer interceptors run on top of the earlier result. Putting coupled rules in a single interceptor avoids ordering surprises in both cases:
 
 ```rust
 // Bad: order-dependent logic split across interceptors
