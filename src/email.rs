@@ -55,14 +55,21 @@ type ProviderState = Arc<dyn Any + Send + Sync>;
 /// - Multi-value providers (Postmark, SocketLabs, Mailgun, Amazon SES for
 ///   repeatable headers, and JMAP via RFC 8621 `header:<name>` /
 ///   `header:<name>:all` properties preserving per-name value order) emit
-///   repeated headers on the wire. Amazon SES rejects duplicate
-///   single-occurrence headers (such as `References`, `List-Unsubscribe`,
-///   `From`, `To`, `Subject`, or `Message-ID`) with
-///   [`MailError::UnsupportedFeature`].
+///   repeated headers on the wire. Amazon SES rejects duplicate AWS-restricted
+///   single-occurrence headers, and JMAP rejects top-level `Content-*` headers,
+///   custom headers colliding with emitted structured fields, and duplicate
+///   RFC 5322 / RFC 8621 singleton headers with [`MailError::UnsupportedFeature`].
 /// - Single-value providers (Resend, SendGrid, Brevo, Mailjet, Mailtrap,
-///   SMTP, and Gmail) emit unique headers in deterministic insertion order and
-///   reject duplicate header names (matched ASCII case-insensitively) with
-///   [`MailError::UnsupportedFeature`] before sending.
+///   SMTP, Proton Bridge, and Gmail) emit unique headers in deterministic
+///   insertion order and reject duplicate header names (matched ASCII
+///   case-insensitively) with [`MailError::UnsupportedFeature`] before sending.
+/// - On `lettre`-backed transports (SMTP, Proton Bridge, Gmail), a custom
+///   header that overrides a prebuilt/generated MIME header (such as `From`,
+///   `Subject`, `Reply-To`, `MIME-Version`, or `Content-Type`) replaces that
+///   generated header in place at its generated position (because `lettre`'s
+///   `Headers::insert_raw` replaces existing headers in place), while all other
+///   unique custom headers and raw `To`/`Cc`/`Bcc` overrides preserve exact
+///   insertion order.
 ///
 /// ## Duplicate-Recipient Delivery Semantics
 ///
@@ -515,10 +522,16 @@ impl Email {
     /// Multi-value providers (Postmark, SocketLabs, Mailgun, Amazon SES for
     /// repeatable headers, and JMAP via `header:<name>:all` preserving per-name
     /// value order) emit repeated headers. Single-value providers (Resend,
-    /// SendGrid, Brevo, Mailjet, Mailtrap, SMTP, Gmail) reject ASCII
-    /// case-insensitive duplicate header names with
-    /// [`MailError::UnsupportedFeature`]. Amazon SES also rejects duplicate
-    /// single-occurrence headers with [`MailError::UnsupportedFeature`].
+    /// SendGrid, Brevo, Mailjet, Mailtrap, SMTP, Proton Bridge, Gmail) reject
+    /// ASCII case-insensitive duplicate header names with
+    /// [`MailError::UnsupportedFeature`]. Amazon SES and JMAP also reject
+    /// duplicate single-occurrence headers with
+    /// [`MailError::UnsupportedFeature`]. On `lettre`-backed transports (SMTP,
+    /// Proton Bridge, Gmail), custom headers that override a prebuilt/generated
+    /// MIME header (such as `From`, `Subject`, `Reply-To`, `MIME-Version`, or
+    /// `Content-Type`) replace that header in place at its generated position,
+    /// while all other unique custom headers and raw `To`/`Cc`/`Bcc` overrides
+    /// preserve exact insertion order.
     ///
     /// # Examples
     ///

@@ -1088,10 +1088,43 @@ async fn deliver_and_batch_reject_content_and_colliding_structured_headers_befor
             .reply_to("reply@example.com")
             .header("Reply-To", "other@example.com"),
     ];
+    let duplicate_singleton_cases = [
+        valid_email()
+            .header("Sender", "sender1@example.com")
+            .header("sender", "sender2@example.com"),
+        valid_email()
+            .header("Message-ID", "<1@example.com>")
+            .header("message-id", "<2@example.com>"),
+        valid_email()
+            .header("References", "<a@example.com>")
+            .header("references", "<b@example.com>"),
+        valid_email()
+            .header("In-Reply-To", "<a@example.com>")
+            .header("in-reply-to", "<b@example.com>"),
+        valid_email()
+            .header("Date", "Mon, 1 Jan 2024 00:00:00 +0000")
+            .header("date", "Tue, 2 Jan 2024 00:00:00 +0000"),
+        valid_email()
+            .header("MIME-Version", "1.0")
+            .header("mime-version", "1.0"),
+        valid_email()
+            .header("Cc", "cc1@example.com")
+            .header("cc", "cc2@example.com"),
+        valid_email()
+            .header("Bcc", "bcc1@example.com")
+            .header("bcc", "bcc2@example.com"),
+        valid_email()
+            .header("Reply-To", "r1@example.com")
+            .header("reply-to", "r2@example.com"),
+    ];
 
     for (cases, expected_msg) in [
         (&content_cases[..], "Content-*"),
         (&collision_cases[..], "collides with structured"),
+        (
+            &duplicate_singleton_cases[..],
+            "duplicate single-occurrence",
+        ),
     ] {
         for bad in cases {
             for mailer in [&uncached_mailer, &cached_mailer] {

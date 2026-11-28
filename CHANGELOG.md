@@ -29,12 +29,21 @@
   section 4.1.3 `header:<name>` and `header:<name>:all` properties on
   `Email/set.create`, preserving per-name value order while cross-name
   interleaving order is controlled by the JMAP server; JMAP rejects top-level
-  `Content-*` custom headers and custom headers that collide with emitted
-  structured `Email` fields (`from`, `to`, `subject`, `cc`, `bcc`, `replyTo`)
-  with `MailError::UnsupportedFeature` before delivery. Single-value providers
-  (Resend, SendGrid, Brevo, Mailjet, Mailtrap, SMTP, Gmail) serialize unique
-  headers in insertion order and reject ASCII case-insensitive duplicate header
-  names with `MailError::UnsupportedFeature` before delivery.
+  `Content-*` custom headers, custom headers that collide with emitted
+  structured `Email` fields (`from`, `to`, `subject`, `cc`, `bcc`, `replyTo`),
+  and duplicate RFC 5322 / RFC 8621 singleton headers (`Date`, `From`,
+  `Sender`, `Reply-To`, `To`, `Cc`, `Bcc`, `Message-ID`, `In-Reply-To`,
+  `References`, `Subject`, `MIME-Version`) with
+  `MailError::UnsupportedFeature` before delivery. Single-value providers
+  (Resend, SendGrid, Brevo, Mailjet, Mailtrap, SMTP, Proton Bridge, Gmail)
+  serialize unique headers in insertion order and reject ASCII
+  case-insensitive duplicate header names with `MailError::UnsupportedFeature`
+  before delivery. On `lettre`-backed transports (SMTP, Proton Bridge, Gmail),
+  custom headers that override a prebuilt/generated MIME header (such as
+  `From`, `Subject`, `Reply-To`, `MIME-Version`, or `Content-Type`) replace
+  that generated header in place at its generated position, while all other
+  unique custom headers and raw `To`/`Cc`/`Bcc` overrides preserve exact
+  insertion order.
 
 ### Added
 

@@ -140,7 +140,11 @@ pub(super) async fn build_message(
         builder = builder.reply_to(address_to_mailbox(reply_to)?);
     }
     // Emit custom headers and any surviving raw To/Cc/Bcc overrides in-place at
-    // their original insertion positions.
+    // their original insertion positions. Note that `lettre`'s
+    // `Headers::insert_raw` replaces any already-prebuilt MIME header (such as
+    // `From`, `Subject`, `Reply-To`, `MIME-Version`, or `Content-Type`) in
+    // place at its generated position, while all other unique custom headers
+    // and raw `To`/`Cc`/`Bcc` overrides preserve exact insertion order.
     for (name, value) in &email.headers {
         let (header_name, header_value) = if name.eq_ignore_ascii_case("to") {
             let Some((raw_name, raw_value)) = raw_to.take() else {
@@ -1460,6 +1464,37 @@ mod tests {
             smtp_idn_headers.find("X-First: 1\r\n").unwrap()
                 < smtp_idn_headers.find("X-Last: 2\r\n").unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn build_message_replaces_prebuilt_header_in_place_and_preserves_custom_header_order() {
+        let email = Email::new()
+            .from("sender@example.com")
+            .to("alice@example.com")
+            .subject("Initial subject")
+            .text_body("Hello")
+            .header("X-First", "1")
+            .header("Subject", "Override")
+            .header("X-Last", "2");
+
+        for mode in [BccHeader::Strip, BccHeader::Keep] {
+            let message = build_message(&email, mode).await.unwrap();
+            let headers = unfolded_headers(&message);
+
+            let subject_lines: Vec<&str> = headers
+                .split("\r\n")
+                .filter(|line| line.to_ascii_lowercase().starts_with("subject:"))
+                .collect();
+            assert_eq!(subject_lines, vec!["Subject: Override"]);
+
+            let idx_subject = headers.find("Subject: Override\r\n").unwrap();
+            let idx_first = headers.find("X-First: 1\r\n").unwrap();
+            let idx_last = headers.find("X-Last: 2\r\n").unwrap();
+            assert!(
+                idx_subject < idx_first && idx_first < idx_last,
+                "expected prebuilt Subject replaced in place before X-First < X-Last:\n{headers}"
+            );
+        }
     }
 
     #[tokio::test]

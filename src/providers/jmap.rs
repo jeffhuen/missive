@@ -45,9 +45,12 @@
 //! casing): single-occurrence headers use `header:<name>` and repeated headers
 //! use `header:<name>:all` with values in insertion order. Per-name value order
 //! is preserved, while cross-name interleaving order is controlled by the JMAP
-//! server. Top-level `Content-*` custom headers and custom headers that collide
+//! server. Top-level `Content-*` custom headers, custom headers that collide
 //! with emitted structured `Email` fields (`from`, `to`, `subject`, `cc`, `bcc`,
-//! `replyTo`) are rejected with [`MailError::UnsupportedFeature`] before sending.
+//! `replyTo`), and duplicate RFC 5322 / RFC 8621 singleton headers (`Date`,
+//! `From`, `Sender`, `Reply-To`, `To`, `Cc`, `Bcc`, `Message-ID`,
+//! `In-Reply-To`, `References`, `Subject`, `MIME-Version`) are rejected with
+//! [`MailError::UnsupportedFeature`] before sending.
 //!
 //! # Example
 //!
@@ -76,7 +79,7 @@
 //! # JMAP_BEARER_TOKEN=your-oauth-token
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use async_trait::async_trait;
@@ -96,6 +99,24 @@ fn jmap_address(addr: &Address) -> Result<Value, MailError> {
     }))
 }
 
+fn is_jmap_singleton_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "date"
+            | "from"
+            | "sender"
+            | "reply-to"
+            | "to"
+            | "cc"
+            | "bcc"
+            | "message-id"
+            | "in-reply-to"
+            | "references"
+            | "subject"
+            | "mime-version"
+    )
+}
+
 fn validate_jmap_headers(email: &Email) -> Result<(), MailError> {
     if email.headers.is_empty() {
         return Ok(());
@@ -105,6 +126,7 @@ fn validate_jmap_headers(email: &Email) -> Result<(), MailError> {
     let has_cc = !recipients.cc.is_empty();
     let has_bcc = !recipients.bcc.is_empty();
     let has_reply_to = !email.reply_to.is_empty();
+    let mut seen_singletons: HashSet<String> = HashSet::new();
 
     for (name, _) in &email.headers {
         let lower = name.to_ascii_lowercase();
@@ -121,6 +143,12 @@ fn validate_jmap_headers(email: &Email) -> Result<(), MailError> {
         if collides_with_structured {
             return Err(MailError::UnsupportedFeature(
                 "JMAP custom header collides with structured Email field".into(),
+            ));
+        }
+
+        if is_jmap_singleton_header(&lower) && !seen_singletons.insert(lower) {
+            return Err(MailError::UnsupportedFeature(
+                "JMAP does not support duplicate single-occurrence headers".into(),
             ));
         }
     }
