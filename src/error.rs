@@ -88,6 +88,11 @@ pub enum MailError {
     },
 
     /// HTTP request failed.
+    ///
+    /// On `wasm32-unknown-unknown`, `From<reqwest::Error>` maps to
+    /// [`MailError::SendError`] with a static redacted message so raw browser
+    /// Fetch exceptions (which can embed credential-bearing URLs) are never
+    /// retained in `Display`, `Debug`, or `Error::source()`.
     #[cfg(feature = "_http")]
     #[error("HTTP error: {0}")]
     HttpError(#[source] reqwest::Error),
@@ -274,9 +279,148 @@ impl MailError {
     }
 }
 
-#[cfg(feature = "_http")]
+#[cfg(any(
+    all(feature = "_http", target_family = "wasm", target_os = "unknown"),
+    test
+))]
+fn classify_http_error(
+    is_timeout: bool,
+    is_builder: bool,
+    is_redirect: bool,
+    is_status: bool,
+    is_body: bool,
+    is_decode: bool,
+    is_request: bool,
+) -> &'static str {
+    if is_timeout {
+        "HTTP request timed out"
+    } else if is_builder {
+        "invalid HTTP request configuration"
+    } else if is_redirect {
+        "HTTP redirect error"
+    } else if is_status {
+        "HTTP response status error"
+    } else if is_body {
+        "HTTP response body error"
+    } else if is_decode {
+        "HTTP response decode error"
+    } else if is_request {
+        "HTTP request failed"
+    } else {
+        "HTTP transport error"
+    }
+}
+
+#[cfg(all(
+    feature = "_http",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 impl From<reqwest::Error> for MailError {
     fn from(err: reqwest::Error) -> Self {
         Self::HttpError(err.without_url())
+    }
+}
+
+#[cfg(all(feature = "_http", target_family = "wasm", target_os = "unknown"))]
+impl From<reqwest::Error> for MailError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::SendError(
+            classify_http_error(
+                err.is_timeout(),
+                err.is_builder(),
+                err.is_redirect(),
+                err.is_status(),
+                err.is_body(),
+                err.is_decode(),
+                err.is_request(),
+            )
+            .to_string(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_http_error_maps_every_flag_to_static_redacted_message() {
+        assert_eq!(
+            classify_http_error(true, false, false, false, false, false, false),
+            "HTTP request timed out"
+        );
+        assert_eq!(
+            classify_http_error(false, true, false, false, false, false, false),
+            "invalid HTTP request configuration"
+        );
+        assert_eq!(
+            classify_http_error(false, false, true, false, false, false, false),
+            "HTTP redirect error"
+        );
+        assert_eq!(
+            classify_http_error(false, false, false, true, false, false, false),
+            "HTTP response status error"
+        );
+        assert_eq!(
+            classify_http_error(false, false, false, false, true, false, false),
+            "HTTP response body error"
+        );
+        assert_eq!(
+            classify_http_error(false, false, false, false, false, true, false),
+            "HTTP response decode error"
+        );
+        assert_eq!(
+            classify_http_error(false, false, false, false, false, false, true),
+            "HTTP request failed"
+        );
+        assert_eq!(
+            classify_http_error(false, false, false, false, false, false, false),
+            "HTTP transport error"
+        );
+
+        // More specific predicates take precedence over generic request failure.
+        assert_eq!(
+            classify_http_error(true, true, true, true, true, true, true),
+            "HTTP request timed out"
+        );
+        assert_eq!(
+            classify_http_error(false, true, false, false, false, false, true),
+            "invalid HTTP request configuration"
+        );
+    }
+
+    #[cfg(all(feature = "_http", target_family = "wasm", target_os = "unknown"))]
+    #[test]
+    fn wasm_http_error_redacts_url_and_drops_js_source() {
+        use std::error::Error as StdError;
+
+        let invalid_url_err = reqwest::Client::new()
+            .post("http://alice:super_secret_pw@bad host:99999/emails?token=secret_q")
+            .build()
+            .unwrap_err();
+        let mail_err = MailError::from(invalid_url_err);
+
+        assert!(
+            matches!(mail_err, MailError::SendError(_)),
+            "expected redacted MailError::SendError on wasm32, got {mail_err:?}"
+        );
+        assert_eq!(mail_err.kind(), "send_error");
+        assert!(
+            StdError::source(&mail_err).is_none(),
+            "wasm32 From<reqwest::Error> must not retain raw JS error source"
+        );
+
+        let display = mail_err.to_string();
+        let debug = format!("{mail_err:?}");
+        for leaked in ["super_secret_pw", "secret_q", "alice", "bad host"] {
+            assert!(
+                !display.contains(leaked),
+                "wasm32 MailError Display leaked {leaked:?}: {display}"
+            );
+            assert!(
+                !debug.contains(leaked),
+                "wasm32 MailError Debug leaked {leaked:?}: {debug}"
+            );
+        }
     }
 }

@@ -551,7 +551,7 @@ impl OrderedHeaders {
         }
     }
 
-    #[cfg(any(feature = "sendgrid", test))]
+    #[cfg(feature = "sendgrid")]
     fn from_unique_pairs(
         headers: Vec<(String, String)>,
         provider: &str,
@@ -667,8 +667,10 @@ fn map_optional_addresses<T>(
 mod tests {
     use super::{
         DEFAULT_HTTP_TIMEOUT, HttpClient, MAX_RESPONSE_BYTES, USER_AGENT, default_http_client,
-        read_bounded_bytes, read_bounded_json, read_bounded_stream, unparseable_json_error,
+        read_bounded_stream, unparseable_json_error,
     };
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    use super::{read_bounded_bytes, read_bounded_json};
 
     #[test]
     fn default_http_client_sets_timeout_and_user_agent() {

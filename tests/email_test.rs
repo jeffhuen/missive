@@ -575,7 +575,11 @@ async fn custom_external_mailer_enforces_prepared_email_provider_scope() {
 
     struct CustomMailer;
 
-    #[async_trait]
+    #[cfg_attr(
+        all(target_family = "wasm", target_os = "unknown"),
+        async_trait(?Send)
+    )]
+    #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
     impl Mailer for CustomMailer {
         async fn deliver_prepared(
             &self,
@@ -660,7 +664,11 @@ async fn custom_external_mailer_enforces_prepared_email_provider_scope() {
         sent: AtomicUsize,
     }
 
-    #[async_trait]
+    #[cfg_attr(
+        all(target_family = "wasm", target_os = "unknown"),
+        async_trait(?Send)
+    )]
+    #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
     impl Mailer for CustomBatchOverrideMailer {
         fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
             for email in emails {

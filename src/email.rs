@@ -228,7 +228,7 @@ pub struct PreparedEmail {
     email: Email,
     provider_scope: Option<&'static str>,
     #[cfg_attr(
-        not(any(feature = "sendgrid", test)),
+        not(feature = "sendgrid"),
         expect(
             dead_code,
             reason = "populated by providers with cached validated state"
@@ -558,7 +558,7 @@ impl PreparedEmail {
         })
     }
 
-    #[cfg(any(feature = "brevo", test))]
+    #[cfg(feature = "brevo")]
     pub(crate) fn with_default_from_allowing_unvalidated_from(
         mut email: Email,
         default_from: Option<Address>,
@@ -577,12 +577,12 @@ impl PreparedEmail {
         })
     }
 
-    #[cfg(any(feature = "sendgrid", test))]
+    #[cfg(feature = "sendgrid")]
     pub(crate) fn set_provider_state(&mut self, state: ProviderState) {
         self.provider_state = Some(state);
     }
 
-    #[cfg(any(feature = "sendgrid", test))]
+    #[cfg(feature = "sendgrid")]
     pub(crate) fn provider_state<T: Any + Send + Sync + 'static>(&self) -> Option<&T> {
         self.provider_state
             .as_deref()

@@ -109,10 +109,15 @@ web-time = "1"
 
 [dev-dependencies]
 futures-core = { version = "0.3", default-features = false }
+serde_urlencoded = "0.7"
+
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 wiremock = "0.6"
-serde_urlencoded = "0.7"
 ureq = { version = "2", features = ["json"] }
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync"] }
 
 [[example]]
 name = "jmap_integration"

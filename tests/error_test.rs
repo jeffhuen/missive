@@ -193,7 +193,10 @@ fn provider_error_exposes_status_and_structured_code() {
     assert_eq!(MailError::NotConfigured.provider_code(), None);
 }
 
-#[cfg(feature = "resend")]
+#[cfg(all(
+    feature = "resend",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 #[tokio::test]
 async fn http_error_strips_url_credentials_and_preserves_source_chain() {
     use missive::{Email, MailerConfig, ResendConfig};

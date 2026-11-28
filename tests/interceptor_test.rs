@@ -288,7 +288,11 @@ async fn custom_forwarding_middleware_preserves_applied_interceptors_in_single_a
         inner: M,
     }
 
-    #[async_trait]
+    #[cfg_attr(
+        all(target_family = "wasm", target_os = "unknown"),
+        async_trait(?Send)
+    )]
+    #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
     impl<M: Mailer> Mailer for CustomForwarder<M> {
         fn prepare_email(
             &self,
@@ -394,7 +398,11 @@ async fn prepare_context_is_unforgeable_and_debug_omits_interceptor_ids() {
     #[derive(Debug)]
     struct DebugMailer;
 
-    #[async_trait]
+    #[cfg_attr(
+        all(target_family = "wasm", target_os = "unknown"),
+        async_trait(?Send)
+    )]
+    #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
     impl Mailer for DebugMailer {
         async fn deliver_prepared(
             &self,
