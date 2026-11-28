@@ -106,6 +106,7 @@ impl UnsentMailer {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for UnsentMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         let request = self.build_request(email)?;
 
         let url = format!("{}/emails", self.base_url);

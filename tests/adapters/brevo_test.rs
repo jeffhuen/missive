@@ -572,6 +572,52 @@ async fn deliver_with_template_sender_still_runs_shared_validation() {
 }
 
 #[tokio::test]
+async fn brevo_prepared_template_sender_rejected_by_other_providers() {
+    use missive::providers::{LocalMailer, SendGridMailer};
+    use missive::MailError;
+
+    let brevo = BrevoMailer::new("test-api-key");
+    let email = Email::new()
+        .from(("", "TEMPLATE"))
+        .to("steve.rogers@example.com")
+        .provider_option("template_id", 42);
+
+    let prepared = brevo.prepare_email(email, None).unwrap();
+
+    // Direct and batch dispatch to LocalMailer must fail without storing anything
+    let local = LocalMailer::new();
+    assert!(matches!(
+        local.deliver_prepared(&prepared).await,
+        Err(MailError::BuildError(msg)) if msg.contains("brevo") && msg.contains("local")
+    ));
+    assert!(matches!(
+        local.deliver_many_prepared(std::slice::from_ref(&prepared)).await,
+        Err(MailError::BuildError(msg)) if msg.contains("brevo") && msg.contains("local")
+    ));
+    assert_eq!(local.email_count(), 0);
+
+    // Direct and batch dispatch to SendGridMailer must fail before network I/O
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let sendgrid = SendGridMailer::new("SG.test").base_url(server.uri());
+    assert!(matches!(
+        sendgrid.deliver_prepared(&prepared).await,
+        Err(MailError::BuildError(msg)) if msg.contains("brevo") && msg.contains("sendgrid")
+    ));
+    assert!(matches!(
+        sendgrid
+            .deliver_many_prepared(std::slice::from_ref(&prepared))
+            .await,
+        Err(MailError::BuildError(msg)) if msg.contains("brevo") && msg.contains("sendgrid")
+    ));
+}
+
+#[tokio::test]
 async fn deliver_with_sender_id_returns_ok() {
     let server = MockServer::start().await;
     let mailer = BrevoMailer::new("test-api-key").base_url(server.uri());

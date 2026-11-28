@@ -236,13 +236,18 @@ impl Mailer for BrevoMailer {
         }
 
         if email.from.as_ref().is_some_and(is_template_sender) {
-            PreparedEmail::with_default_from_allowing_unvalidated_from(email, None)
+            PreparedEmail::with_default_from_allowing_unvalidated_from(
+                email,
+                None,
+                self.provider_name(),
+            )
         } else {
             PreparedEmail::with_default_from(email, None)
         }
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         let request = self.build_request(email).await?;
         let url = format!("{}{}", self.base_url, BREVO_API_ENDPOINT);
 
@@ -286,6 +291,8 @@ impl Mailer for BrevoMailer {
         &self,
         emails: &[PreparedEmail],
     ) -> Result<Vec<DeliveryResult>, MailError> {
+        self.validate_batch(emails)?;
+
         if emails.is_empty() {
             return Ok(vec![]);
         }

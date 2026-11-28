@@ -55,8 +55,10 @@
 //!     ]));
 //! ```
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use flate2::write::GzEncoder;
@@ -114,19 +116,26 @@ impl SendGridMailer {
         self
     }
 
-    async fn build_request(&self, email: &Email) -> Result<SendGridRequest, MailError> {
+    async fn build_request<'a>(
+        &self,
+        email: &'a PreparedEmail,
+    ) -> Result<SendGridRequest<'a>, MailError> {
         let from = email.from.as_ref().ok_or(MailError::MissingField("from"))?;
 
-        // Check if custom personalizations are provided
-        let personalizations = if let Some(custom) = email.provider_options.get("personalizations")
-        {
-            parse_personalizations(custom)?
-        } else {
-            if email.to.is_empty() {
-                return Err(MailError::MissingField("to"));
-            }
-            vec![self.build_personalization(email)?]
-        };
+        // Reuse personalizations validated during prepare_email when available,
+        // falling back to parse_personalizations if a generic PreparedEmail::new
+        // was passed directly to deliver_prepared.
+        let personalizations =
+            if let Some(cached) = email.provider_state::<Vec<SendGridPersonalization>>() {
+                Cow::Borrowed(cached.as_slice())
+            } else if let Some(custom) = email.provider_options.get("personalizations") {
+                Cow::Owned(parse_personalizations(custom)?)
+            } else {
+                if email.to.is_empty() {
+                    return Err(MailError::MissingField("to"));
+                }
+                Cow::Owned(vec![self.build_personalization(email)?])
+            };
 
         // Build content
         let mut content = Vec::new();
@@ -313,8 +322,12 @@ fn sendgrid_address(addr: &Address) -> Result<SendGridAddress, MailError> {
 }
 
 fn parse_personalizations(custom: &Value) -> Result<Vec<SendGridPersonalization>, MailError> {
-    let mut personalizations = Vec::<SendGridPersonalization>::deserialize(custom)
-        .map_err(|e| MailError::provider("sendgrid", format!("Invalid personalizations: {e}")))?;
+    let mut personalizations = Vec::<SendGridPersonalization>::deserialize(custom).map_err(|_| {
+        MailError::provider(
+            "sendgrid",
+            "Invalid personalizations: expected a JSON array of personalization objects with valid fields",
+        )
+    })?;
 
     if personalizations.is_empty() || personalizations.iter().any(|p| p.to.is_empty()) {
         return Err(MailError::MissingField("to"));
@@ -372,9 +385,14 @@ impl Mailer for SendGridMailer {
         default_from: Option<Address>,
     ) -> Result<PreparedEmail, MailError> {
         if email.provider_options.contains_key("personalizations") {
-            let prepared = PreparedEmail::with_default_from_allowing_empty_to(email, default_from)?;
+            let mut prepared = PreparedEmail::with_default_from_allowing_empty_to(
+                email,
+                default_from,
+                self.provider_name(),
+            )?;
             if let Some(custom) = prepared.provider_options.get("personalizations") {
-                parse_personalizations(custom)?;
+                let personalizations = parse_personalizations(custom)?;
+                prepared.set_provider_state(Arc::new(personalizations));
             }
             Ok(prepared)
         } else {
@@ -383,6 +401,7 @@ impl Mailer for SendGridMailer {
     }
 
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         let request = self.build_request(email).await?;
 
         let url = format!("{}/mail/send", self.base_url);
@@ -454,8 +473,8 @@ impl Mailer for SendGridMailer {
 // ============================================================================
 
 #[derive(Debug, Serialize)]
-struct SendGridRequest {
-    personalizations: Vec<SendGridPersonalization>,
+struct SendGridRequest<'a> {
+    personalizations: Cow<'a, [SendGridPersonalization]>,
     from: SendGridAddress,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_to: Option<SendGridAddress>,
@@ -486,7 +505,7 @@ struct SendGridRequest {
     ip_pool_name: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SendGridPersonalization {
     to: Vec<SendGridAddress>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -509,7 +528,7 @@ struct SendGridPersonalization {
     send_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SendGridAddress {
     email: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -731,13 +750,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_request_punycodes_and_preserves_custom_personalizations() {
+    async fn build_request_reuses_cached_punycoded_personalizations() {
         let mailer = SendGridMailer::new("SG.test");
         let prepared = mailer
             .prepare_email(personalization_only_email(), None)
             .unwrap();
 
+        assert!(prepared
+            .provider_state::<Vec<SendGridPersonalization>>()
+            .is_some());
+
         let request = mailer.build_request(&prepared).await.unwrap();
+        assert!(matches!(request.personalizations, Cow::Borrowed(_)));
         assert_eq!(request.personalizations.len(), 2);
         assert_eq!(
             request.personalizations[0].subject.as_deref(),
@@ -747,5 +771,65 @@ mod tests {
             request.personalizations[1].to[0].email,
             "user2@xn--r8jz45g.jp"
         );
+    }
+
+    #[tokio::test]
+    async fn build_request_validates_personalizations_from_generic_prepared_email() {
+        let mailer = SendGridMailer::new("SG.test");
+        let generic = PreparedEmail::new(
+            Email::new()
+                .from("sender@example.com")
+                .to("top@example.com")
+                .subject("Hello")
+                .provider_option(
+                    "personalizations",
+                    json!([{"to": [{"email": "user@例え.jp"}]}]),
+                ),
+        )
+        .unwrap();
+
+        assert!(generic
+            .provider_state::<Vec<SendGridPersonalization>>()
+            .is_none());
+
+        let request = mailer.build_request(&generic).await.unwrap();
+        assert!(matches!(request.personalizations, Cow::Owned(_)));
+        assert_eq!(
+            request.personalizations[0].to[0].email,
+            "user@xn--r8jz45g.jp"
+        );
+    }
+
+    #[test]
+    fn malformed_personalizations_error_never_echoes_raw_pii() {
+        let mailer = SendGridMailer::new("SG.test");
+
+        for malformed in [
+            json!([{"to": "secret.victim@example.com"}]),
+            json!({"to": "secret.victim@example.com"}),
+            json!("secret.victim@example.com"),
+        ] {
+            let email = Email::new()
+                .from("sender@example.com")
+                .provider_option("personalizations", malformed);
+            let err = mailer.prepare_email(email, None).unwrap_err();
+            assert!(matches!(
+                err,
+                MailError::ProviderError {
+                    provider: "sendgrid",
+                    ..
+                }
+            ));
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            assert!(
+                !display.contains("secret.victim"),
+                "Display leaked raw PII: {display}"
+            );
+            assert!(
+                !debug.contains("secret.victim"),
+                "Debug leaked raw PII: {debug}"
+            );
+        }
     }
 }

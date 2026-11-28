@@ -209,6 +209,8 @@ impl Default for LocalMailer {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for LocalMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
+
         // Check for configured failure
         if let Some(ref message) = *read_lock(&self.fail_with) {
             return Err(MailError::SendError(message.clone()));

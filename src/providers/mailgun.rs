@@ -258,6 +258,7 @@ fn encode_variable(value: &Value) -> String {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for MailgunMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         let form = self.build_form(email).await?;
         let url = format!("{}/{}/messages", self.base_url, self.domain);
 

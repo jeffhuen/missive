@@ -284,6 +284,7 @@ impl PostmarkMailer {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for PostmarkMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         let request = self.build_request(email).await?;
 
         // Use template endpoint if template_id or template_alias is set
@@ -312,6 +313,8 @@ impl Mailer for PostmarkMailer {
         &self,
         emails: &[PreparedEmail],
     ) -> Result<Vec<DeliveryResult>, MailError> {
+        self.validate_batch(emails)?;
+
         if emails.is_empty() {
             return Ok(vec![]);
         }

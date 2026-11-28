@@ -444,6 +444,32 @@ fn prepared_email_rejects_invalid_address_and_header_injection() {
     ));
 }
 
+#[test]
+fn prepared_email_deserialization_rejects_crlf_headers_and_invalid_addresses() {
+    use missive::PreparedEmail;
+
+    let crlf_header_email = Email::new()
+        .from("tony.stark@example.com")
+        .to("steve.rogers@example.com")
+        .header("X-Bad\r\nBcc: evil@example.com", "1");
+    let json = json!({ "email": crlf_header_email }).to_string();
+    assert!(serde_json::from_str::<PreparedEmail>(&json).is_err());
+
+    let invalid_address_email = Email::new()
+        .from("not-an-email")
+        .to("steve.rogers@example.com");
+    let json = json!({ "email": invalid_address_email }).to_string();
+    assert!(serde_json::from_str::<PreparedEmail>(&json).is_err());
+
+    let valid_email = Email::new()
+        .from("\"Tony Stark\"@example.com")
+        .to("steve.rogers@example.com")
+        .subject("Valid");
+    let json = json!({ "email": valid_email }).to_string();
+    let prepared: PreparedEmail = serde_json::from_str(&json).unwrap();
+    assert_eq!(prepared.subject_line(), "Valid");
+}
+
 #[cfg(feature = "local")]
 #[tokio::test]
 async fn local_mailer_rejects_invalid_addresses_and_header_injection() {

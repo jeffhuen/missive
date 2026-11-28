@@ -674,6 +674,7 @@ async fn build_mime_message(email: &Email) -> Result<Vec<u8>, MailError> {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for AmazonSesMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         let body = self.build_body(email).await?;
         let date_time = Utc::now();
 

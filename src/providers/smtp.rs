@@ -127,6 +127,7 @@ impl SmtpMailer {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for SmtpMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         let message = build_message(email).await?;
         let envelope = message.envelope();
         let formatted = message.formatted();

@@ -777,6 +777,64 @@ async fn deliver_rejects_invalid_from_subject_headers_and_personalization_addres
     ));
 }
 
+#[tokio::test]
+async fn sendgrid_prepared_personalizations_rejected_by_other_providers() {
+    use missive::providers::{BrevoMailer, LocalMailer, ResendMailer};
+    use missive::MailError;
+
+    let sendgrid = SendGridMailer::new("SG.test-api-key");
+    let email = Email::new()
+        .from("tony.stark@example.com")
+        .subject("Hello!")
+        .text_body("Hello")
+        .provider_option(
+            "personalizations",
+            json!([{"to": [{"email": "user1@example.com"}]}]),
+        );
+
+    let prepared = sendgrid.prepare_email(email, None).unwrap();
+
+    // Direct and batch dispatch to LocalMailer must fail without storing anything
+    let local = LocalMailer::new();
+    assert!(matches!(
+        local.deliver_prepared(&prepared).await,
+        Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("local")
+    ));
+    assert!(matches!(
+        local.deliver_many_prepared(std::slice::from_ref(&prepared)).await,
+        Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("local")
+    ));
+    assert_eq!(local.email_count(), 0);
+
+    // Direct and batch dispatch to BrevoMailer and ResendMailer must fail before network I/O
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(success_response())
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let brevo = BrevoMailer::new("test-key").base_url(server.uri());
+    assert!(matches!(
+        brevo.deliver_prepared(&prepared).await,
+        Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("brevo")
+    ));
+    assert!(matches!(
+        brevo.deliver_many_prepared(std::slice::from_ref(&prepared)).await,
+        Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("brevo")
+    ));
+
+    let resend = ResendMailer::new("re_test").base_url(server.uri());
+    assert!(matches!(
+        resend.deliver_prepared(&prepared).await,
+        Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("resend")
+    ));
+    assert!(matches!(
+        resend.deliver_many_prepared(std::slice::from_ref(&prepared)).await,
+        Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("resend")
+    ));
+}
+
 // ============================================================================
 // Provider Name Test
 // ============================================================================

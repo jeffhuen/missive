@@ -167,8 +167,11 @@ pub trait Mailer: MailerThreadSafety {
     ///     Ok(())
     /// }
     /// ```
-    fn validate_batch(&self, _emails: &[PreparedEmail]) -> Result<(), MailError> {
-        Ok(()) // Default: no restrictions
+    fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
+        for email in emails {
+            email.ensure_provider(self.provider_name())?;
+        }
+        Ok(())
     }
 
     /// Validate and send multiple emails.

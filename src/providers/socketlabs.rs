@@ -232,6 +232,7 @@ impl SocketLabsMailer {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for SocketLabsMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         let message = self.build_message(email).await?;
         let request = self.build_request(vec![message])?;
 
@@ -299,6 +300,8 @@ impl Mailer for SocketLabsMailer {
         &self,
         emails: &[PreparedEmail],
     ) -> Result<Vec<DeliveryResult>, MailError> {
+        self.validate_batch(emails)?;
+
         if emails.is_empty() {
             return Ok(vec![]);
         }

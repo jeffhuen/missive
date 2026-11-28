@@ -1,13 +1,17 @@
 //! Email struct with builder pattern.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::address::{validate_header_component, validate_no_control_chars, Address, ToAddress};
 use crate::attachment::Attachment;
 use crate::error::MailError;
+
+type ProviderState = Arc<dyn Any + Send + Sync>;
 
 /// An email message.
 ///
@@ -72,9 +76,20 @@ pub struct Email {
 /// Provider implementations receive `PreparedEmail` values so direct provider
 /// calls, `EmailClient`, and compatibility facades all pass through Missive's
 /// shared or provider-specific validation before adapter serialization runs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PreparedEmail {
     email: Email,
+    #[serde(skip)]
+    provider_scope: Option<&'static str>,
+    #[serde(skip)]
+    #[cfg_attr(
+        not(any(feature = "sendgrid", test)),
+        expect(
+            dead_code,
+            reason = "populated by providers with cached validated state"
+        )
+    )]
+    provider_state: Option<ProviderState>,
 }
 
 impl PreparedEmail {
@@ -93,7 +108,11 @@ impl PreparedEmail {
         }
 
         validate_email(&email)?;
-        Ok(Self { email })
+        Ok(Self {
+            email,
+            provider_scope: None,
+            provider_state: None,
+        })
     }
 
     /// Borrow the underlying email.
@@ -106,34 +125,88 @@ impl PreparedEmail {
         self.email
     }
 
+    /// Ensure this prepared email is allowed to be delivered by `provider`.
+    ///
+    /// Emails prepared with provider-specific relaxed invariants (such as
+    /// SendGrid custom personalizations without top-level `to`, or Brevo's
+    /// `"TEMPLATE"` sender sentinel) are scoped to that provider and rejected
+    /// by all other providers.
+    pub(crate) fn ensure_provider(&self, provider: &'static str) -> Result<(), MailError> {
+        if let Some(expected) = self.provider_scope {
+            if expected != provider {
+                return Err(MailError::BuildError(format!(
+                    "prepared email is scoped to provider '{expected}' and cannot be delivered by '{provider}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(any(feature = "sendgrid", test))]
     pub(crate) fn with_default_from_allowing_empty_to(
         mut email: Email,
         default_from: Option<Address>,
+        provider_scope: &'static str,
     ) -> Result<Self, MailError> {
         if email.from.is_none() {
             email.from = default_from;
         }
 
         validate_email_fields(&email, true, false)?;
-        Ok(Self { email })
+        Ok(Self {
+            email,
+            provider_scope: Some(provider_scope),
+            provider_state: None,
+        })
     }
 
     #[cfg(any(feature = "brevo", test))]
     pub(crate) fn with_default_from_allowing_unvalidated_from(
         mut email: Email,
         default_from: Option<Address>,
+        provider_scope: &'static str,
     ) -> Result<Self, MailError> {
         if email.from.is_none() {
             email.from = default_from;
         }
 
         validate_email_fields(&email, false, true)?;
-        Ok(Self { email })
+        Ok(Self {
+            email,
+            provider_scope: Some(provider_scope),
+            provider_state: None,
+        })
+    }
+
+    #[cfg(any(feature = "sendgrid", test))]
+    pub(crate) fn set_provider_state(&mut self, state: ProviderState) {
+        self.provider_state = Some(state);
+    }
+
+    #[cfg(any(feature = "sendgrid", test))]
+    pub(crate) fn provider_state<T: Any + Send + Sync + 'static>(&self) -> Option<&T> {
+        self.provider_state
+            .as_deref()
+            .and_then(|state| state.downcast_ref::<T>())
     }
 
     pub(crate) fn interceptor_applied(&self, id: usize) -> bool {
         self.email.interceptor_applied(id)
+    }
+}
+
+impl<'de> Deserialize<'de> for PreparedEmail {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawPreparedEmail {
+            email: Email,
+        }
+
+        let raw = RawPreparedEmail::deserialize(deserializer)?;
+        Self::new(raw.email).map_err(serde::de::Error::custom)
     }
 }
 
@@ -803,5 +876,49 @@ mod tests {
             PreparedEmail::new(base_valid_email().attachment(bad_attachment_header_val)),
             Err(MailError::BuildError(msg)) if msg.contains("attachment header value")
         ));
+    }
+
+    #[test]
+    fn test_prepared_email_deserialize_enforces_validation() {
+        let valid = PreparedEmail::new(base_valid_email()).unwrap();
+        let json = serde_json::to_string(&valid).unwrap();
+        let round_tripped: PreparedEmail = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped.subject_line(), "Hello");
+
+        let crlf_header_name_email =
+            base_valid_email().header("X-Bad\r\nBcc: evil@example.com", "1");
+        let payload = serde_json::json!({ "email": crlf_header_name_email }).to_string();
+        let err = serde_json::from_str::<PreparedEmail>(&payload).unwrap_err();
+        assert!(err.to_string().contains("header name"));
+
+        let invalid_addr_email = base_valid_email().from("secret-bad-address");
+        let payload = serde_json::json!({ "email": invalid_addr_email }).to_string();
+        let err = serde_json::from_str::<PreparedEmail>(&payload).unwrap_err();
+        assert!(err.to_string().contains("invalid email address"));
+        assert!(!err.to_string().contains("secret-bad-address"));
+
+        let crlf_subject_email = base_valid_email().subject("Hi\r\nBcc: evil@example.com");
+        let payload = serde_json::json!({ "email": crlf_subject_email }).to_string();
+        assert!(serde_json::from_str::<PreparedEmail>(&payload).is_err());
+    }
+
+    #[test]
+    fn test_prepared_email_provider_scope_enforces_matching_provider() {
+        let scoped = PreparedEmail::with_default_from_allowing_empty_to(
+            Email::new().from("sender@example.com"),
+            None,
+            "sendgrid",
+        )
+        .unwrap();
+        assert!(scoped.ensure_provider("sendgrid").is_ok());
+        assert!(matches!(
+            scoped.ensure_provider("local"),
+            Err(MailError::BuildError(msg)) if msg.contains("sendgrid") && msg.contains("local")
+        ));
+
+        let unscoped = PreparedEmail::new(base_valid_email()).unwrap();
+        assert!(unscoped.ensure_provider("local").is_ok());
+        assert!(unscoped.ensure_provider("sendgrid").is_ok());
+        assert!(unscoped.ensure_provider("brevo").is_ok());
     }
 }

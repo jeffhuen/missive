@@ -278,6 +278,7 @@ impl ResendMailer {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for ResendMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         let request = self.build_request(email).await?;
 
         let url = format!("{}/emails", self.base_url);
@@ -325,6 +326,7 @@ impl Mailer for ResendMailer {
     /// - Attachments
     fn validate_batch(&self, emails: &[PreparedEmail]) -> Result<(), MailError> {
         for (i, email) in emails.iter().enumerate() {
+            email.ensure_provider(self.provider_name())?;
             if email.provider_options.contains_key("scheduled_at") {
                 return Err(MailError::UnsupportedFeature(format!(
                     "scheduled_at is not supported in batch sends (email {})",

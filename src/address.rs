@@ -311,12 +311,9 @@ pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, Mail
         ));
     }
 
-    if email
-        .chars()
-        .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+    if email.chars().any(char::is_control) {
         return Err(MailError::InvalidAddress(
-            "email address must not contain control characters or whitespace".into(),
+            "email address must not contain control characters".into(),
         ));
     }
 
@@ -341,6 +338,20 @@ pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, Mail
     if domain.contains('@') {
         return Err(MailError::InvalidAddress(
             "email address contains multiple '@' separators".into(),
+        ));
+    }
+
+    if domain.chars().any(char::is_whitespace) {
+        return Err(MailError::InvalidAddress(
+            "email address domain must not contain whitespace".into(),
+        ));
+    }
+
+    let is_quoted_local =
+        local_part.len() >= 2 && local_part.starts_with('"') && local_part.ends_with('"');
+    if !is_quoted_local && local_part.chars().any(char::is_whitespace) {
+        return Err(MailError::InvalidAddress(
+            "email address must not contain whitespace in unquoted local part".into(),
         ));
     }
 
@@ -371,6 +382,12 @@ pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, Mail
         ));
     }
 
+    if !reused_original && !is_valid_ascii_dns_domain(&ascii_domain) {
+        return Err(MailError::InvalidAddress(
+            "email address domain contains invalid DNS labels".into(),
+        ));
+    }
+
     if local_part.len() + 1 + ascii_domain.len() > MAX_ADDRESS_BYTES {
         return Err(MailError::InvalidAddress(
             "email address exceeds 254 bytes".into(),
@@ -383,12 +400,9 @@ pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, Mail
         Cow::Owned(format!("{local_part}@{ascii_domain}"))
     };
 
-    if ascii_email
-        .chars()
-        .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+    if ascii_email.chars().any(char::is_control) {
         return Err(MailError::InvalidAddress(
-            "email address must not contain control characters or whitespace".into(),
+            "email address must not contain control characters".into(),
         ));
     }
 
@@ -401,7 +415,7 @@ pub(crate) fn normalize_email_to_ascii(email: &str) -> Result<Cow<'_, str>, Mail
     Ok(ascii_email)
 }
 
-fn is_plain_ascii_domain(domain: &str) -> bool {
+fn is_valid_ascii_dns_domain(domain: &str) -> bool {
     !domain.is_empty()
         && domain.len() <= MAX_DOMAIN_BYTES
         && domain.split('.').all(|label| {
@@ -409,11 +423,16 @@ fn is_plain_ascii_domain(domain: &str) -> bool {
                 && label.len() <= MAX_DOMAIN_LABEL_BYTES
                 && !label.starts_with('-')
                 && !label.ends_with('-')
-                && !label.starts_with("xn--")
                 && label
                     .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
+}
+
+fn is_plain_ascii_domain(domain: &str) -> bool {
+    is_valid_ascii_dns_domain(domain)
+        && domain.bytes().all(|b| !b.is_ascii_uppercase())
+        && !domain.split('.').any(|label| label.starts_with("xn--"))
 }
 
 fn sanitize_header_display(value: &str) -> Cow<'_, str> {
@@ -1125,5 +1144,61 @@ mod tests {
             Address::with_name("Alice\nEvil", "alice@example.com").validate(),
             Err(MailError::BuildError(_))
         ));
+    }
+
+    #[test]
+    fn test_quoted_local_part_with_spaces_is_accepted() {
+        let addr = Address::parse("\"first last\"@example.com").unwrap();
+        assert_eq!(addr.email(), "\"first last\"@example.com");
+        assert_eq!(addr.to_ascii().unwrap(), "\"first last\"@example.com");
+        assert!(addr.validate().is_ok());
+
+        let parsed: Address = "\"first last\"@example.com".parse().unwrap();
+        assert_eq!(parsed.email(), "\"first last\"@example.com");
+
+        let idn = Address::try_from("\"first last\"@例え.jp").unwrap();
+        assert_eq!(idn.to_ascii().unwrap(), "\"first last\"@xn--r8jz45g.jp");
+
+        // Control chars inside quoted local parts and whitespace in unquoted local/domain remain rejected
+        assert!(matches!(
+            Address::parse("\"first\r\nlast\"@example.com"),
+            Err(MailError::InvalidAddress(_))
+        ));
+        assert!(matches!(
+            Address::parse("first last@example.com"),
+            Err(MailError::InvalidAddress(_))
+        ));
+        assert!(matches!(
+            Address::parse("\"first last\"@ex ample.com"),
+            Err(MailError::InvalidAddress(_))
+        ));
+    }
+
+    #[test]
+    fn test_invalid_dns_labels_rejected_on_both_ascii_and_idna_paths() {
+        let overlong_label = format!("user@{}.com", "a".repeat(64));
+        for invalid in [
+            "user@ex_ample.com",
+            "user@EX_AMPLE.COM",
+            "user@foo_bar.example.com",
+            "user@-example.com",
+            "user@example-.com",
+            "user@example..com",
+            overlong_label.as_str(),
+        ] {
+            let err = Address::parse(invalid).unwrap_err();
+            assert!(
+                matches!(err, MailError::InvalidAddress(_)),
+                "expected InvalidAddress for {invalid:?}, got {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("ex_ample"),
+                "error leaked domain PII: {err}"
+            );
+            assert!(matches!(
+                Address::new(invalid).to_ascii(),
+                Err(MailError::InvalidAddress(_))
+            ));
+        }
     }
 }

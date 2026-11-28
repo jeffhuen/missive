@@ -682,6 +682,7 @@ impl JmapBuilder {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for JmapMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         // Get session info
         let session = self.get_session().await?;
         let identity_id = self.get_identity_id(&session).await?;

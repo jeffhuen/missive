@@ -134,6 +134,7 @@ impl ProtonBridgeBuilder {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for ProtonBridgeMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         self.inner.deliver_prepared(email).await
     }
 
@@ -141,6 +142,7 @@ impl Mailer for ProtonBridgeMailer {
         &self,
         emails: &[PreparedEmail],
     ) -> Result<Vec<DeliveryResult>, MailError> {
+        self.validate_batch(emails)?;
         self.inner.deliver_many_prepared(emails).await
     }
 

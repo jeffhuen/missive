@@ -97,6 +97,7 @@ impl GmailMailer {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for GmailMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         let message = build_message(email).await?;
 
         // Convert lettre Message to RFC 2822 bytes

@@ -47,6 +47,7 @@ impl Default for LoggerMailer {
 #[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), async_trait)]
 impl Mailer for LoggerMailer {
     async fn deliver_prepared(&self, email: &PreparedEmail) -> Result<DeliveryResult, MailError> {
+        email.ensure_provider(self.provider_name())?;
         let message_id = uuid::Uuid::new_v4().to_string();
 
         if self.log_full {
